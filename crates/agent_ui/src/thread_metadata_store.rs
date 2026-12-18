@@ -1327,9 +1327,11 @@ impl ThreadMetadataStore {
         let is_draft = thread_ref.is_draft_thread();
         let existing_thread = self.entry(thread_id);
 
-        // Draft session IDs may change on reload, so let's not save them until they're valid
+        // Draft session IDs may change on reload, so let's not save them until they're valid.
+        // A thread opened from a conversation keeps its id while it shows no entries:
+        // still loading, or an agent that replays no history for it.
         let session_id = if is_draft {
-            None
+            existing_thread.and_then(|thread| thread.session_id.clone())
         } else {
             Some(thread_ref.session_id().clone())
         };
@@ -1348,20 +1350,25 @@ impl ThreadMetadataStore {
 
         let agent_id = thread_ref.connection().agent_id();
 
-        // Preserve project-dependent fields for archived threads.
-        // The worktree may already have been removed from the
-        // project as part of the archive flow, so re-evaluating
-        // these from the current project state would yield
-        // empty/incorrect results.
+        // A thread keeps the folders it was started in: the session it is open in
+        // can have other folders, and agents refuse to reopen a conversation
+        // elsewhere. Archived threads keep theirs too, as their worktree may be
+        // gone. Only drafts and new threads take the thread's working folders.
         let (worktree_paths, remote_connection) =
-            if let Some(existing) = existing_thread.filter(|t| t.archived) {
+            if let Some(existing) = existing_thread.filter(|t| t.archived || !t.is_draft()) {
                 (
                     existing.worktree_paths.clone(),
                     existing.remote_connection.clone(),
                 )
             } else {
                 let project = thread_ref.project().read(cx);
-                let worktree_paths = project.worktree_paths(cx);
+                let project_paths = project.worktree_paths(cx);
+                let worktree_paths = match thread_ref.work_dirs() {
+                    Some(work_dirs) if work_dirs != project_paths.folder_path_list() => {
+                        WorktreePaths::from_folder_paths(work_dirs)
+                    }
+                    _ => project_paths,
+                };
                 let remote_connection = project.remote_connection_options(cx).cloned();
 
                 (worktree_paths, remote_connection)

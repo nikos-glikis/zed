@@ -45,15 +45,18 @@ use crate::terminal_thread_metadata_store::{
     normalize_terminal_custom_title, terminal_title_without_prefix,
 };
 use crate::thread_metadata_store::{ThreadId, ThreadMetadataStore, ThreadMetadataStoreEvent};
+
+mod session_terminals;
 use crate::{
     Agent, AgentInitialContent, AgentThreadSource, ExternalSourcePrompt, NewExternalAgentThread,
     NewNativeAgentThreadFromSummary,
 };
 use crate::{
-    AgentDiffPane, ConversationView, CopyThreadToClipboard, Follow, LoadThreadFromClipboard,
-    NewTerminalThread, NewThread, OpenActiveThreadAsMarkdown, OpenAgentDiff, RenameSelectedThread,
-    ResetFastModeWarnings, ResetTrialEndUpsell, ResetTrialUpsell, ShowAllSidebarThreadMetadata,
-    ShowThreadMetadata, ToggleNewThreadMenu, ToggleOptionsMenu,
+    AgentDiffPane, ConversationView, CopyThreadToClipboard, ExitThread, Follow,
+    LoadThreadFromClipboard, NewTerminalThread, NewThread, OpenActiveThreadAsMarkdown,
+    OpenAgentDiff, RenameSelectedThread, ResetFastModeWarnings, ResetTrialEndUpsell,
+    ResetTrialUpsell, ShowAllSidebarThreadMetadata, ShowThreadMetadata, ToggleNewThreadMenu,
+    ToggleOptionsMenu, ToggleSessionTerminals,
     conversation_view::{
         AcpThreadViewEvent, RootThreadUpdated, ThreadView, reset_fast_mode_warnings,
     },
@@ -71,6 +74,11 @@ use collections::HashMap;
 use editor::{Editor, MultiBuffer};
 use extension_host::ExtensionStore;
 use feature_flags::{CreateThreadToolFeatureFlag, FeatureFlagAppExt as _};
+use gpui::{DragMoveEvent, EntityId, MouseButton, NavigationDirection};
+pub use session_terminals::SessionTerminalsButton;
+use session_terminals::{
+    DraggedSessionTerminalsDivider, SerializedSessionTerminals, SessionTerminals,
+};
 
 use fs::Fs;
 use futures::FutureExt as _;
@@ -98,11 +106,13 @@ use ui::{
 };
 use util::ResultExt as _;
 use workspace::{
-    CollaboratorId, DraggedSelection, DraggedTab, MultiWorkspace, PathList, SerializedPathList,
-    ToggleWorkspaceSidebar, ToggleZoom, ToolbarItemView, Workspace, WorkspaceId,
+    CollaboratorId, DraggedSelection, DraggedTab, MultiWorkspace, PanelPlace, PathList,
+    SerializedPathList, ToggleWorkspaceSidebar, ToggleZoom, ToolbarItemView, Workspace,
+    WorkspaceId,
     dock::{DockPosition, Panel, PanelEvent},
     item::{ItemEvent, ItemHandle},
     notifications::NotifyTaskExt as _,
+    pane::NavigationMode,
 };
 
 struct AgentAccountLabels {
@@ -395,6 +405,32 @@ async fn write_global_last_created_entry_kind(kvp: KeyValueStore, entry_kind: Ag
     }
 }
 
+/// The folder Claude filed a conversation under, as `claude --resume` finds it:
+/// `<config dir>/projects/<folder with every other character as ->/<id>.jsonl`.
+/// The name alone is ambiguous, so the folder is the one the conversation
+/// recorded that encodes to it.
+fn claude_conversation_folder(config_dir: &std::path::Path, session_id: &str) -> Option<PathBuf> {
+    let file_name = format!("{session_id}.jsonl");
+    let file = std::fs::read_dir(config_dir.join("projects"))
+        .ok()?
+        .flatten()
+        .map(|project| project.path().join(&file_name))
+        .find(|file| file.is_file())?;
+    let filed_under = file.parent()?.file_name()?.to_str()?.to_owned();
+    let encode = |folder: &str| {
+        folder
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect::<String>()
+    };
+    let lines = std::io::BufRead::lines(std::io::BufReader::new(std::fs::File::open(&file).ok()?));
+    lines.map_while(Result::ok).find_map(|line| {
+        let start = line.find("\"cwd\":\"")? + "\"cwd\":\"".len();
+        let folder = &line[start..start + line[start..].find('"')?];
+        (encode(folder) == filed_under).then(|| PathBuf::from(folder))
+    })
+}
+
 fn read_serialized_panel(
     workspace_id: workspace::WorkspaceId,
     kvp: &KeyValueStore,
@@ -454,6 +490,19 @@ struct SerializedAgentPanel {
     last_active_terminal_id: Option<String>,
     #[serde(default)]
     new_draft_thread_id: Option<ThreadId>,
+    /// The other open threads, kept running in the background. This fork
+    /// restores all of them, not only the active one.
+    #[serde(default)]
+    open_threads: Vec<SerializedActiveThread>,
+    /// The user picked an agent for this session, or it had a thread or terminal.
+    /// `selected_agent` is saved either way, so it does not tell.
+    #[serde(default)]
+    agent_chosen: bool,
+    /// The terminals under each agent session.
+    #[serde(default)]
+    session_terminals: Vec<SerializedSessionTerminals>,
+    #[serde(default)]
+    session_terminal_height: Option<f32>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -471,6 +520,7 @@ struct SerializedActiveThread {
 pub fn init(cx: &mut App) {
     cx.observe_new(
         |workspace: &mut Workspace, _window, _cx: &mut Context<Workspace>| {
+            session_terminals::register(workspace);
             workspace
                 .register_action(|workspace, _: &NewThread, window, cx| {
                     if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
@@ -1243,6 +1293,9 @@ pub struct AgentPanel {
     #[cfg(test)]
     test_terminal_spawn_gate: Option<futures::channel::oneshot::Receiver<()>>,
     new_thread_menu_handle: PopoverMenuHandle<ContextMenu>,
+    /// This session picked an agent: a thread or terminal was shown, or one was chosen.
+    /// Until then, opening the panel asks instead of taking the last agent picked anywhere.
+    agent_chosen: bool,
     agent_panel_menu_handle: PopoverMenuHandle<ContextMenu>,
     _extension_subscription: Option<Subscription>,
     _project_subscription: Subscription,
@@ -1256,11 +1309,18 @@ pub struct AgentPanel {
     _active_thread_focus_subscription: Option<Subscription>,
     _base_view_observation: Option<Subscription>,
     _draft_editor_observation: Option<Subscription>,
+    /// An empty draft just replaced by one for another agent: it is not kept
+    /// running, or it would save itself back to the list once connected.
+    discarded_draft: Option<EntityId>,
     _active_draft_reclaim_observation: Option<Subscription>,
     _thread_metadata_store_subscription: Subscription,
     _settings_subscription: Subscription,
+    /// Focus entering the panel: its session is where the user is now, in the
+    /// workspace's back/forward history.
+    _history_focus_subscription: Subscription,
     retained_thread_subscriptions: HashMap<ThreadId, Subscription>,
     last_context_source: Option<AgentContextSource>,
+    session_terminals: SessionTerminals,
 
     is_active: bool,
 }
@@ -1331,6 +1391,40 @@ impl AgentPanel {
             .as_ref()
             .map(|draft| draft.read(cx).thread_id);
 
+        // Threads still loading have no thread yet: their record says what they are.
+        let open_threads = self
+            .retained_threads
+            .values()
+            .filter_map(|view| {
+                let view = view.read(cx);
+                let agent_type = view.agent_key().clone();
+                if let Some(thread) = view.root_thread(cx) {
+                    let thread = thread.read(cx);
+                    return (!thread.is_draft_thread()).then(|| SerializedActiveThread {
+                        session_id: Some(thread.session_id().0.to_string()),
+                        thread_id: Some(view.thread_id),
+                        agent_type,
+                        title: thread.title().map(|title| title.to_string()),
+                        work_dirs: thread.work_dirs().map(|dirs| dirs.serialize()),
+                    });
+                }
+                let metadata = ThreadMetadataStore::try_global(cx)?
+                    .read(cx)
+                    .entry(view.thread_id)
+                    .cloned()?;
+                Some(SerializedActiveThread {
+                    session_id: Some(metadata.session_id.as_ref()?.0.to_string()),
+                    thread_id: Some(view.thread_id),
+                    agent_type,
+                    title: metadata.title.as_ref().map(|title| title.to_string()),
+                    work_dirs: Some(metadata.folder_paths().serialize()),
+                })
+            })
+            .collect::<Vec<_>>();
+
+        let agent_chosen = self.agent_chosen;
+        let session_terminals = self.serialized_session_terminals(cx);
+        let session_terminal_height = self.session_terminal_height().map(f32::from);
         let kvp = KeyValueStore::global(cx);
         self.pending_serialization = Some(cx.background_spawn(async move {
             save_serialized_panel(
@@ -1341,6 +1435,10 @@ impl AgentPanel {
                     last_active_thread,
                     last_active_terminal_id,
                     new_draft_thread_id,
+                    open_threads,
+                    agent_chosen,
+                    session_terminals,
+                    session_terminal_height,
                 },
                 kvp,
             )
@@ -1450,10 +1548,10 @@ impl AgentPanel {
                                 primary
                                     .or(fallback)
                                     .filter(|entry| !entry.archived)
-                                    .map(|entry| entry.thread_id)
+                                    .map(|entry| (entry.thread_id, Agent::from(entry.agent_id.clone())))
                             });
                             match thread_id {
-                                Some(thread_id) => Some((info, thread_id)),
+                                Some((thread_id, agent)) => Some((info, thread_id, agent)),
                                 None => {
                                     log::info!(
                                         "last active thread is archived or missing, skipping restoration"
@@ -1478,10 +1576,54 @@ impl AgentPanel {
                 None
             };
 
+            // The other open threads, by their records; archived or missing ones are skipped.
+            let mut background_threads = Vec::new();
+            let open_threads = serialized_panel
+                .as_ref()
+                .map(|panel| panel.open_threads.as_slice())
+                .unwrap_or_default();
+            if has_open_project
+                && !open_threads.is_empty()
+                && let Ok(Some((store, reload_task))) = cx.update(|_window, cx| {
+                    ThreadMetadataStore::try_global(cx).map(|store| {
+                        let reload_task = store.read(cx).reload_task();
+                        (store, reload_task)
+                    })
+                })
+            {
+                reload_task.await;
+                store.read_with(cx, |store, _cx| {
+                    for info in open_threads {
+                        if let Some(entry) = info
+                            .thread_id
+                            .and_then(|thread_id| store.entry(thread_id))
+                            .filter(|entry| !entry.archived)
+                        {
+                            background_threads.push((
+                                Agent::from(entry.agent_id.clone()),
+                                entry.thread_id,
+                                info.work_dirs.as_ref().map(PathList::deserialize),
+                                info.title.clone(),
+                            ));
+                        }
+                    }
+                });
+            }
+
             let panel = workspace.update_in(cx, |workspace, window, cx| {
                 let panel = cx.new(|cx| Self::new(workspace, window, cx));
 
                 panel.update(cx, |panel, cx| {
+                    panel.observe_wide_bottom_dock(workspace, window, cx);
+                    if let Some(serialized_panel) = serialized_panel.as_ref() {
+                        panel.restore_session_terminals(
+                            &serialized_panel.session_terminals,
+                            serialized_panel.session_terminal_height,
+                            terminal_view::default_working_directory(workspace, cx),
+                            window,
+                            cx,
+                        );
+                    }
                     let is_via_collab = panel.project.read(cx).is_via_collab();
                     // Collab workspaces only support NativeAgent; clamp any
                     // non-native choice so `set_active` can't bypass the
@@ -1509,12 +1651,15 @@ impl AgentPanel {
                     // so the draft survives reload bound to the right
                     // backend; otherwise fall back to the serialized
                     // selection, then the global last-used agent.
-                    // Keep a session's agent so users can resume it after reinstalling the agent.
-                    let restored_thread_agent = thread_to_restore.as_ref().and_then(|(info, _)| {
-                        let agent = clamp(info.agent_type.clone());
-                        (info.session_id.is_some() || panel.should_restore_agent(&agent, cx))
-                            .then_some(agent)
-                    });
+                    // The thread's record names its agent; the saved info can lack the
+                    // session while loading, and the panel's selection may be another agent.
+                    let restored_thread_agent = thread_to_restore
+                        .as_ref()
+                        .map(|(_, _, agent)| clamp(agent.clone()));
+                    panel.agent_chosen = restored_thread_agent.is_some()
+                        || terminal_to_restore.is_some()
+                        || !background_threads.is_empty()
+                        || serialized_panel.as_ref().is_some_and(|p| p.agent_chosen);
                     let initial_agent = restored_thread_agent.or_else(|| {
                         serialized_panel
                             .as_ref()
@@ -1530,6 +1675,20 @@ impl AgentPanel {
                         panel.selected_agent = agent;
                     }
 
+                    // Loaded first, so showing the active entry keeps them in the background.
+                    for (agent, thread_id, work_dirs, title) in background_threads {
+                        panel.load_agent_thread(
+                            clamp(agent),
+                            thread_id,
+                            work_dirs,
+                            title.map(Into::into),
+                            false,
+                            AgentThreadSource::AgentPanel,
+                            window,
+                            cx,
+                        );
+                    }
+
                     if let Some(metadata) = terminal_to_restore {
                         panel.restore_terminal_for_panel_load(
                             metadata,
@@ -1539,8 +1698,9 @@ impl AgentPanel {
                             window,
                             cx,
                         );
-                    } else if let Some((info, thread_id)) = thread_to_restore {
-                        let agent = panel.selected_agent.clone();
+                    } else if let Some((info, thread_id, agent)) = thread_to_restore {
+                        // Not the selected agent: restoring the other threads changed it.
+                        let agent = clamp(agent);
                         panel.load_agent_thread(
                             agent,
                             thread_id,
@@ -1568,7 +1728,7 @@ impl AgentPanel {
         })
     }
 
-    pub(crate) fn new(workspace: &Workspace, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(workspace: &Workspace, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let fs = workspace.app_state().fs.clone();
         let user_store = workspace.app_state().user_store.clone();
         let project = workspace.project();
@@ -1644,6 +1804,12 @@ impl AgentPanel {
         })
         .detach();
 
+        let focus_handle = cx.focus_handle();
+        let _history_focus_subscription =
+            cx.on_focus_in(&focus_handle, window, |this, window, cx| {
+                this.enter_history_place(window, cx)
+            });
+
         let panel = Self {
             workspace_id,
             base_view,
@@ -1654,7 +1820,7 @@ impl AgentPanel {
             fs: fs.clone(),
             language_registry,
             connection_store,
-            focus_handle: cx.focus_handle(),
+            focus_handle,
             context_server_registry,
             draft_thread: None,
             persist_selected_agent_task: Task::ready(()),
@@ -1664,6 +1830,7 @@ impl AgentPanel {
             #[cfg(test)]
             test_terminal_spawn_gate: None,
             new_thread_menu_handle: PopoverMenuHandle::default(),
+            agent_chosen: false,
             agent_panel_menu_handle: PopoverMenuHandle::default(),
 
             _extension_subscription: extension_subscription,
@@ -1678,11 +1845,14 @@ impl AgentPanel {
             new_user_onboarding_upsell_dismissed: AtomicBool::new(OnboardingUpsell::dismissed(cx)),
             _base_view_observation: None,
             _draft_editor_observation: None,
+            discarded_draft: None,
             _active_draft_reclaim_observation: None,
             _thread_metadata_store_subscription,
             _settings_subscription,
+            _history_focus_subscription,
             retained_thread_subscriptions: HashMap::default(),
             last_context_source: None,
+            session_terminals: SessionTerminals::default(),
             is_active: false,
         };
 
@@ -1828,6 +1998,93 @@ impl AgentPanel {
         self.set_base_view(thread.into(), focus, window, cx);
     }
 
+    /// Opens a thread that an agent has just forked, in this session.
+    pub(crate) fn open_forked_thread(
+        &mut self,
+        agent: Agent,
+        session_id: acp_v2::SessionId,
+        work_dirs: PathList,
+        title: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.external_thread_by_session(
+            agent,
+            session_id,
+            Some(work_dirs),
+            Some(title),
+            true,
+            AgentThreadSource::AgentPanel,
+            window,
+            cx,
+        );
+    }
+
+    /// Forks a thread (see [`ThreadView::fork`]). Forking needs the thread's
+    /// agent, so a thread that isn't open is opened first.
+    pub fn fork_thread(
+        &mut self,
+        thread_id: ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.conversation_view_for_id(&thread_id, cx).is_none() {
+            let Some(metadata) = ThreadMetadataStore::try_global(cx)
+                .and_then(|store| store.read(cx).entry(thread_id).cloned())
+            else {
+                return;
+            };
+            self.load_agent_thread(
+                Agent::from(metadata.agent_id.clone()),
+                thread_id,
+                Some(metadata.folder_paths().clone()),
+                metadata.title.clone(),
+                true,
+                AgentThreadSource::AgentPanel,
+                window,
+                cx,
+            );
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            // A thread being opened has no view until its agent has loaded it.
+            for _ in 0..300 {
+                let view = this.read_with(cx, |this, cx| {
+                    this.conversation_view_for_id(&thread_id, cx)
+                        .and_then(|view| view.read(cx).root_thread_view())
+                })?;
+                if let Some(view) = view {
+                    return view.update_in(cx, |view, window, cx| view.fork(window, cx));
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+            }
+            Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// Renames a thread. An open thread also tells its agent, when the agent
+    /// supports it (see [`ThreadView::rename`]).
+    pub fn rename_thread(
+        &mut self,
+        thread_id: ThreadId,
+        title: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(view) = self
+            .conversation_view_for_id(&thread_id, cx)
+            .and_then(|view| view.read(cx).root_thread_view())
+        {
+            view.update(cx, |view, cx| view.rename(title, window, cx));
+        } else if let Some(store) = ThreadMetadataStore::try_global(cx) {
+            store.update(cx, |store, cx| {
+                store.set_title_override(thread_id, title, cx)
+            });
+        }
+    }
+
     pub(crate) fn context_server_registry(&self) -> &Entity<ContextServerRegistry> {
         &self.context_server_registry
     }
@@ -1930,6 +2187,7 @@ impl AgentPanel {
                 ThreadMetadataStore::global(cx).update(cx, |store, cx| {
                     store.delete(old_draft_id, cx);
                 });
+                self.discarded_draft = Some(draft.entity_id());
                 self.draft_thread = None;
                 self._draft_editor_observation = None;
             }
@@ -2054,15 +2312,22 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.new_agent_thread(action.agent.clone().into(), window, cx);
+    }
+
+    /// Starts a new thread with `agent`, as picking it in the new-thread menu does.
+    pub fn new_agent_thread(&mut self, agent: Agent, window: &mut Window, cx: &mut Context<Self>) {
         if !self.has_open_project(cx) {
             return;
         }
 
-        self.selected_agent = action.agent.clone().into();
+        self.selected_agent = agent;
+        self.agent_chosen = true;
         self.activate_new_thread(true, AgentThreadSource::AgentPanel, window, cx);
     }
 
     fn set_selected_agent_and_persist(&mut self, agent: Agent, cx: &mut Context<Self>) {
+        self.agent_chosen = true;
         if self.selected_agent != agent {
             self.selected_agent = agent.clone();
             self.serialize(cx);
@@ -2363,8 +2628,12 @@ impl AgentPanel {
                 TerminalEvent::Bell => this.mark_terminal_notification(terminal_id, window, cx),
                 TerminalEvent::CloseTerminal => {
                     this.request_close_terminal_from_terminal_event(terminal_id, cx);
+                    // The session bar replaces the sidebar that closed it on this
+                    // request: the panel closes its exited terminal itself.
+                    this.close_terminal(terminal_id, window, cx);
                 }
                 TerminalEvent::BlinkChanged(_)
+                | TerminalEvent::Copied
                 | TerminalEvent::OutputReplaced
                 | TerminalEvent::SelectionsChanged
                 | TerminalEvent::NewNavigationTarget(_)
@@ -2814,9 +3083,17 @@ impl AgentPanel {
         if self.terminal_status_visible(terminal_id, window, cx) {
             return;
         }
+        // An agent CLI's terminal is notified by the session bar, with the agent's name.
+        let runs_agent = terminal
+            .view
+            .read(cx)
+            .terminal()
+            .read(cx)
+            .foreground_agent()
+            .is_some();
         let settings = AgentSettings::get_global(cx);
-        if settings.notify_when_agent_waiting != NotifyWhenAgentWaiting::Never {
-            window.request_attention();
+        if settings.notify_when_agent_waiting != NotifyWhenAgentWaiting::Never && !runs_agent {
+            super::system_notifications::request_attention(window);
             self.post_terminal_system_notification(terminal_id, &title, window, cx);
         }
     }
@@ -3134,6 +3411,7 @@ impl AgentPanel {
                 store.delete(old_draft_id, cx);
             });
 
+            self.discarded_draft = Some(draft_entity);
             self.draft_thread = None;
             self._draft_editor_observation = None;
         }
@@ -3416,6 +3694,74 @@ impl AgentPanel {
         }
     }
 
+    /// Exits a thread: stops it and closes it, keeping it in History. Shows
+    /// the most recent other open thread; with none left, closes the panel.
+    /// Empty new-thread drafts do not count as open. Stops the agent servers
+    /// no open thread uses any more.
+    pub fn exit_thread(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_thread(&id, cx);
+        self.forget_session_terminals(id, cx);
+        self.remove_retained_thread(&id);
+        let exited_active = self.active_thread_id(cx) == Some(id);
+        if exited_active {
+            // Showing another view must not retain the thread being exited.
+            self.base_view = BaseView::Uninitialized;
+        }
+
+        let open_threads = self
+            .conversation_views()
+            .into_iter()
+            .filter(|view| self.draft_has_content(view, cx))
+            .collect::<Vec<_>>();
+        if open_threads.is_empty() {
+            let drafts = self.retained_threads.keys().copied().collect::<Vec<_>>();
+            for draft in drafts {
+                self.remove_retained_thread(&draft);
+            }
+            self.base_view = BaseView::Uninitialized;
+            self.draft_thread = None;
+            self._draft_editor_observation = None;
+            self.refresh_base_view_subscriptions(window, cx);
+            let workspace = self.workspace.clone();
+            window.defer(cx, move |window, cx| {
+                workspace
+                    .update(cx, |workspace, cx| {
+                        workspace.close_panel::<Self>(window, cx)
+                    })
+                    .ok();
+            });
+        } else if exited_active {
+            let next = open_threads
+                .iter()
+                .max_by_key(|view| view.read(cx).updated_at(cx))
+                .map(|view| view.read(cx).thread_id);
+            if let Some(conversation_view) =
+                next.and_then(|next| self.remove_retained_thread(&next))
+            {
+                self.set_base_view(
+                    BaseView::AgentThread { conversation_view },
+                    true,
+                    window,
+                    cx,
+                );
+            }
+        }
+
+        let in_use = self
+            .conversation_views()
+            .iter()
+            .chain(self.draft_thread.as_ref())
+            .map(|view| view.read(cx).agent_key().clone())
+            .collect::<HashSet<_>>();
+        self.connection_store.update(cx, |store, cx| {
+            store.stop_unused_connections(&in_use, cx);
+        });
+
+        self.serialize(cx);
+        cx.emit(AgentPanelEvent::ActiveViewChanged);
+        cx.notify();
+    }
+
     pub fn ephemeral_draft_thread_id(&self, cx: &App) -> Option<ThreadId> {
         let draft = self.draft_thread.as_ref()?;
         let draft = draft.read(cx);
@@ -3454,6 +3800,12 @@ impl AgentPanel {
             });
         });
         true
+    }
+
+    pub fn terminal_views(&self) -> impl Iterator<Item = (TerminalId, &Entity<TerminalView>)> {
+        self.terminals
+            .iter()
+            .map(|(id, terminal)| (*id, &terminal.view))
     }
 
     pub fn terminals(&self, cx: &App) -> Vec<AgentPanelTerminalInfo> {
@@ -3655,7 +4007,7 @@ impl AgentPanel {
         self.ensure_native_agent_connection(cx);
         let Some(connect_task) = self.connection_store.update(cx, |store, cx| {
             store
-                .entry(&Agent::NativeAgent)
+                .entry(&Agent::NativeAgent, cx)
                 .map(|entry| entry.read(cx).wait_for_connection())
         }) else {
             return;
@@ -4250,34 +4602,36 @@ impl AgentPanel {
         false
     }
 
+    /// Points the threads that have not started yet at the project's new
+    /// folders. In this fork a session's folder is editor state only: a thread
+    /// with messages keeps the folder it runs in, so it always reopens there.
     fn update_thread_work_dirs(&self, cx: &mut Context<Self>) {
         let new_work_dirs = self.project.read(cx).default_path_list(cx);
         let new_worktree_paths = self.project.read(cx).worktree_paths(cx);
 
-        if let Some(conversation_view) = self.active_conversation_view() {
-            conversation_view.update(cx, |conversation_view, cx| {
-                conversation_view.set_work_dirs(new_work_dirs.clone(), cx);
-            });
-        }
-
-        for conversation_view in self.retained_threads.values() {
-            conversation_view.update(cx, |conversation_view, cx| {
-                conversation_view.set_work_dirs(new_work_dirs.clone(), cx);
-            });
+        let drafts = self
+            .conversation_views()
+            .into_iter()
+            .chain(self.draft_thread.clone())
+            .filter(|view| {
+                view.read(cx)
+                    .root_thread(cx)
+                    .is_some_and(|thread| thread.read(cx).is_draft_thread())
+            })
+            .collect::<Vec<_>>();
+        for view in &drafts {
+            view.update(cx, |view, cx| view.set_work_dirs(new_work_dirs.clone(), cx));
         }
 
         if self.project.read(cx).is_via_collab() {
             return;
         }
 
-        // Update metadata store so threads' path lists stay in sync with
-        // the project's current worktrees. Without this, threads saved
-        // before a worktree was added would have stale paths and not
-        // appear under the correct sidebar group.
-        let mut thread_ids: Vec<ThreadId> = self.retained_threads.keys().copied().collect();
-        if let Some(active_id) = self.active_thread_id(cx) {
-            thread_ids.push(active_id);
-        }
+        // Keep the drafts' records in step, so they show under the right folder.
+        let thread_ids = drafts
+            .iter()
+            .map(|view| view.read(cx).thread_id)
+            .collect::<Vec<_>>();
         if !thread_ids.is_empty() {
             ThreadMetadataStore::global(cx).update(cx, |store, cx| {
                 store.update_worktree_paths(&thread_ids, new_worktree_paths, cx);
@@ -4289,6 +4643,9 @@ impl AgentPanel {
         let BaseView::AgentThread { conversation_view } = old_view else {
             return;
         };
+        if self.discarded_draft.take() == Some(conversation_view.entity_id()) {
+            return;
+        }
 
         if self
             .draft_thread
@@ -4411,6 +4768,7 @@ impl AgentPanel {
     ) {
         let old_view = std::mem::replace(&mut self.base_view, new_view);
         self.retain_running_thread(old_view, cx);
+        self.agent_chosen = true;
 
         if let BaseView::AgentThread { conversation_view } = &self.base_view {
             let conversation_view = conversation_view.read(cx);
@@ -4425,6 +4783,10 @@ impl AgentPanel {
 
         if focus {
             self.activation_focus_handle(cx).focus(window, cx);
+        }
+        // Switching sessions in view is a step in the back/forward history.
+        if focus || self.focus_handle.contains_focused(window, cx) {
+            self.enter_history_place(window, cx);
         }
         cx.emit(AgentPanelEvent::ActiveViewChanged);
     }
@@ -4477,6 +4839,10 @@ impl AgentPanel {
                 None
             }
         };
+        // The workspace may be updating this panel: sync after it.
+        cx.defer_in(window, |this, window, cx| {
+            this.sync_wide_terminals(window, cx)
+        });
         self.serialize(cx);
     }
 
@@ -4559,6 +4925,41 @@ impl AgentPanel {
         );
     }
 
+    /// Shows a thread that is already in memory, either as the ephemeral
+    /// draft pointer or in retained_threads, without touching storage.
+    fn show_thread_in_memory(
+        &mut self,
+        thread_id: ThreadId,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(draft) = self.draft_thread.clone()
+            && draft.read(cx).thread_id == thread_id
+        {
+            self.set_base_view(
+                BaseView::AgentThread {
+                    conversation_view: draft,
+                },
+                focus,
+                window,
+                cx,
+            );
+            return true;
+        }
+        if let Some(conversation_view) = self.remove_retained_thread(&thread_id) {
+            self.try_make_empty_draft_ephemeral(conversation_view.clone(), cx);
+            self.set_base_view(
+                BaseView::AgentThread { conversation_view },
+                focus,
+                window,
+                cx,
+            );
+            return true;
+        }
+        false
+    }
+
     pub fn load_agent_thread(
         &mut self,
         agent: Agent,
@@ -4584,30 +4985,7 @@ impl AgentPanel {
             }
         }
 
-        // Check if the thread is already in memory — either as the
-        // ephemeral draft pointer or in retained_threads. Either way we
-        // can just reactivate without touching storage.
-        if let Some(draft) = self.draft_thread.clone()
-            && draft.read(cx).thread_id == thread_id
-        {
-            self.set_base_view(
-                BaseView::AgentThread {
-                    conversation_view: draft,
-                },
-                focus,
-                window,
-                cx,
-            );
-            return;
-        }
-        if let Some(conversation_view) = self.remove_retained_thread(&thread_id) {
-            self.try_make_empty_draft_ephemeral(conversation_view.clone(), cx);
-            self.set_base_view(
-                BaseView::AgentThread { conversation_view },
-                focus,
-                window,
-                cx,
-            );
+        if self.show_thread_in_memory(thread_id, focus, window, cx) {
             return;
         }
 
@@ -4615,14 +4993,63 @@ impl AgentPanel {
         // also seed the message editor with any prompt text the user had
         // typed before closing the window (persisted in the scoped kvp
         // draft-prompt store).
-        let (is_draft, saved_title) = ThreadMetadataStore::try_global(cx)
-            .and_then(|store| {
-                store
-                    .read(cx)
-                    .entry(thread_id)
-                    .map(|metadata| (metadata.is_draft(), metadata.title.clone()))
-            })
-            .unwrap_or((false, None));
+        let (is_draft, saved_title, saved_session, saved_folders) =
+            ThreadMetadataStore::try_global(cx)
+                .and_then(|store| {
+                    store.read(cx).entry(thread_id).map(|metadata| {
+                        (
+                            metadata.is_draft(),
+                            metadata.title.clone(),
+                            metadata.session_id.clone(),
+                            metadata.folder_paths().clone(),
+                        )
+                    })
+                })
+                .unwrap_or((false, None, None, PathList::default()));
+        // A thread runs in its own folders, whatever the caller saved.
+        let mut work_dirs = if is_draft || saved_folders.is_empty() {
+            work_dirs
+        } else {
+            Some(saved_folders)
+        };
+        // Claude finds a conversation only in the folder it filed it under,
+        // which can differ from the folder it reports for it. Its config folder:
+        // the agent's `CLAUDE_CONFIG_DIR`, else `~/.claude`.
+        let claude_dir = match &agent {
+            Agent::Custom { id }
+                if self.project.read(cx).is_local()
+                    && agent_servers::agent_logo(id, cx) == Some(IconName::AiClaude) =>
+            {
+                Some(
+                    crate::agent_connection_store::agent_folder(
+                        &id.0,
+                        &[],
+                        "CLAUDE_CONFIG_DIR",
+                        cx,
+                    )
+                    .unwrap_or_else(|| util::paths::home_dir().join(".claude")),
+                )
+            }
+            _ => None,
+        };
+        if let Some(folder) = saved_session
+            .as_ref()
+            .zip(claude_dir)
+            .and_then(|(session, dir)| claude_conversation_folder(&dir, session.0.as_ref()))
+            .map(|folder| PathList::new(&[folder]))
+            .filter(|folder| work_dirs.as_ref() != Some(folder))
+        {
+            if let Some(store) = ThreadMetadataStore::try_global(cx) {
+                store.update(cx, |store, cx| {
+                    store.update_worktree_paths(
+                        &[thread_id],
+                        project::WorktreePaths::from_folder_paths(&folder),
+                        cx,
+                    );
+                });
+            }
+            work_dirs = Some(folder);
+        }
         // Callers such as thread mentions pass a title captured when they were
         // created, which can be stale or the default title. Restoring that on
         // load would overwrite the title this thread last showed.
@@ -5236,6 +5663,10 @@ impl AgentPanel {
             if self.pending_terminal_spawn.is_some() {
                 return;
             }
+            // A new session with several agents: the panel lists them to pick from.
+            if self.asks_for_agent(cx) {
+                return;
+            }
             if self.should_create_terminal_for_new_entry(cx) {
                 let terminal_id = TerminalId::new();
                 self.pending_terminal_spawn = Some(terminal_id);
@@ -5258,6 +5689,56 @@ impl AgentPanel {
                 self.activate_draft(false, AgentThreadSource::AgentPanel, window, cx);
             }
         }
+    }
+
+    /// No agent chosen for this session yet, and there is more than one to choose from.
+    fn asks_for_agent(&self, cx: &App) -> bool {
+        !self.agent_chosen
+            && !self.project.read(cx).is_via_collab()
+            && !AllAgentServersSettings::get_global(cx).is_empty()
+    }
+
+    /// The agents to start this session's first thread with, instead of the last one picked anywhere.
+    fn render_agent_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let store = self.project.read(cx).agent_server_store().read(cx);
+        let external = store
+            .external_agents()
+            .map(|id| {
+                let name = store.agent_display_name(id).unwrap_or_else(|| id.0.clone());
+                let icon = store
+                    .agent_icon(id)
+                    .map(Icon::from_external_svg)
+                    .unwrap_or_else(|| {
+                        Icon::new(agent_servers::agent_logo(id, cx).unwrap_or(IconName::Sparkle))
+                    });
+                (name, icon, Agent::Custom { id: id.clone() })
+            })
+            .sorted_unstable_by_key(|(name, _, _)| name.to_lowercase());
+        let agents = std::iter::once((
+            SharedString::from("Zed Agent"),
+            Icon::new(IconName::ZedAgent),
+            Agent::NativeAgent,
+        ))
+        .chain(external);
+        v_flex()
+            .flex_1()
+            .p_2()
+            .gap_0p5()
+            .child(
+                div()
+                    .px_2()
+                    .pb_1()
+                    .child(Label::new("Start this space with").color(Color::Muted)),
+            )
+            .children(agents.enumerate().map(|(ix, (name, icon, agent))| {
+                ui::ListItem::new(("pick-agent", ix))
+                    .start_slot(icon.size(IconSize::Small).color(Color::Muted))
+                    .child(Label::new(name))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.set_selected_agent_and_persist(agent.clone(), cx);
+                        this.activate_new_thread(true, AgentThreadSource::AgentPanel, window, cx);
+                    }))
+            }))
     }
 
     fn create_initial_terminal(
@@ -5487,6 +5968,26 @@ impl AgentPanel {
             VisibleSurface::AgentThread(_) | VisibleSurface::Terminal(_)
         ) && self.has_open_project(cx)
             && !self.is_title_editor_focused(window, cx)
+    }
+
+    /// Which agent profile runs the shown session, after its title.
+    fn render_thread_profile(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        let VisibleSurface::AgentThread(conversation_view) = self.visible_surface() else {
+            return None;
+        };
+        let profile = conversation_view
+            .read(cx)
+            .root_thread_view()?
+            .read(cx)
+            .agent_display_name
+            .clone();
+        Some(
+            Label::new(profile)
+                .size(LabelSize::Small)
+                .color(Color::Muted)
+                .single_line()
+                .flex_none(),
+        )
     }
 
     fn render_title_view(&self, window: &mut Window, cx: &Context<Self>) -> AnyElement {
@@ -5798,6 +6299,34 @@ impl AgentPanel {
                                 let root_thread_view =
                                     conversation_view.read(cx).root_thread_view();
                                 if let Some(thread_view) = root_thread_view {
+                                    menu = menu.entry("Rename Thread", None, {
+                                        let title_editor =
+                                            thread_view.read(cx).title_editor.clone();
+                                        move |window, cx| {
+                                            // After the menu has closed and given focus back.
+                                            let title_editor = title_editor.clone();
+                                            window.defer(cx, move |window, cx| {
+                                                title_editor.update(cx, |editor, cx| {
+                                                    editor.select_all(
+                                                        &editor::actions::SelectAll,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                    editor.focus_handle(cx).focus(window, cx);
+                                                });
+                                            });
+                                        }
+                                    });
+                                    let thread = thread_view.read(cx).thread.clone();
+                                    if thread.read(cx).connection().supports_fork_session() {
+                                        menu = menu.entry("Fork Thread", None, {
+                                            let thread_view = thread_view.clone();
+                                            move |window, cx| {
+                                                thread_view
+                                                    .update(cx, |view, cx| view.fork(window, cx));
+                                            }
+                                        });
+                                    }
                                     let workspace = workspace.clone();
                                     menu = menu.entry("Open Thread as Markdown", None, {
                                         move |window, cx| {
@@ -6090,6 +6619,8 @@ impl AgentPanel {
                                 })
                                 .sorted_unstable_by_key(|e| e.display_name.to_lowercase())
                                 .collect::<Vec<_>>();
+                            let mut agent_items = agent_items;
+                            crate::agent_order::sort_agents(&mut agent_items, |item| &item.id, cx);
 
                             if !agent_items.is_empty() {
                                 menu = menu.separator().header("External Agents");
@@ -6108,7 +6639,10 @@ impl AgentPanel {
                                 if let Some(icon_path) = icon_path {
                                     entry = entry.custom_icon_svg(icon_path);
                                 } else {
-                                    entry = entry.icon(IconName::Sparkle);
+                                    entry = entry.icon(
+                                        agent_servers::agent_logo(&item.id, cx)
+                                            .unwrap_or(IconName::Sparkle),
+                                    );
                                 }
 
                                 entry = entry
@@ -6175,7 +6709,11 @@ impl AgentPanel {
         let selected_agent_builtin_icon = if showing_terminal {
             Some(IconName::Terminal)
         } else {
-            self.selected_agent.icon()
+            match &self.selected_agent {
+                Agent::Custom { id } => agent_servers::agent_logo(id, cx),
+                _ => None,
+            }
+            .or_else(|| self.selected_agent.icon())
         };
         let selected_agent_label_for_tooltip = selected_agent_label.clone();
 
@@ -6257,7 +6795,12 @@ impl AgentPanel {
             .justify_between();
 
         let empty_thread_title = matches!(mode, ToolbarMode::EmptyThread).then(|| {
-            Label::new(format!("New {} Thread", selected_agent_label))
+            let title = if self.asks_for_agent(cx) {
+                "Pick an agent".into()
+            } else {
+                format!("New {} Thread", selected_agent_label)
+            };
+            Label::new(title)
                 .color(Color::Muted)
                 .truncate()
                 .into_any_element()
@@ -6301,9 +6844,11 @@ impl AgentPanel {
                         .gap(DynamicSpacing::Base04.rems(cx))
                         .pl(DynamicSpacing::Base04.rems(cx))
                         .child(selected_agent.into_any_element())
-                        .child(match empty_thread_title {
-                            Some(title) => title,
-                            None => self.render_title_view(window, cx),
+                        .map(|this| match empty_thread_title {
+                            Some(title) => this.child(title),
+                            None => this
+                                .child(self.render_title_view(window, cx))
+                                .children(self.render_thread_profile(cx)),
                         }),
                 )
                 .child(
@@ -6314,6 +6859,53 @@ impl AgentPanel {
                         .gap_1()
                         .children(sandbox_status)
                         .when(can_create_entries, |this| this.child(new_thread_menu))
+                        // A thread still loading, or that failed to, can be exited too.
+                        .when(
+                            matches!(mode, ToolbarMode::ActiveThread)
+                                || self
+                                    .active_conversation_view()
+                                    .is_some_and(|view| view.read(cx).root_thread_view().is_none()),
+                            |this| {
+                                let focus_handle = self.focus_handle(cx);
+                                this.child(
+                                    IconButton::new("exit_thread", IconName::Close)
+                                        .icon_size(IconSize::Small)
+                                        .tooltip(move |_window, cx| {
+                                            Tooltip::for_action_in(
+                                                "Exit Thread",
+                                                &ExitThread,
+                                                &focus_handle,
+                                                cx,
+                                            )
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            if let Some(id) = this.active_thread_id(cx) {
+                                                this.exit_thread_asking(id, window, cx);
+                                            }
+                                        })),
+                                )
+                            },
+                        )
+                        .when(
+                            matches!(mode, ToolbarMode::EmptyThread | ToolbarMode::ActiveThread),
+                            |this| {
+                                this.child(
+                                    IconButton::new("session-terminals", IconName::Terminal)
+                                        .icon_size(IconSize::Small)
+                                        .toggle_state(self.session_terminals_shown(cx))
+                                        .tooltip(|_, cx| {
+                                            Tooltip::for_action(
+                                                "Terminals Under This Agent Session",
+                                                &ToggleSessionTerminals,
+                                                cx,
+                                            )
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_session_terminals(window, cx)
+                                        })),
+                                )
+                            },
+                        )
                         .child(full_screen_button)
                         .child(self.render_panel_options_menu(window, cx)),
                 )
@@ -6675,6 +7267,100 @@ impl AgentPanel {
         key_context.add("AgentPanel");
         key_context
     }
+
+    /// The session shown, as a place in the workspace's back/forward history,
+    /// which mixes it with the editor's steps.
+    fn history_place(&self, cx: &App) -> Option<PanelPlace> {
+        match &self.base_view {
+            BaseView::AgentThread { conversation_view } => {
+                let thread_id = conversation_view.read(cx).thread_id;
+                Some(PanelPlace {
+                    id: format!("agent-thread-{thread_id:?}").into(),
+                    restore: Rc::new(move |workspace, window, cx| {
+                        let Some(panel) = workspace.panel::<AgentPanel>(cx) else {
+                            return false;
+                        };
+                        let Some(metadata) = ThreadMetadataStore::try_global(cx)
+                            .and_then(|store| store.read(cx).entry(thread_id).cloned())
+                        else {
+                            return false;
+                        };
+                        // Not while the workspace is being updated.
+                        let workspace = cx.entity();
+                        window.defer(cx, move |window, cx| {
+                            panel.update(cx, |panel, cx| {
+                                panel.load_agent_thread(
+                                    Agent::from(metadata.agent_id.clone()),
+                                    thread_id,
+                                    Some(metadata.folder_paths().clone()),
+                                    metadata.title.clone(),
+                                    true,
+                                    AgentThreadSource::AgentPanel,
+                                    window,
+                                    cx,
+                                )
+                            });
+                            workspace.update(cx, |workspace, cx| {
+                                workspace.focus_panel::<AgentPanel>(window, cx);
+                            });
+                        });
+                        true
+                    }),
+                })
+            }
+            BaseView::Terminal { terminal_id } => {
+                let terminal_id = *terminal_id;
+                Some(PanelPlace {
+                    id: format!("agent-terminal-{terminal_id:?}").into(),
+                    restore: Rc::new(move |workspace, window, cx| {
+                        let Some(panel) = workspace.panel::<AgentPanel>(cx) else {
+                            return false;
+                        };
+                        if !panel.read(cx).terminals.contains_key(&terminal_id) {
+                            return false;
+                        }
+                        let workspace = cx.entity();
+                        window.defer(cx, move |window, cx| {
+                            panel.update(cx, |panel, cx| {
+                                panel.activate_terminal(terminal_id, true, window, cx)
+                            });
+                            workspace.update(cx, |workspace, cx| {
+                                workspace.focus_panel::<AgentPanel>(window, cx);
+                            });
+                        });
+                        true
+                    }),
+                })
+            }
+            BaseView::Uninitialized => None,
+        }
+    }
+
+    /// The shown session is where the user is now. Deferred: the workspace
+    /// may be updating this panel.
+    fn enter_history_place(&self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.defer_in(window, |this, window, cx| {
+            let (Some(place), Some(workspace)) = (this.history_place(cx), this.workspace.upgrade())
+            else {
+                return;
+            };
+            workspace.update(cx, |workspace, cx| {
+                workspace.enter_panel_place(place, window, cx)
+            });
+        });
+    }
+
+    /// Back or forward (mouse buttons or keys) from the panel.
+    fn navigate(&self, mode: NavigationMode, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        window.defer(cx, move |window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.navigate_from_panel(mode, window, cx)
+            })
+        });
+    }
 }
 
 impl Render for AgentPanel {
@@ -6694,6 +7380,28 @@ impl Render for AgentPanel {
             .size_full()
             .justify_between()
             .track_focus(&self.focus_handle)
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(|this, _, window, cx| {
+                    this.navigate(NavigationMode::GoingBack, window, cx)
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(|this, _, window, cx| {
+                    this.navigate(NavigationMode::GoingForward, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &workspace::pane::GoBack, window, cx| {
+                    this.navigate(NavigationMode::GoingBack, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &workspace::pane::GoForward, window, cx| {
+                    this.navigate(NavigationMode::GoingForward, window, cx)
+                }),
+            )
             .bg(cx.theme().colors().panel_background)
             .on_action(cx.listener(|this, action: &NewThread, window, cx| {
                 this.new_thread(action, window, cx);
@@ -6701,6 +7409,11 @@ impl Render for AgentPanel {
             .on_action(cx.listener(|this, _: &NewTerminalThread, window, cx| {
                 cx.stop_propagation();
                 this.new_terminal(None, AgentThreadSource::AgentPanel, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ExitThread, window, cx| {
+                if let Some(id) = this.active_thread_id(cx) {
+                    this.exit_thread_asking(id, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &RenameSelectedThread, window, cx| {
                 let Some(terminal_id) = this.active_terminal_id() else {
@@ -6719,6 +7432,11 @@ impl Render for AgentPanel {
             .on_action(cx.listener(Self::reset_font_size))
             .on_action(cx.listener(Self::toggle_zoom))
             .on_action(cx.listener(Self::toggle_terminal_thread_search))
+            .on_drag_move(cx.listener(
+                |this, event: &DragMoveEvent<DraggedSessionTerminalsDivider>, _, cx| {
+                    this.resize_session_terminals(event, cx)
+                },
+            ))
             .on_action(cx.listener(|this, _: &ReauthenticateAgent, window, cx| {
                 if let Some(conversation_view) = this.active_conversation_view() {
                     conversation_view.update(cx, |conversation_view, cx| {
@@ -6739,10 +7457,25 @@ impl Render for AgentPanel {
                 VisibleSurface::Uninitialized if !self.has_open_project(cx) => {
                     parent.child(self.render_no_project_state(cx))
                 }
+                VisibleSurface::Uninitialized if self.asks_for_agent(cx) => {
+                    parent.child(self.render_agent_picker(cx))
+                }
                 VisibleSurface::Uninitialized => parent,
-                VisibleSurface::AgentThread(conversation_view) => parent
-                    .child(conversation_view.clone())
-                    .child(self.render_drag_target(cx)),
+                VisibleSurface::AgentThread(conversation_view) => {
+                    match self.render_session_terminals(cx) {
+                        Some(terminals) => parent
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
+                                    .child(conversation_view.clone()),
+                            )
+                            .child(terminals),
+                        None => parent.child(conversation_view.clone()),
+                    }
+                    .child(self.render_drag_target(cx))
+                }
                 VisibleSurface::Terminal(terminal_view) => {
                     let search_bar = self
                         .active_terminal_id()

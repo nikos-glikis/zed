@@ -1,14 +1,21 @@
-use std::rc::{Rc, Weak};
+use std::{
+    path::{Path, PathBuf},
+    rc::{Rc, Weak},
+    sync::Arc,
+};
 
 use acp_thread::{AgentConnection, LoadError};
 use agent_servers::{AcpConnection, AcpDebugMessage, AcpV2Connection};
 use agent_servers::{AgentServer, AgentServerDelegate};
 use anyhow::Result;
-use collections::HashMap;
+use collections::{HashMap, HashSet};
 use futures::{FutureExt, future::Shared};
 use gpui::{App, AppContext, Context, Entity, EventEmitter, SharedString, Subscription, Task};
 
-use project::{AgentServerStore, AgentServersUpdated, Project};
+use project::agent_server_store::{AllAgentServersSettings, CustomAgentServerSettings};
+use project::{AgentId, AgentServerStore, AgentServersUpdated, Project};
+use settings::SettingsStore;
+use ui::IconName;
 use watch::Receiver;
 
 use crate::Agent;
@@ -84,9 +91,14 @@ impl ActiveAcpConnection {
     }
 }
 
+/// An agent's process, per folder whose shell environment it runs with: the
+/// folder of the threads it serves, or the project's first folder when it was
+/// started. A thread keeps its folder, so it keeps that folder's PATH and tools.
+type ConnectionKey = (Agent, Option<Arc<Path>>);
+
 pub struct AgentConnectionStore {
     project: Entity<Project>,
-    entries: HashMap<Agent, Entity<AgentConnectionEntry>>,
+    entries: HashMap<ConnectionKey, Entity<AgentConnectionEntry>>,
     owned_connections: Vec<Weak<dyn AgentConnection>>,
     shutdown: Option<watch::Sender<()>>,
     _subscriptions: Vec<Subscription>,
@@ -124,23 +136,66 @@ impl AgentConnectionStore {
         }
     }
 
+    /// Stops the agent servers no open thread uses. They start again when a
+    /// thread needs them.
+    pub fn stop_unused_connections(&mut self, in_use: &HashSet<Agent>, cx: &mut Context<Self>) {
+        self.entries
+            .retain(|(agent, _), entry| match entry.read(cx) {
+                AgentConnectionEntry::Connected(state) if !in_use.contains(agent) => {
+                    state.connection.shutdown();
+                    false
+                }
+                _ => true,
+            });
+        cx.notify();
+    }
+
     pub fn project(&self) -> &Entity<Project> {
         &self.project
     }
 
-    pub fn entry(&self, key: &Agent) -> Option<&Entity<AgentConnectionEntry>> {
-        self.entries.get(key)
+    /// The folder whose environment the agent's process runs with: the given
+    /// one, or the project's first folder. Zed's own agent runs inside Zed, so
+    /// it has one process for all folders.
+    fn environment_dir(
+        &self,
+        agent: &Agent,
+        environment_dir: Option<Arc<Path>>,
+        cx: &App,
+    ) -> Option<Arc<Path>> {
+        if *agent == Agent::NativeAgent {
+            return None;
+        }
+        environment_dir.or_else(|| {
+            self.project
+                .read(cx)
+                .default_path_list(cx)
+                .paths()
+                .first()
+                .map(|path| Arc::from(path.as_path()))
+        })
+    }
+
+    /// The agent's process for the project's first folder, or else any of its
+    /// processes.
+    pub fn entry(&self, key: &Agent, cx: &App) -> Option<&Entity<AgentConnectionEntry>> {
+        let default_key = (key.clone(), self.environment_dir(key, None, cx));
+        self.entries.get(&default_key).or_else(|| {
+            self.entries
+                .iter()
+                .find(|((agent, _), _)| agent == key)
+                .map(|(_, entry)| entry)
+        })
     }
 
     pub fn connection_status(&self, key: &Agent, cx: &App) -> AgentConnectionStatus {
-        self.entries
-            .get(key)
+        self.entry(key, cx)
             .map(|entry| entry.read(cx).status())
             .unwrap_or(AgentConnectionStatus::Disconnected)
     }
 
     pub fn agent_version(&self, key: &Agent, cx: &App) -> Option<SharedString> {
-        match self.entries.get(key)?.read(cx) {
+        match self.entry(key, cx)?.read(cx) {
             AgentConnectionEntry::Connected(state) => state.connection.agent_version(),
             AgentConnectionEntry::Connecting { .. } | AgentConnectionEntry::Error { .. } => None,
         }
@@ -173,13 +228,14 @@ impl AgentConnectionStore {
         server: Rc<dyn AgentServer>,
         cx: &mut Context<Self>,
     ) -> Entity<AgentConnectionEntry> {
-        if let Some(entry) = self.entries.get(&key) {
+        let connection_key = (key.clone(), self.environment_dir(&key, None, cx));
+        if let Some(entry) = self.entries.get(&connection_key) {
             if matches!(entry.read(cx), AgentConnectionEntry::Connecting { .. }) {
                 return entry.clone();
             }
         }
 
-        self.entries.remove(&key);
+        self.entries.remove(&connection_key);
         self.request_connection(key, server, cx)
     }
 
@@ -189,12 +245,26 @@ impl AgentConnectionStore {
         server: Rc<dyn AgentServer>,
         cx: &mut Context<Self>,
     ) -> Entity<AgentConnectionEntry> {
+        self.request_connection_in(key, None, server, cx)
+    }
+
+    /// The agent's process running with the shell environment of
+    /// `environment_dir`, started if there is none yet.
+    pub fn request_connection_in(
+        &mut self,
+        agent: Agent,
+        environment_dir: Option<Arc<Path>>,
+        server: Rc<dyn AgentServer>,
+        cx: &mut Context<Self>,
+    ) -> Entity<AgentConnectionEntry> {
+        let environment_dir = self.environment_dir(&agent, environment_dir, cx);
+        let key = (agent, environment_dir.clone());
         if let Some(entry) = self.entries.get(&key) {
             return entry.clone();
         }
 
         let (mut new_version_rx, mut loading_status_rx, connect_task) =
-            self.start_connection(server, cx);
+            self.start_connection(server, environment_dir, cx);
         let connect_task = connect_task.shared();
 
         let entry = cx.new(|_cx| AgentConnectionEntry::Connecting {
@@ -315,7 +385,7 @@ impl AgentConnectionStore {
         cx: &mut Context<Self>,
     ) {
         let store = store.read(cx);
-        self.entries.retain(|key, _| match key {
+        self.entries.retain(|(key, _), _| match key {
             Agent::NativeAgent => true,
             Agent::Custom { id } => store.external_agents.contains_key(id),
             #[cfg(any(test, feature = "test-support"))]
@@ -327,6 +397,7 @@ impl AgentConnectionStore {
     fn start_connection(
         &self,
         server: Rc<dyn AgentServer>,
+        environment_dir: Option<Arc<Path>>,
         cx: &mut Context<Self>,
     ) -> (
         Receiver<Option<String>>,
@@ -341,7 +412,8 @@ impl AgentConnectionStore {
             agent_server_store,
             Some(new_version_tx),
             Some(loading_status_tx),
-        );
+        )
+        .with_environment_dir(environment_dir);
 
         let shutdown = self.shutdown.as_ref().map(watch::Sender::receiver);
         let connect_task =
@@ -557,4 +629,140 @@ mod tests {
         );
         assert_eq!(connection.shutdown_calls(), 1);
     }
+}
+
+/// The account an agent profile is logged in with.
+pub struct AgentAccount {
+    pub email: String,
+    pub plan: Option<String>,
+    pub organization: Option<String>,
+    pub is_claude: bool,
+    /// The login file it was read from.
+    pub file: PathBuf,
+}
+
+/// An environment variable of an agent: from `running`, the environment of its
+/// process when known (a terminal agent), else its `agent_servers` settings, else
+/// Zed's own environment, which agent processes inherit.
+pub fn agent_variable(
+    agent: &str,
+    running: &[(String, String)],
+    name: &str,
+    cx: &App,
+) -> Option<String> {
+    let from_settings = || match cx
+        .global::<SettingsStore>()
+        .get::<AllAgentServersSettings>(None)
+        .get(agent)?
+    {
+        CustomAgentServerSettings::Custom { command, .. } => {
+            command.env.as_ref()?.get(name).cloned()
+        }
+        CustomAgentServerSettings::Registry { env, .. } => env.get(name).cloned(),
+    };
+    running
+        .iter()
+        .find(|(variable, _)| variable == name)
+        .map(|(_, value)| value.clone())
+        .or_else(from_settings)
+        .or_else(|| std::env::var(name).ok())
+        .filter(|value| !value.is_empty())
+}
+
+/// The folder an agent's environment variable names, such as its `CODEX_HOME`.
+pub fn agent_folder(
+    agent: &str,
+    running: &[(String, String)],
+    name: &str,
+    cx: &App,
+) -> Option<PathBuf> {
+    let folder = agent_variable(agent, running, name, cx)?;
+    Some(match folder.strip_prefix("~/") {
+        Some(rest) => util::paths::home_dir().join(rest),
+        None => PathBuf::from(folder),
+    })
+}
+
+/// Reads the account an agent is logged in with from its CLI's login file, each
+/// time, so a new login shows at once: `~/.claude.json` for Claude Code,
+/// `~/.codex/auth.json` for Codex, or the same files in the folder its
+/// `CLAUDE_CONFIG_DIR` or `CODEX_HOME` names. That folder comes from, in order:
+/// `running`, the environment of the agent's process when known (a terminal
+/// agent); the agent's `agent_servers` settings; Zed's own environment.
+/// `agent` is an agent server's id, or a terminal agent's launcher.
+/// None for a Claude login by API key, Bedrock or Vertex, which has no account
+/// to show, and for other agents.
+pub fn agent_account(agent: &str, running: &[(String, String)], cx: &App) -> Option<AgentAccount> {
+    let home = util::paths::home_dir();
+    let variable = |name: &str| agent_variable(agent, running, name, cx);
+    let folder = |name: &str| agent_folder(agent, running, name, cx);
+    let read_json = |file: &Path| -> Option<serde_json::Value> {
+        serde_json::from_str(&std::fs::read_to_string(file).ok()?).ok()
+    };
+    let text = |value: &serde_json::Value, pointer: &str| {
+        value.pointer(pointer)?.as_str().map(str::to_string)
+    };
+    let capitalize = |word: &str| {
+        let mut chars = word.chars();
+        chars
+            .next()
+            .map(|first| first.to_uppercase().chain(chars).collect())
+            .unwrap_or_default()
+    };
+    // Which CLI it is: from the running agent's folders, else the agent server's
+    // command, environment or name.
+    let logo = if running.iter().any(|(name, _)| name == "CLAUDE_CONFIG_DIR") {
+        Some(IconName::AiClaude)
+    } else if running.iter().any(|(name, _)| name == "CODEX_HOME") {
+        Some(IconName::AiOpenAi)
+    } else {
+        agent_servers::agent_logo(&AgentId::new(agent.to_string()), cx)
+    };
+
+    if logo == Some(IconName::AiClaude) {
+        let api_login = [
+            "ANTHROPIC_API_KEY",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+        ]
+        .iter()
+        .any(|name| variable(name).is_some());
+        if api_login {
+            return None;
+        }
+        let file = folder("CLAUDE_CONFIG_DIR")
+            .map(|dir| dir.join(".claude.json"))
+            .unwrap_or_else(|| home.join(".claude.json"));
+        let json = read_json(&file)?;
+        let plan = text(&json, "/oauthAccount/organizationType")
+            .map(|plan| capitalize(plan.strip_prefix("claude_").unwrap_or(&plan)));
+        return Some(AgentAccount {
+            email: text(&json, "/oauthAccount/emailAddress")?,
+            plan,
+            organization: text(&json, "/oauthAccount/organizationName"),
+            is_claude: true,
+            file,
+        });
+    }
+    if logo == Some(IconName::AiOpenAi) {
+        use base64::Engine as _;
+        let file = folder("CODEX_HOME")
+            .unwrap_or_else(|| home.join(".codex"))
+            .join("auth.json");
+        // The email is in the payload of the ChatGPT login's ID token.
+        let token = text(&read_json(&file)?, "/tokens/id_token")?;
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(token.split('.').nth(1)?.trim_end_matches('='))
+            .ok()?;
+        let claims: serde_json::Value = serde_json::from_slice(&payload).ok()?;
+        return Some(AgentAccount {
+            email: text(&claims, "/email")?,
+            plan: text(&claims, "/https:~1~1api.openai.com~1auth/chatgpt_plan_type")
+                .map(|plan| capitalize(&plan)),
+            organization: None,
+            is_claude: false,
+            file,
+        });
+    }
+    None
 }

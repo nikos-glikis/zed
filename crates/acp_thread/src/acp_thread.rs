@@ -493,6 +493,45 @@ impl AssistantMessageChunk {
     }
 }
 
+/// Codex's adapter replays an image the user sent as the text
+/// `[@image](data:image/png;base64,…)`: turn that back into the image.
+fn restore_replayed_images(block: acp_v2::ContentBlock) -> Vec<acp_v2::ContentBlock> {
+    let marker = "[@image](data:";
+    let acp_v2::ContentBlock::Text(text) = &block else {
+        return vec![block];
+    };
+    if !text.text.contains(marker) {
+        return vec![block];
+    }
+    let mut blocks = Vec::new();
+    let mut rest = text.text.as_str();
+    while let Some(start) = rest.find(marker) {
+        let link = &rest[start + marker.len()..];
+        let Some(end) = link.find(')') else {
+            break;
+        };
+        let Some((mime_type, data)) = link[..end].split_once(";base64,") else {
+            break;
+        };
+        if !mime_type.starts_with("image/") {
+            break;
+        }
+        if !rest[..start].trim().is_empty() {
+            blocks.push(acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
+                &rest[..start],
+            )));
+        }
+        blocks.push(acp_v2::ContentBlock::Image(acp_v2::ImageContent::new(
+            data, mime_type,
+        )));
+        rest = &link[end + 1..];
+    }
+    if !rest.trim().is_empty() {
+        blocks.push(acp_v2::ContentBlock::Text(acp_v2::TextContent::new(rest)));
+    }
+    blocks
+}
+
 fn can_merge_message_chunks(
     existing: Option<&acp_v1::MessageId>,
     incoming: Option<&acp_v1::MessageId>,
@@ -5197,7 +5236,9 @@ impl AcpThread {
                         already_in_user_message
                     });
                 if !already_in_user_message {
-                    self.push_user_content_block_from_agent(message_id, content, cx);
+                    for block in restore_replayed_images(content) {
+                        self.push_user_content_block_from_agent(message_id.clone(), block, cx);
+                    }
                 }
             }
             acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk {
@@ -5356,10 +5397,16 @@ impl AcpThread {
         update: acp_v2::UserMessage,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        let content = update.content.map_value(|blocks| {
+            blocks
+                .into_iter()
+                .flat_map(restore_replayed_images)
+                .collect()
+        });
         self.update_keyed_message(
             MessageKind::User,
             update.message_id,
-            update.content,
+            content,
             MetadataUpdate::V2(update.meta),
             cx,
         )
@@ -5598,9 +5645,17 @@ impl AcpThread {
             content,
             ..
         } = chunk;
-        let previous_entry_count = self.entries.len();
-        let location = self.keyed_message_location(kind, message_id, cx)?;
-        self.append_message_content(location, kind, content, previous_entry_count, cx)
+        let blocks = if kind == MessageKind::User {
+            restore_replayed_images(content)
+        } else {
+            vec![content]
+        };
+        for content in blocks {
+            let previous_entry_count = self.entries.len();
+            let location = self.keyed_message_location(kind, message_id.clone(), cx)?;
+            self.append_message_content(location, kind, content, previous_entry_count, cx)?;
+        }
+        Ok(())
     }
 
     fn append_message_content(
@@ -8868,6 +8923,24 @@ fn update_markdown_in_place(markdown: &Entity<Markdown>, text: &str, cx: &mut Ap
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_restore_replayed_images() {
+        let text = |text: &str| acp_v2::ContentBlock::Text(acp_v2::TextContent::new(text));
+        let restored = restore_replayed_images(text(
+            "see https://example.com [@image](data:image/png;base64,iVBORw0+/=) and after",
+        ));
+        assert_eq!(
+            restored,
+            vec![
+                text("see https://example.com "),
+                acp_v2::ContentBlock::Image(acp_v2::ImageContent::new("iVBORw0+/=", "image/png")),
+                text(" and after"),
+            ]
+        );
+        let plain = text("no image [@file](file:///a.rs)");
+        assert_eq!(restore_replayed_images(plain.clone()), vec![plain]);
+    }
     use agent_client_protocol::schema::IndexMap as AcpIndexMap;
     use anyhow::anyhow;
     use futures::stream::StreamExt as _;

@@ -1193,8 +1193,11 @@
     "flexible": true,
     // Maximum number of idle threads with loadable sessions to retain in the
     // agent panel. Set to 0 to unload every eligible idle thread when it is
-    // no longer active.
-    "max_idle_retained_threads": 5,
+    // no longer active. This fork keeps threads open until they are exited
+    // (agent: exit thread).
+    "max_idle_retained_threads": 1000,
+    // Copy text selected with the mouse in agent threads to the clipboard.
+    "copy_on_select": false,
     // Settings for the sidebar holding the agent panel and the list of agent threads.
     "threads_sidebar": {
       // Where to position the Threads Sidebar. Can be 'left' or 'right'.
@@ -1396,6 +1399,11 @@
     //
     // Default: true
     "expand_terminal_card": true,
+    // How many lines of a long command a collapsed terminal card shows. Expanding
+    // the card, or a permission request, shows all of it. 0 always shows all of it.
+    //
+    // Default: 3
+    "collapsed_command_lines": 3,
     // Command to automatically run when Zed creates a Terminal Thread shell in the agent panel.
     // The command is sent to the shell as if typed, so it is interpreted by your
     // configured shell (including on Windows and remote/WSL projects).

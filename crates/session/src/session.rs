@@ -12,12 +12,12 @@ const SESSION_ID_KEY: &str = "session_id";
 const SESSION_WINDOW_STACK_KEY: &str = "session_window_stack";
 
 impl Session {
+    /// Reads the last session. The new one replaces it when the first
+    /// workspace is saved in it (`WorkspaceDb`), not here: a Zed that quits or
+    /// dies while it starts would otherwise leave an empty session, and the
+    /// next start would restore nothing.
     pub async fn new(session_id: String, db: KeyValueStore) -> Self {
         let old_session_id = db.read_kvp(SESSION_ID_KEY).ok().flatten();
-
-        db.write_kvp(SESSION_ID_KEY.to_string(), session_id.clone())
-            .await
-            .log_err();
 
         let old_window_ids = db
             .read_kvp(SESSION_WINDOW_STACK_KEY)

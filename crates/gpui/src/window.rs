@@ -1497,6 +1497,9 @@ pub struct Window {
     default_prevented: bool,
     mouse_position: Point<Pixels>,
     mouse_hit_test: HitTest,
+    /// Whether scrolling with the secondary modifier held zooms instead of
+    /// scrolling: scrollable elements then leave the event to the app.
+    secondary_scroll_zooms: bool,
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
@@ -2701,6 +2704,7 @@ impl Window {
             default_prevented: true,
             mouse_position,
             mouse_hit_test: HitTest::default(),
+            secondary_scroll_zooms: false,
             modifiers,
             capslock,
             scale_factor,
@@ -4050,6 +4054,17 @@ impl Window {
     /// Returns whether the given entity has captured the current long press.
     pub fn has_long_press_capture<T: 'static>(&self, entity: &Entity<T>) -> bool {
         self.long_press_capture == Some(entity.entity_id())
+    }
+
+    /// Sets whether scrolling with the secondary modifier held (ctrl, cmd on
+    /// macOS) zooms instead of scrolling, so scrollable elements ignore it.
+    pub fn set_secondary_scroll_zooms(&mut self, zooms: bool) {
+        self.secondary_scroll_zooms = zooms;
+    }
+
+    /// Whether scrolling with the secondary modifier held zooms instead of scrolling.
+    pub fn secondary_scroll_zooms(&self) -> bool {
+        self.secondary_scroll_zooms
     }
 
     /// The current state of the keyboard's modifiers

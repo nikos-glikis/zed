@@ -1050,6 +1050,21 @@ impl TerminalElement {
                 }
             });
         }
+        // A selection dragged past the terminal's edge, such as down to the prompt on
+        // its last line, ends where the mouse is released, so copy on select still copies.
+        self.interactivity.on_mouse_up_out(MouseButton::Left, {
+            let terminal = terminal.clone();
+            let focus = focus.clone();
+            move |event, window, cx| {
+                if !focus.is_focused(window) || !terminal.read(cx).selection_started() {
+                    return;
+                }
+                terminal.update(cx, |terminal, cx| {
+                    terminal.mouse_up(event, mouse_input_mode, cx);
+                    cx.notify();
+                });
+            }
+        });
         for button in [MouseButton::Middle, MouseButton::Right] {
             self.interactivity.on_mouse_down(button, {
                 let terminal = terminal.clone();

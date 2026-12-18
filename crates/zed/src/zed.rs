@@ -77,7 +77,7 @@ use settings::{
     SettingsFile, SettingsStore, VIM_KEYMAP_PATH, initial_local_debug_tasks_content,
     initial_project_settings_content, initial_tasks_content, update_settings_file,
 };
-use sidebar::Sidebar;
+use sidebar::session_bar::SessionBar;
 #[cfg(debug_assertions)]
 use workspace::workspace_error::{ErrorAction, ErrorSeverity, WorkspaceError};
 
@@ -535,7 +535,7 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
             window_handle
                 .update(cx, |_, window, cx| {
                     let sidebar =
-                        cx.new(|cx| Sidebar::new(multi_workspace_handle.clone(), window, cx));
+                        cx.new(|cx| SessionBar::new(multi_workspace_handle.clone(), window, cx));
                     multi_workspace_handle.update(cx, |multi_workspace, cx| {
                         multi_workspace.register_sidebar(sidebar, cx);
                     });
@@ -628,7 +628,10 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
         let git_blame_status = cx.new(|_| git_ui::GitBlameStatus::default());
         let merge_conflict_indicator =
             cx.new(|cx| git_ui::MergeConflictIndicator::new(workspace, cx));
+        let session_terminals_button = cx.new(|_| agent_ui::SessionTerminalsButton::new(workspace));
         workspace.status_bar().update(cx, |status_bar, cx| {
+            // Next to the left dock's buttons, where the agent panel's is.
+            status_bar.add_left_item(session_terminals_button, window, cx);
             status_bar.add_left_item(search_button, window, cx);
             status_bar.add_left_item(lsp_button, window, cx);
             status_bar.add_left_item(diagnostic_summary, window, cx);

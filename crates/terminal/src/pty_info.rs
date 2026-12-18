@@ -1,6 +1,10 @@
 use gpui::{Context, Task};
 use parking_lot::{MappedRwLockReadGuard, Mutex, RwLock, RwLockReadGuard};
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 #[cfg(target_os = "windows")]
 use windows::Win32::{Foundation::HANDLE, System::Threading::GetProcessId};
@@ -70,6 +74,18 @@ pub(crate) struct ProcessInfo {
     pub(crate) name: String,
     pub(crate) cwd: PathBuf,
     pub(crate) argv: Vec<String>,
+    /// The `AGENT_PROFILE` environment variable: an optional convention for agent
+    /// launchers (shell functions or scripts wrapping `codex`, `claude` or `opencode`)
+    /// to name themselves, such as `claude-work`, so a restored terminal resumes
+    /// through the launcher.
+    pub(crate) agent_profile: Option<String>,
+    /// Where the agent CLI keeps its login and conversations, when its environment
+    /// says (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`), as `(variable, folder)` pairs.
+    pub(crate) agent_dirs: Vec<(String, String)>,
+    /// The foreground process is the terminal's shell itself: nothing runs in it.
+    pub(crate) shell_in_foreground: bool,
+    /// The conversation of the Codex or Claude Code CLI in the foreground, if found.
+    pub(crate) agent_session: Option<String>,
 }
 
 /// Fetches Zed-relevant Pseudo-Terminal (PTY) process information
@@ -80,6 +96,8 @@ pub(crate) struct PtyProcessInfo {
     last_foreground_pid: Mutex<Option<Pid>>,
     pub(crate) current: RwLock<Option<ProcessInfo>>,
     task: Mutex<Option<Task<()>>>,
+    /// The conversation found for a new Codex or OpenCode CLI, and its process.
+    found_session: Mutex<Option<(Pid, String)>>,
 }
 
 impl PtyProcessInfo {
@@ -91,6 +109,7 @@ impl PtyProcessInfo {
             .with_cmd(UpdateKind::Always)
             .with_cwd(UpdateKind::Always)
             .with_exe(UpdateKind::Always)
+            .with_environ(UpdateKind::OnlyIfNotSet)
             .without_tasks();
         // `System::new_with_specifics` with a process refresh kind would
         // snapshot every process on the machine into this terminal's `System`,
@@ -111,6 +130,7 @@ impl PtyProcessInfo {
             last_foreground_pid: Mutex::new(None),
             current: RwLock::new(None),
             task: Mutex::new(None),
+            found_session: Mutex::new(None),
         }
     }
 
@@ -177,15 +197,87 @@ impl PtyProcessInfo {
     fn load(&self) -> Option<ProcessInfo> {
         let process = self.refresh()?;
         let cwd = process.cwd().map_or(PathBuf::new(), |p| p.to_owned());
+        let argv: Vec<String> = process
+            .cmd()
+            .iter()
+            .filter_map(|s| s.to_str().map(ToOwned::to_owned))
+            .collect();
+        let environment = |name: &str| {
+            process.environ().iter().find_map(|variable| {
+                variable
+                    .to_str()?
+                    .strip_prefix(name)?
+                    .strip_prefix('=')
+                    .filter(|value| !value.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+        };
+
+        let program = argv
+            .first()
+            .and_then(|program| Path::new(program).file_name())
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        // Codex's `-c` sets a config value; only Claude Code and OpenCode use it to continue.
+        let resume_flags: &[&str] = match program {
+            "codex" => &["resume"],
+            _ => &["--resume", "-r", "--session", "-s", "--continue", "-c"],
+        };
+        let resumed = resume_flags
+            .iter()
+            .any(|flag| argv.iter().any(|argument| argument == flag));
+        // The conversation a new Codex or OpenCode started never changes once
+        // found, and finding it reads files: keep it. Until then, and for a
+        // resumed one (known only once it is written to), look on every refresh.
+        let mut found = self.found_session.lock();
+        let agent_session = match &*found {
+            Some((pid, session)) if *pid == process.pid() => Some(session.clone()),
+            _ => {
+                let session = match program {
+                    "codex" => codex_session(
+                        environment("CODEX_HOME")
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| util::paths::home_dir().join(".codex")),
+                        &argv,
+                        &cwd,
+                        process.start_time(),
+                    ),
+                    "claude" => claude_session(
+                        environment("CLAUDE_CONFIG_DIR")
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| util::paths::home_dir().join(".claude")),
+                        process.pid().as_u32(),
+                    ),
+                    "opencode" => opencode_session(
+                        environment("XDG_DATA_HOME")
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| util::paths::home_dir().join(".local/share")),
+                        &argv,
+                        &cwd,
+                        process.start_time(),
+                    ),
+                    _ => None,
+                };
+                *found = session
+                    .clone()
+                    .filter(|_| matches!(program, "codex" | "opencode") && !resumed)
+                    .map(|session| (process.pid(), session));
+                session
+            }
+        };
+        drop(found);
 
         let info = ProcessInfo {
             name: process.name().to_str()?.to_owned(),
-            cwd,
-            argv: process
-                .cmd()
-                .iter()
-                .filter_map(|s| s.to_str().map(ToOwned::to_owned))
+            agent_profile: environment("AGENT_PROFILE"),
+            agent_dirs: ["CODEX_HOME", "CLAUDE_CONFIG_DIR"]
+                .into_iter()
+                .filter_map(|name| Some((name.to_string(), environment(name)?)))
                 .collect(),
+            shell_in_foreground: process.pid() == self.pid_getter.fallback_pid(),
+            agent_session,
+            cwd,
+            argv,
         };
         *self.current.write() = Some(info.clone());
         Some(info)
@@ -289,4 +381,144 @@ mod tests {
             "foreground process churn retained {churned_len} process entries"
         );
     }
+}
+
+/// Claude Code records each running CLI's conversation in
+/// `<config dir>/sessions/<pid>.json`, from its start. The conversation itself,
+/// `<config dir>/projects/<folder>/<id>.jsonl`, exists only from the first message:
+/// until then there is nothing to resume.
+fn claude_session(config_dir: PathBuf, pid: u32) -> Option<String> {
+    let record = std::fs::read(config_dir.join("sessions").join(format!("{pid}.json"))).ok()?;
+    let record: serde_json::Value = serde_json::from_slice(&record).ok()?;
+    let session = record.get("sessionId")?.as_str()?;
+    let transcript = format!("{session}.jsonl");
+    std::fs::read_dir(config_dir.join("projects"))
+        .ok()?
+        .flatten()
+        .any(|folder| folder.path().join(&transcript).exists())
+        .then(|| session.to_owned())
+}
+
+/// The conversation a Codex CLI is in. `codex resume <id>` names it. Otherwise
+/// it is found among Codex's files, `<CODEX_HOME>/sessions/YYYY/MM/DD/rollout-<time>-<id>.jsonl`:
+/// Codex writes one from its first message on, and records the folder and the
+/// start time of the conversation in its first line.
+fn codex_session(
+    codex_home: PathBuf,
+    argv: &[String],
+    cwd: &Path,
+    process_start: u64,
+) -> Option<String> {
+    if let Some(position) = argv.iter().position(|argument| argument == "resume")
+        && let Some(id) = argv.get(position + 1)
+        && !id.starts_with('-')
+    {
+        return Some(id.clone());
+    }
+
+    // Every conversation file, the most recently written first.
+    let entries = |dir: &Path| {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect::<Vec<_>>()
+    };
+    let mut files = entries(&codex_home.join("sessions"))
+        .into_iter()
+        .flat_map(|year| entries(&year))
+        .flat_map(|month| entries(&month))
+        .flat_map(|day| entries(&day))
+        .filter_map(|file| Some((file.metadata().ok()?.modified().ok()?, file)))
+        .collect::<Vec<_>>();
+    files.sort_by(|(a, _), (b, _)| b.cmp(a));
+    // A resumed conversation (`resume --last`, or picked from the list) can be of
+    // any age, and is written again only once it gets a message. `--last` takes
+    // the newest in the folder; after a message, the picked one is the newest.
+    let resumed = argv.iter().any(|argument| argument == "resume");
+    // Otherwise, the conversation this process started (within seconds of it).
+    let after_start = SystemTime::UNIX_EPOCH + Duration::from_secs(process_start);
+    files
+        .iter()
+        .take_while(|(modified, _)| resumed || *modified >= after_start)
+        .find_map(|(_, file)| {
+            let (id, folder, started) = codex_session_meta(file)?;
+            (folder == cwd && (resumed || started.abs_diff(process_start) <= 15)).then_some(id)
+        })
+}
+
+/// The session an OpenCode CLI is in. `--session <id>` names it. `--continue`
+/// takes the one last used in the folder. Otherwise it is the first session in
+/// the folder created after the process started: OpenCode creates it at the
+/// first message. Sessions are in `<XDG_DATA_HOME>/opencode/opencode.db`,
+/// table `session_v2`; sub-agent sessions have a `parent_id`.
+fn opencode_session(
+    data_home: PathBuf,
+    argv: &[String],
+    cwd: &Path,
+    process_start: u64,
+) -> Option<String> {
+    if let Some(position) = argv
+        .iter()
+        .position(|argument| argument == "--session" || argument == "-s")
+        && let Some(id) = argv.get(position + 1)
+    {
+        return Some(id.clone());
+    }
+    let database = data_home.join("opencode").join("opencode.db");
+    let connection = sqlez::connection::Connection::open_read_only(database.to_str()?).ok()?;
+    let folder = cwd.to_str()?;
+    if argv
+        .iter()
+        .any(|argument| argument == "--continue" || argument == "-c")
+    {
+        return connection
+            .select_row_bound::<&str, String>(
+                "SELECT id FROM session_v2 WHERE directory = ? AND parent_id IS NULL \
+                 ORDER BY time_updated DESC LIMIT 1",
+            )
+            .ok()?(folder)
+        .ok()?;
+    }
+    // Times are in milliseconds; allow for the clock granularity of the start time.
+    let started_after = i64::try_from(process_start).ok()?.saturating_sub(2) * 1000;
+    connection
+        .select_row_bound::<(&str, i64), String>(
+            "SELECT id FROM session_v2 WHERE directory = ? AND parent_id IS NULL \
+             AND time_created >= ? ORDER BY time_created LIMIT 1",
+        )
+        .ok()?((folder, started_after))
+    .ok()?
+}
+
+/// The id, folder and start time (seconds since the epoch) in a Codex conversation file.
+fn codex_session_meta(file: &Path) -> Option<(String, PathBuf, u64)> {
+    use std::io::BufRead as _;
+    let mut first_line = String::new();
+    std::io::BufReader::new(std::fs::File::open(file).ok()?)
+        .read_line(&mut first_line)
+        .ok()?;
+    let meta: serde_json::Value = serde_json::from_str(&first_line).ok()?;
+    let payload = meta.get("payload")?;
+    Some((
+        payload.get("id")?.as_str()?.to_owned(),
+        PathBuf::from(payload.get("cwd")?.as_str()?),
+        utc_seconds(payload.get("timestamp")?.as_str()?)?,
+    ))
+}
+
+/// Seconds since the epoch of a UTC time such as `2026-12-13T14:04:44.160Z`.
+fn utc_seconds(time: &str) -> Option<u64> {
+    let number = |range: std::ops::Range<usize>| time.get(range)?.parse::<i64>().ok();
+    let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
+    let (hour, minute, second) = (number(11..13)?, number(14..16)?, number(17..19)?);
+    // Days since 1970-01-01 of a civil date (Howard Hinnant's algorithm).
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    u64::try_from(days * 86_400 + hour * 3_600 + minute * 60 + second).ok()
 }

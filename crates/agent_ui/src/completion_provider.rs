@@ -199,6 +199,7 @@ impl PromptContextAction {
 pub enum PromptLocalCommand {
     ThumbsUp,
     ThumbsDown,
+    Fork,
 }
 
 impl PromptLocalCommand {
@@ -206,6 +207,7 @@ impl PromptLocalCommand {
         match self {
             Self::ThumbsUp => "helpful",
             Self::ThumbsDown => "not-helpful",
+            Self::Fork => "fork",
         }
     }
 
@@ -213,6 +215,7 @@ impl PromptLocalCommand {
         match self {
             Self::ThumbsUp => "Positive Feedback",
             Self::ThumbsDown => "Negative Feedback",
+            Self::Fork => "Fork Thread",
         }
     }
 
@@ -224,6 +227,7 @@ impl PromptLocalCommand {
             Self::ThumbsDown => {
                 "Rate this response as not helpful. Sends the current conversation to the Zed team."
             }
+            Self::Fork => "Copy this thread into a new one and open it.",
         }
     }
 
@@ -231,6 +235,7 @@ impl PromptLocalCommand {
         match self {
             Self::ThumbsUp => IconName::ThumbsUp,
             Self::ThumbsDown => IconName::ThumbsDown,
+            Self::Fork => IconName::GitBranch,
         }
     }
 }

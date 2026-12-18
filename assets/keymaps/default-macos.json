@@ -254,6 +254,9 @@
     "context": "AgentPanel",
     "use_key_equivalents": true,
     "bindings": {
+      // Back and forward go through agent sessions and editor places alike.
+      "ctrl--": "pane::GoBack",
+      "ctrl-_": "pane::GoForward",
       "cmd-n": "agent::NewThread",
       "cmd-alt-c": "agent::OpenSettings",
       "cmd-alt-m": "agent::ToggleOptionsMenu",
@@ -693,6 +696,26 @@
     },
   },
   {
+    "context": "SessionBar",
+    "bindings": {
+      "f2": "multi_workspace::RenameSession",
+    },
+  },
+  {
+    // F2 in an agent session renames it in the session bar (its message box
+    // would otherwise take it as a code rename, which does nothing there).
+    "context": "AgentPanel",
+    "bindings": {
+      "f2": "multi_workspace::RenameSession",
+    },
+  },
+  {
+    "context": "AcpThread > Editor",
+    "bindings": {
+      "f2": "multi_workspace::RenameSession",
+    },
+  },
+  {
     "context": "Workspace",
     "use_key_equivalents": true,
     "bindings": {
@@ -736,6 +759,19 @@
       "cmd-r": "workspace::ToggleRightDock",
       "cmd-j": "workspace::ToggleBottomDock",
       "cmd-alt-j": "multi_workspace::ToggleWorkspaceSidebar",
+      "ctrl-cmd-n": "multi_workspace::NewInSessionBar",
+      "ctrl-cmd-u": "multi_workspace::NextAgentNeedingAttention",
+      "ctrl-cmd-`": "agent::ToggleSessionTerminals",
+      "ctrl-cmd-j": "workspace::ToggleWideBottomDock",
+      "ctrl-cmd-1": ["multi_workspace::ActivateSession", 0],
+      "ctrl-cmd-2": ["multi_workspace::ActivateSession", 1],
+      "ctrl-cmd-3": ["multi_workspace::ActivateSession", 2],
+      "ctrl-cmd-4": ["multi_workspace::ActivateSession", 3],
+      "ctrl-cmd-5": ["multi_workspace::ActivateSession", 4],
+      "ctrl-cmd-6": ["multi_workspace::ActivateSession", 5],
+      "ctrl-cmd-7": ["multi_workspace::ActivateSession", 6],
+      "ctrl-cmd-8": ["multi_workspace::ActivateSession", 7],
+      "ctrl-cmd-9": ["multi_workspace::ActivateSession", 8],
       "cmd-alt-;": "multi_workspace::FocusWorkspaceSidebar",
       "alt-cmd-y": "workspace::ToggleAllDocks",
       // For 0px parameter, uses UI font size value.

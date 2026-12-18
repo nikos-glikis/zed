@@ -258,6 +258,10 @@ pub struct AgentSettingsContent {
     ///
     /// Default: 5
     pub max_idle_retained_threads: Option<usize>,
+    /// Copy text selected with the mouse in agent threads to the clipboard.
+    ///
+    /// Default: false
+    pub copy_on_select: Option<bool>,
     /// Settings for the threads sidebar.
     pub threads_sidebar: Option<ThreadsSidebarSettingsContent>,
     /// Default fixed width in pixels when the agent panel is docked to the left or right and
@@ -361,6 +365,11 @@ pub struct AgentSettingsContent {
     ///
     /// Default: true
     pub expand_terminal_card: Option<bool>,
+    /// How many lines of a long command a collapsed terminal card shows. Expanding
+    /// the card, or a permission request, shows all of it. 0 always shows all of it.
+    ///
+    /// Default: 3
+    pub collapsed_command_lines: Option<u32>,
     /// Command to automatically run when Zed creates a Terminal Thread shell in the agent panel.
     /// The command is sent to the shell as if typed, so it is interpreted by your
     /// configured shell (including on Windows and remote/WSL projects).

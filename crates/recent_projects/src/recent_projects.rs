@@ -7,6 +7,7 @@ mod ssh_config;
 
 use std::{
     path::{Path, PathBuf},
+    rc::Rc,
     sync::Arc,
 };
 
@@ -674,6 +675,32 @@ impl RecentProjects {
         })
     }
 
+    /// The popover picker, picking local folders: `on_pick` gets the folders
+    /// of the chosen project, or of a folder chosen with "Open Local Folders".
+    pub fn pick_folders(
+        workspace: WeakEntity<Workspace>,
+        window_project_groups: Vec<ProjectGroupKey>,
+        on_pick: impl Fn(Vec<PathBuf>, &mut Window, &mut App) + 'static,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<Self> {
+        let focus_handle = cx.focus_handle();
+        let picker = Self::popover(
+            workspace,
+            window_project_groups,
+            None,
+            focus_handle,
+            window,
+            cx,
+        );
+        picker.update(cx, |this, cx| {
+            this.picker.update(cx, |picker, _| {
+                picker.delegate.pick = Some(Rc::new(on_pick));
+            })
+        });
+        picker
+    }
+
     fn handle_toggle_open_menu(
         &mut self,
         _: &ToggleActionsMenu,
@@ -787,6 +814,9 @@ pub struct RecentProjectsDelegate {
     focus_handle: FocusHandle,
     style: ProjectPickerStyle,
     actions_menu_handle: PopoverMenuHandle<ContextMenu>,
+    /// Set when the picker only picks folders: it gets the chosen local
+    /// folders instead of opening them.
+    pick: Option<Rc<dyn Fn(Vec<PathBuf>, &mut Window, &mut App)>>,
 }
 
 impl RecentProjectsDelegate {
@@ -812,6 +842,32 @@ impl RecentProjectsDelegate {
             focus_handle,
             style,
             actions_menu_handle: PopoverMenuHandle::default(),
+            pick: None,
+        }
+    }
+
+    /// The local folders of an entry, for picking.
+    fn entry_paths(&self, entry: &ProjectPickerEntry) -> Option<Vec<PathBuf>> {
+        match entry {
+            ProjectPickerEntry::Header(_) => None,
+            ProjectPickerEntry::OpenFolder { index, .. } => {
+                let folder = self.open_folders.get(*index)?;
+                folder
+                    .connection_options
+                    .is_none()
+                    .then(|| vec![folder.path.clone()])
+            }
+            ProjectPickerEntry::ProjectGroup(hit) => {
+                let key = self.window_project_groups.get(hit.candidate_id)?;
+                key.host()
+                    .is_none()
+                    .then(|| key.path_list().paths().to_vec())
+            }
+            ProjectPickerEntry::RecentProject(hit) => {
+                let workspace = self.workspaces.get(hit.candidate_id)?;
+                matches!(workspace.location, SerializedWorkspaceLocation::Local)
+                    .then(|| workspace.paths.paths().to_vec())
+            }
         }
     }
 
@@ -1035,6 +1091,17 @@ impl PickerDelegate for RecentProjectsDelegate {
     }
 
     fn confirm(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
+        if let Some(pick) = self.pick.clone() {
+            let paths = self
+                .filtered_entries
+                .get(self.selected_index)
+                .and_then(|entry| self.entry_paths(entry));
+            if let Some(paths) = paths {
+                pick(paths, window, cx);
+                cx.emit(DismissEvent);
+            }
+            return;
+        }
         match self.filtered_entries.get(self.selected_index) {
             Some(ProjectPickerEntry::OpenFolder { index, .. }) => {
                 let Some(folder) = self.open_folders.get(*index) else {
@@ -1063,6 +1130,24 @@ impl PickerDelegate for RecentProjectsDelegate {
                 }
 
                 let key = key.clone();
+                // A workspace is a session: picking a local project changes the
+                // active session's folders instead of switching session.
+                if key.host().is_none()
+                    && let Some(handle) = window.window_handle().downcast::<MultiWorkspace>()
+                {
+                    let paths = key.path_list().paths().to_vec();
+                    cx.defer(move |cx| {
+                        handle
+                            .update(cx, |multi_workspace, window, cx| {
+                                multi_workspace
+                                    .open_project(paths, OpenMode::Activate, window, cx)
+                                    .detach_and_log_err(cx);
+                            })
+                            .log_err();
+                    });
+                    cx.emit(DismissEvent);
+                    return;
+                }
                 if let Some(handle) = window.window_handle().downcast::<MultiWorkspace>() {
                     cx.defer(move |cx| {
                         // Try to activate an existing workspace for this project group
@@ -1254,7 +1339,7 @@ impl PickerDelegate for RecentProjectsDelegate {
                                     })
                                 }),
                         )
-                        .end_slot(secondary_actions)
+                        .when(self.pick.is_none(), |item| item.end_slot(secondary_actions))
                         .show_end_slot_on_hover()
                         .into_any_element(),
                 )
@@ -1383,7 +1468,7 @@ impl PickerDelegate for RecentProjectsDelegate {
                                 })
                                 .tooltip(Tooltip::text(tooltip_path)),
                         )
-                        .end_slot(secondary_actions)
+                        .when(self.pick.is_none(), |item| item.end_slot(secondary_actions))
                         .show_end_slot_on_hover()
                         .into_any_element(),
                 )
@@ -1576,7 +1661,7 @@ impl PickerDelegate for RecentProjectsDelegate {
                                     )
                                 }),
                         )
-                        .end_slot(secondary_actions)
+                        .when(self.pick.is_none(), |item| item.end_slot(secondary_actions))
                         .show_end_slot_on_hover()
                         .into_any_element(),
                 )
@@ -1603,6 +1688,40 @@ impl PickerDelegate for RecentProjectsDelegate {
             }
             _ => false,
         };
+
+        if let Some(pick) = self.pick.clone() {
+            return Some(
+                v_flex()
+                    .flex_1()
+                    .p_1p5()
+                    .border_t_1()
+                    .border_color(cx.theme().colors().border_variant)
+                    .child(
+                        ButtonLike::new("pick_local_folder")
+                            .child(Label::new("Open Local Folders"))
+                            .on_click(move |_, window, cx| {
+                                let prompt = cx.prompt_for_paths(gpui::PathPromptOptions {
+                                    files: false,
+                                    directories: true,
+                                    multiple: true,
+                                    prompt: Some("Use This Folder".into()),
+                                });
+                                let pick = pick.clone();
+                                window
+                                    .spawn(cx, async move |cx| {
+                                        let Some(paths) =
+                                            prompt.await??.filter(|paths| !paths.is_empty())
+                                        else {
+                                            return anyhow::Ok(());
+                                        };
+                                        cx.update(|window, cx| pick(paths, window, cx))
+                                    })
+                                    .detach_and_log_err(cx);
+                            }),
+                    )
+                    .into_any(),
+            );
+        }
 
         if popover_style {
             return Some(

@@ -4692,6 +4692,7 @@ name = "db"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "gpui",
  "indoc",
  "inventory",
@@ -16898,6 +16899,7 @@ dependencies = [
  "serde_json",
  "settings",
  "telemetry",
+ "terminal_view",
  "theme",
  "theme_settings",
  "ui",
@@ -18289,7 +18291,9 @@ dependencies = [
  "release_channel",
  "schemars 1.0.4",
  "serde",
+ "serde_json",
  "settings",
+ "sqlez",
  "sysinfo 0.39.6",
  "task",
  "theme",
@@ -18330,6 +18334,7 @@ dependencies = [
  "language",
  "log",
  "menu",
+ "notifications",
  "pretty_assertions",
  "project",
  "regex",

@@ -1279,6 +1279,22 @@ impl AcpConnection {
     }
 }
 
+struct AcpSessionSetTitle {
+    connection: ConnectionTo<Agent>,
+    session_id: acp::SessionId,
+}
+
+impl acp_thread::AgentSessionSetTitle for AcpSessionSetTitle {
+    fn run(&self, title: SharedString, cx: &mut App) -> Task<Result<()>> {
+        let request = acp::SetSessionTitleRequest::new(self.session_id.clone(), title.to_string());
+        let conn = self.connection.clone();
+        cx.foreground_executor().spawn(async move {
+            conn.send_request(request).block_task().await?;
+            Ok(())
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SessionDirectories {
     cwd: PathBuf,
@@ -1582,6 +1598,55 @@ impl AgentConnection for AcpConnection {
             .session_capabilities
             .additional_directories
             .is_some()
+    }
+
+    fn supports_fork_session(&self) -> bool {
+        self.agent_capabilities.session_capabilities.fork.is_some()
+    }
+
+    fn fork_session(
+        &self,
+        session_id: &acp_v2::SessionId,
+        work_dirs: &PathList,
+        cx: &mut App,
+    ) -> Task<Result<acp_v2::SessionId>> {
+        if !self.supports_fork_session() {
+            return Task::ready(Err(anyhow!("Forking sessions is not supported by this agent.")));
+        }
+        let directories = match self.session_directories_from_work_dirs(work_dirs) {
+            Ok(directories) => directories,
+            Err(error) => return Task::ready(Err(error)),
+        };
+        let request = acp::ForkSessionRequest::new(
+            acp::SessionId::new(session_id.0.clone()),
+            directories.cwd,
+        )
+        .additional_directories(directories.additional_directories);
+        let supports_close = self.agent_supports_session_close();
+        let conn = self.connection.clone();
+        cx.foreground_executor().spawn(async move {
+            let response = conn.send_request(request).block_task().await?;
+            // The agent opens the copy; close it so Zed opens it like any saved session.
+            if supports_close {
+                conn.send_request(acp::CloseSessionRequest::new(response.session_id.clone()))
+                    .block_task()
+                    .await
+                    .log_err();
+            }
+            Ok(acp_v2::SessionId::new(response.session_id.0))
+        })
+    }
+
+    fn set_title(
+        &self,
+        session_id: &acp_v2::SessionId,
+        _cx: &App,
+    ) -> Option<Rc<dyn acp_thread::AgentSessionSetTitle>> {
+        self.agent_capabilities.session_capabilities.title.as_ref()?;
+        Some(Rc::new(AcpSessionSetTitle {
+            connection: self.connection.clone(),
+            session_id: acp::SessionId::new(session_id.0.clone()),
+        }))
     }
 
     fn load_session(

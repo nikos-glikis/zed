@@ -176,6 +176,22 @@ pub trait AgentConnection {
         Task::ready(Err(anyhow::Error::msg("Closing sessions is not supported")))
     }
 
+    /// Whether this agent can copy a session into a new one (`session/fork`).
+    fn supports_fork_session(&self) -> bool {
+        false
+    }
+
+    /// Copies a session into a new one and returns the new session's ID. The copy is
+    /// left closed, so it opens like any saved session.
+    fn fork_session(
+        &self,
+        _session_id: &acp_v2::SessionId,
+        _work_dirs: &PathList,
+        _cx: &mut App,
+    ) -> Task<Result<acp_v2::SessionId>> {
+        Task::ready(Err(anyhow::Error::msg("Forking sessions is not supported")))
+    }
+
     /// Whether this agent supports resuming existing sessions without loading history.
     fn supports_resume_session(&self) -> bool {
         false

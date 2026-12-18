@@ -31,11 +31,12 @@ mod workspace_settings;
 
 pub use dock::Panel;
 pub use multi_workspace::{
-    CloseWorkspaceSidebar, DraggedSidebar, FocusWorkspaceSidebar, MoveProjectDown,
-    MoveProjectToNewWindow, MoveProjectUp, MultiWorkspace, MultiWorkspaceEvent, NewThread,
-    NextProject, NextThread, PreviousProject, PreviousThread, ProjectGroup, ProjectGroupKey,
-    RemovalIntent, SerializedProjectGroupState, Sidebar, SidebarEvent, SidebarHandle,
-    SidebarRenderState, SidebarSide, ToggleWorkspaceSidebar, sidebar_side_context_menu,
+    ActivateSession, CloseWorkspaceSidebar, DraggedSidebar, FocusWorkspaceSidebar, MoveProjectDown,
+    MoveProjectToNewWindow, MoveProjectUp, MultiWorkspace, MultiWorkspaceEvent, NewInSessionBar,
+    NewThread, NextProject, NextThread, PreviousProject, PreviousThread, ProjectGroup,
+    ProjectGroupKey, RemovalIntent, SerializedProjectGroupState, Sidebar, SidebarEvent,
+    SidebarHandle, SidebarRenderState, SidebarSide, ToggleWorkspaceSidebar,
+    sidebar_side_context_menu,
 };
 pub use path_list::{PathList, SerializedPathList};
 pub use remote::RemoteConnectionIdentity;
@@ -176,6 +177,8 @@ use crate::{
 
 pub const SERIALIZATION_THROTTLE_TIME: Duration = Duration::from_millis(200);
 pub const MAX_RECENT_SELECTIONS: usize = 20;
+const EDITOR_AREA_HIDDEN_KEY: &str = "workspace_editor_area_hidden";
+const BOTTOM_DOCK_WIDE_KEY: &str = "workspace_bottom_dock_wide";
 
 /// Which optional window-title variables are actually referenced by the active
 /// template. Used to skip expensive lookups when the template doesn't need them.
@@ -468,6 +471,12 @@ actions!(
         ToggleBottomDock,
         /// Toggles centered layout mode.
         ToggleCenteredLayout,
+        /// Shows or hides the editor area, the center where files open. While it is
+        /// hidden, the open docks take its space.
+        ToggleEditorArea,
+        /// Makes the bottom dock span the left dock too, or back. The terminals
+        /// of the agent session shown in the agent panel move into it while wide.
+        ToggleWideBottomDock,
         /// Toggles edit prediction feature globally for all files.
         ToggleEditPrediction,
         /// Toggles the left dock.
@@ -1650,6 +1659,30 @@ struct DispatchingKeystrokes {
 /// A `Workspace` usually consists of 1 or more projects, a central pane group, 3 docks and a status bar.
 /// The `Workspace` owns everybody's state and serves as a default, "global context",
 /// that can be used to register a global action to be triggered from any place in the window.
+/// A place outside the panes in the back/forward history, such as an agent
+/// session in a panel. `restore` shows it again, or returns false when it is
+/// gone.
+#[derive(Clone)]
+pub struct PanelPlace {
+    pub id: SharedString,
+    pub restore: Rc<dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) -> bool>,
+}
+
+struct PanelStep {
+    place: PanelPlace,
+    timestamp: usize,
+}
+
+/// Panel places in the back/forward history, numbered by the panes' counter
+/// so the two make one timeline.
+#[derive(Default)]
+struct PanelHistory {
+    /// The panel place the user is at; None while in the panes.
+    current: Option<PanelPlace>,
+    back: Vec<PanelStep>,
+    forward: Vec<PanelStep>,
+}
+
 pub struct Workspace {
     weak_self: WeakEntity<Self>,
     workspace_actions: Vec<Box<dyn Fn(Div, &Workspace, &mut Window, &mut Context<Self>) -> Div>>,
@@ -1699,8 +1732,11 @@ pub struct Workspace {
     worktree_trust_prompt_check: Option<Task<()>>,
     _schedule_serialize_ssh_paths: Option<Task<()>>,
     pane_history_timestamp: Arc<AtomicUsize>,
+    panel_history: PanelHistory,
     bounds: Bounds<Pixels>,
     pub centered_layout: bool,
+    editor_area_hidden: bool,
+    bottom_dock_wide: bool,
     bounds_save_task_queued: Option<Task<()>>,
     on_prompt_for_new_path: Option<PromptForNewPath>,
     on_prompt_for_open_path: Option<PromptForOpenPath>,
@@ -1764,6 +1800,17 @@ impl AutoWatch {
 struct FollowerView {
     view: Box<dyn FollowableItemHandle>,
     location: Option<proto::PanelId>,
+}
+
+/// How a local workspace finds its saved state in the database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceIdentity {
+    /// Reuse the saved workspace with the same folders, if any.
+    Paths,
+    /// Restore the saved workspace with this ID: a session, which may share its folders with others.
+    Id(WorkspaceId),
+    /// Start a new session with no saved state, even if another one has the same folders.
+    Fresh,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -2042,6 +2089,9 @@ impl Workspace {
         let left_dock_buttons = cx.new(|cx| PanelButtons::new(left_dock.clone(), cx));
         let bottom_dock_buttons = cx.new(|cx| PanelButtons::new(bottom_dock.clone(), cx));
         let right_dock_buttons = cx.new(|cx| PanelButtons::new(right_dock.clone(), cx));
+        let workspace_entity = cx.entity();
+        let editor_area_button =
+            cx.new(|cx| status_bar::EditorAreaButton::new(workspace_entity, cx));
         let multi_workspace = window
             .root::<MultiWorkspace>()
             .flatten()
@@ -2051,6 +2101,8 @@ impl Workspace {
             status_bar.add_left_item(left_dock_buttons, window, cx);
             status_bar.add_right_item(right_dock_buttons, window, cx);
             status_bar.add_right_item(bottom_dock_buttons, window, cx);
+            // Right items show in reverse, so this comes just before the panel buttons.
+            status_bar.add_right_item(editor_area_button, window, cx);
             status_bar
         });
 
@@ -2197,10 +2249,27 @@ impl Workspace {
             leader_updates_tx,
             _subscriptions: subscriptions,
             pane_history_timestamp,
+            panel_history: PanelHistory::default(),
             workspace_actions: Default::default(),
             // This data will be incorrect, but it will be overwritten by the time it needs to be used.
             bounds: Default::default(),
             centered_layout: false,
+            editor_area_hidden: workspace_id.is_some_and(|id| {
+                db::kvp::KeyValueStore::global(cx)
+                    .scoped(EDITOR_AREA_HIDDEN_KEY)
+                    .read(&i64::from(id).to_string())
+                    .log_err()
+                    .flatten()
+                    .is_some()
+            }),
+            bottom_dock_wide: workspace_id.is_some_and(|id| {
+                db::kvp::KeyValueStore::global(cx)
+                    .scoped(BOTTOM_DOCK_WIDE_KEY)
+                    .read(&i64::from(id).to_string())
+                    .log_err()
+                    .flatten()
+                    .is_some()
+            }),
             bounds_save_task_queued: None,
             on_prompt_for_new_path: None,
             on_prompt_for_open_path: None,
@@ -2237,6 +2306,28 @@ impl Workspace {
         open_mode: OpenMode,
         cx: &mut App,
     ) -> Task<anyhow::Result<OpenResult>> {
+        Self::new_local_with_identity(
+            abs_paths,
+            WorkspaceIdentity::Paths,
+            app_state,
+            requesting_window,
+            env,
+            init,
+            open_mode,
+            cx,
+        )
+    }
+
+    pub fn new_local_with_identity(
+        abs_paths: Vec<PathBuf>,
+        identity: WorkspaceIdentity,
+        app_state: Arc<AppState>,
+        requesting_window: Option<WindowHandle<MultiWorkspace>>,
+        env: Option<HashMap<String, String>>,
+        init: Option<Box<dyn FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + Send>>,
+        open_mode: OpenMode,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<OpenResult>> {
         #[cfg(target_os = "windows")]
         let wsl_path = abs_paths
             .iter()
@@ -2264,9 +2355,17 @@ impl Workspace {
                 }
             }
 
-            let serialized_workspace = db.workspace_for_roots(paths_to_open.as_slice());
+            let serialized_workspace = match identity {
+                WorkspaceIdentity::Paths => db.workspace_for_roots(paths_to_open.as_slice()),
+                WorkspaceIdentity::Id(workspace_id) => db.workspace_for_id(workspace_id),
+                WorkspaceIdentity::Fresh => None,
+            };
 
-            if let Some(paths) = serialized_workspace.as_ref().map(|ws| &ws.paths) {
+            if let Some(paths) = serialized_workspace
+                .as_ref()
+                .map(|ws| &ws.paths)
+                .filter(|paths| !paths.is_empty())
+            {
                 paths_to_open = paths.ordered_paths().cloned().collect();
             }
 
@@ -2290,6 +2389,8 @@ impl Workspace {
 
             let workspace_id = if let Some(serialized_workspace) = serialized_workspace.as_ref() {
                 serialized_workspace.id
+            } else if let WorkspaceIdentity::Id(workspace_id) = identity {
+                workspace_id
             } else {
                 db.next_id().await.unwrap_or_else(|_| Default::default())
             };
@@ -2460,6 +2561,7 @@ impl Workspace {
                 .unwrap_or_default();
 
             if all_paths_resolved
+                && identity != WorkspaceIdentity::Fresh
                 && !opened_items.is_empty()
                 && opened_items.iter().all(Option::is_none)
                 && let Ok(task) = window.update(cx, |_, window, cx| {
@@ -3291,6 +3393,8 @@ impl Workspace {
         true
     }
 
+    /// Back and forward go through one timeline: the panes' steps and panel
+    /// places (agent sessions), whichever step is nearest.
     fn navigate_history(
         &mut self,
         pane: WeakEntity<Pane>,
@@ -3298,13 +3402,145 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Task<Result<()>> {
-        self.navigate_history_impl(
+        let pane_step = pane
+            .upgrade()
+            .and_then(|pane| pane.read(cx).nav_history().next_step_timestamp(mode));
+        loop {
+            let stack = match mode {
+                NavigationMode::GoingBack => &mut self.panel_history.back,
+                NavigationMode::GoingForward => &mut self.panel_history.forward,
+                _ => break,
+            };
+            if stack
+                .last()
+                .is_none_or(|step| pane_step.is_some_and(|pane_step| pane_step > step.timestamp))
+            {
+                break;
+            }
+            let Some(step) = stack.pop() else {
+                break;
+            };
+            // Where the user is becomes the step the other way.
+            let here = self.panel_history.current.take();
+            match here.clone() {
+                Some(place) => self.push_panel_step(place, mode),
+                None => self.push_center_step(mode, window, cx),
+            }
+            self.panel_history.current = Some(step.place.clone());
+            if (step.place.restore)(self, window, cx) {
+                return Task::ready(Ok(()));
+            }
+            // The place is gone (its session closed): skip it.
+            if here.is_some() {
+                match mode {
+                    NavigationMode::GoingBack => self.panel_history.forward.pop(),
+                    _ => self.panel_history.back.pop(),
+                };
+            }
+            self.panel_history.current = here;
+        }
+        // From a panel place to a pane step: the panel place is the step the
+        // other way, and showing the pane's item again is a step even when it
+        // was already active there.
+        let from_panel = self.panel_history.current.take();
+        let task = self.navigate_history_impl(
             pane,
             mode,
+            from_panel.is_some(),
             window,
             &mut |history, cx| history.pop(mode, cx),
             cx,
-        )
+        );
+        if let Some(place) = from_panel {
+            self.push_panel_step(place, mode);
+        }
+        task
+    }
+
+    /// A panel shows `place` with focus: the place the user left, in a panel
+    /// or in the panes, becomes a step back.
+    pub fn enter_panel_place(
+        &mut self,
+        place: PanelPlace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .panel_history
+            .current
+            .as_ref()
+            .is_some_and(|current| current.id == place.id)
+        {
+            return;
+        }
+        match self.panel_history.current.replace(place) {
+            Some(left) => self.push_panel_step(left, NavigationMode::Normal),
+            None => {
+                // A new step: what was forward is gone, as in the panes.
+                self.panel_history.forward.clear();
+                self.push_center_step(NavigationMode::Normal, window, cx);
+            }
+        }
+    }
+
+    /// Back (or forward) from a panel, such as with the mouse buttons over it.
+    pub fn navigate_from_panel(
+        &mut self,
+        mode: NavigationMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = self
+            .last_active_center_pane
+            .clone()
+            .unwrap_or_else(|| self.active_pane.downgrade());
+        self.navigate_history(pane, mode, window, cx)
+            .detach_and_log_err(cx);
+    }
+
+    /// Records a panel place as a step: back, or forward while going back.
+    fn push_panel_step(&mut self, place: PanelPlace, mode: NavigationMode) {
+        let step = PanelStep {
+            place,
+            timestamp: self
+                .pane_history_timestamp
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+        };
+        let history = &mut self.panel_history;
+        let stack = match mode {
+            NavigationMode::GoingBack => &mut history.forward,
+            NavigationMode::GoingForward => &mut history.back,
+            _ => {
+                history.forward.clear();
+                &mut history.back
+            }
+        };
+        stack.retain(|existing| existing.place.id != step.place.id);
+        let max_steps = 100;
+        if stack.len() >= max_steps {
+            stack.remove(0);
+        }
+        stack.push(step);
+    }
+
+    /// Records where the user is in the panes, the active item's position,
+    /// as a step: back, or forward while going back.
+    fn push_center_step(&mut self, mode: NavigationMode, window: &mut Window, cx: &mut App) {
+        let Some(pane) = self
+            .last_active_center_pane
+            .as_ref()
+            .and_then(|pane| pane.upgrade())
+        else {
+            return;
+        };
+        let Some(item) = pane.read(cx).active_item() else {
+            return;
+        };
+        pane.update(cx, |pane, _| pane.nav_history_mut().set_mode(mode));
+        item.deactivated(window, cx);
+        pane.update(cx, |pane, _| {
+            pane.nav_history_mut().set_mode(NavigationMode::Normal)
+        });
     }
 
     fn navigate_tag_history(
@@ -3317,6 +3553,7 @@ impl Workspace {
         self.navigate_history_impl(
             pane,
             NavigationMode::Normal,
+            false,
             window,
             &mut |history, _cx| history.pop_tag(mode),
             cx,
@@ -3327,6 +3564,7 @@ impl Workspace {
         &mut self,
         pane: WeakEntity<Pane>,
         mode: NavigationMode,
+        mut from_panel: bool,
         window: &mut Window,
         cb: &mut dyn FnMut(&mut NavHistory, &mut App) -> Option<NavigationEntry>,
         cx: &mut Context<Workspace>,
@@ -3349,7 +3587,8 @@ impl Workspace {
                         pane.activate_item(index, true, true, window, cx);
                         pane.nav_history_mut().set_mode(NavigationMode::Normal);
 
-                        let mut navigated = prev_active_item_index != pane.active_item_index();
+                        let mut navigated = prev_active_item_index != pane.active_item_index()
+                            || std::mem::take(&mut from_panel);
                         if let Some(data) = entry.data {
                             navigated |= pane.active_item()?.navigate(data, window, cx);
                         }
@@ -3378,7 +3617,7 @@ impl Workspace {
 
             cx.spawn_in(window, async move  |workspace, cx| {
                 let open_by_project_path = open_by_project_path.await;
-                let mut navigated = false;
+                let mut navigated = from_panel;
                 match open_by_project_path
                     .with_context(|| format!("Navigating to {project_path:?}"))
                 {
@@ -4467,6 +4706,86 @@ impl Workspace {
         .detach_and_log_err(cx);
     }
 
+    /// Replaces the project's folders with `paths`, keeping everything else in the
+    /// workspace as it is: tabs, terminals and agents. Folders that are already open
+    /// stay open. Paths that are files are opened as tabs.
+    pub fn replace_folders(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        let fs = self.app_state.fs.clone();
+        let project = self.project.clone();
+        cx.spawn_in(window, async move |workspace, cx| {
+            let mut folders = Vec::new();
+            let mut files = Vec::new();
+            for path in paths {
+                let path = fs.canonicalize(&path).await.unwrap_or(path);
+                if fs.is_dir(&path).await {
+                    folders.push(path);
+                } else {
+                    files.push(path);
+                }
+            }
+
+            if !folders.is_empty() {
+                let (old_worktrees, create_tasks) = project.update(cx, |project, cx| {
+                    let old_worktrees = project
+                        .visible_worktrees(cx)
+                        .map(|worktree| {
+                            let worktree = worktree.read(cx);
+                            (worktree.id(), worktree.abs_path())
+                        })
+                        .collect::<Vec<_>>();
+                    let create_tasks = folders
+                        .iter()
+                        .filter(|folder| {
+                            !old_worktrees
+                                .iter()
+                                .any(|(_, abs_path)| abs_path.as_ref() == folder.as_path())
+                        })
+                        .map(|folder| project.create_worktree(folder, true, cx))
+                        .collect::<Vec<_>>();
+                    (old_worktrees, create_tasks)
+                });
+                for task in create_tasks {
+                    task.await?;
+                }
+                project.update(cx, |project, cx| {
+                    for (worktree_id, abs_path) in old_worktrees {
+                        if !folders
+                            .iter()
+                            .any(|folder| folder.as_path() == abs_path.as_ref())
+                        {
+                            project.remove_worktree(worktree_id, cx);
+                        }
+                    }
+                });
+            }
+
+            if !files.is_empty() {
+                let open_task = workspace.update_in(cx, |workspace, window, cx| {
+                    workspace.open_paths(
+                        files,
+                        OpenOptions {
+                            visible: Some(OpenVisible::None),
+                            ..OpenOptions::default()
+                        },
+                        None,
+                        window,
+                        cx,
+                    )
+                })?;
+                for result in open_task.await.into_iter().flatten() {
+                    result?;
+                }
+            }
+            workspace.update(cx, |workspace, cx| workspace.update_history(cx))?;
+            Ok(())
+        })
+    }
+
     pub fn project_path_for_path(
         project: Entity<Project>,
         abs_path: &Path,
@@ -4806,7 +5125,33 @@ impl Workspace {
             });
             return true;
         }
+        // The editor area hides like a panel, and focus goes to an open panel.
+        let editor_focused = self
+            .center
+            .panes()
+            .iter()
+            .any(|pane| pane.focus_handle(cx).contains_focused(window, cx));
+        if editor_focused && !self.editor_column_collapsed(cx) {
+            self.set_editor_area_hidden(true, cx);
+            self.focus_open_panel(window, cx);
+            return true;
+        }
         false
+    }
+
+    /// Focuses the first open panel, or the workspace when none is open: where
+    /// focus goes when what had it is hidden, without showing the editor area.
+    pub fn focus_open_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(panel) = self
+            .all_docks()
+            .into_iter()
+            .filter(|dock| dock.read(cx).is_open())
+            .find_map(|dock| dock.read(cx).active_panel().cloned())
+        {
+            window.focus(&panel.panel_focus_handle(cx), cx);
+        } else {
+            cx.focus_self(window);
+        }
     }
 
     pub fn close_all_docks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5285,6 +5630,12 @@ impl Workspace {
         let task = self.load_path(project_path.clone(), window, cx);
         window.spawn(cx, async move |cx| {
             let (project_entry_id, build_item) = task.await?;
+            // Opening a file shows the editor area, also when it is already open in a tab.
+            if activate {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.set_editor_area_hidden(false, cx)
+                })?;
+            }
             let pane = if reveal_if_open {
                 workspace
                     .read_with(cx, |workspace, cx| {
@@ -6282,6 +6633,14 @@ impl Workspace {
         if self.active_pane != pane {
             self.set_active_pane(&pane, window, cx);
         }
+        // Focus moving into the editor area, such as by opening a file, shows it.
+        if self.center.panes().contains(&&pane) {
+            self.set_editor_area_hidden(false, cx);
+            // Leaving an agent session (a panel place) for the panes is a step.
+            if let Some(left) = self.panel_history.current.take() {
+                self.push_panel_step(left, NavigationMode::Normal);
+            }
+        }
 
         if self.last_active_center_pane.is_none() {
             self.last_active_center_pane = Some(pane.downgrade());
@@ -6368,6 +6727,11 @@ impl Workspace {
         let mut serialize_workspace = true;
         match event {
             pane::Event::AddItem { item } => {
+                // Opening a file, even as a preview that leaves focus where it was, shows
+                // the editor area.
+                if self.center.panes().contains(&pane) {
+                    self.set_editor_area_hidden(false, cx);
+                }
                 item.added_to_pane(self, pane.clone(), window, cx);
                 cx.emit(Event::ItemAdded {
                     item: item.boxed_clone(),
@@ -8736,6 +9100,16 @@ impl Workspace {
                 },
             ))
             .on_action(cx.listener(Workspace::toggle_centered_layout))
+            .on_action(cx.listener(Workspace::toggle_editor_area))
+            .on_action(cx.listener(
+                |workspace: &mut Workspace, _: &ToggleWideBottomDock, window, cx| {
+                    let wide = !workspace.bottom_dock_wide;
+                    workspace.set_bottom_dock_wide(wide, cx);
+                    if wide && !workspace.bottom_dock.read(cx).is_open() {
+                        workspace.toggle_dock(DockPosition::Bottom, window, cx);
+                    }
+                },
+            ))
             .on_action(cx.listener(Workspace::toggle_editor_zoom))
             .on_action(cx.listener(
                 |workspace: &mut Workspace, action: &pane::ActivateNextItem, window, cx| {
@@ -8969,6 +9343,19 @@ impl Workspace {
         });
     }
 
+    /// Shows a status toast that hides itself after `duration`.
+    pub fn show_status_toast_for<V: ToastView>(
+        &mut self,
+        entity: Entity<V>,
+        duration: Duration,
+        cx: &mut App,
+    ) {
+        self.toast_layer.update(cx, |toast_layer, cx| {
+            toast_layer.show_toast(entity, cx);
+            toast_layer.start_dismiss_timer(duration, cx);
+        });
+    }
+
     pub fn toggle_status_toast<V: ToastView>(&mut self, entity: Entity<V>, cx: &mut App) {
         self.toast_layer
             .update(cx, |toast_layer, cx| toast_layer.toggle_toast(cx, entity))
@@ -8990,6 +9377,106 @@ impl Workspace {
             .detach_and_log_err(cx);
         }
         cx.notify();
+    }
+
+    pub fn is_editor_area_hidden(&self) -> bool {
+        self.editor_area_hidden
+    }
+
+    /// Hiding moves focus from the editor area to an open dock; showing focuses it.
+    pub(crate) fn toggle_editor_area(
+        &mut self,
+        _: &ToggleEditorArea,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let hidden = !self.editor_area_hidden;
+        self.set_editor_area_hidden(hidden, cx);
+        if hidden {
+            let center_focused = self
+                .center
+                .panes()
+                .iter()
+                .any(|pane| pane.focus_handle(cx).contains_focused(window, cx));
+            if center_focused
+                && let Some(panel) = [&self.left_dock, &self.right_dock, &self.bottom_dock]
+                    .into_iter()
+                    .filter(|dock| dock.read(cx).is_open())
+                    .find_map(|dock| dock.read(cx).active_panel().cloned())
+            {
+                window.focus(&panel.panel_focus_handle(cx), cx);
+            }
+        } else {
+            window.focus(&self.active_pane.focus_handle(cx), cx);
+        }
+    }
+
+    pub fn set_editor_area_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
+        if self.editor_area_hidden == hidden {
+            return;
+        }
+        self.editor_area_hidden = hidden;
+        if let Some(database_id) = self.database_id() {
+            let kvp = db::kvp::KeyValueStore::global(cx);
+            let key = i64::from(database_id).to_string();
+            cx.background_spawn(async move {
+                let scope = kvp.scoped(EDITOR_AREA_HIDDEN_KEY);
+                if hidden {
+                    scope.write(key, "1".into()).await
+                } else {
+                    scope.delete(key).await
+                }
+            })
+            .detach_and_log_err(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn bottom_dock_wide(&self) -> bool {
+        self.bottom_dock_wide
+    }
+
+    pub fn set_bottom_dock_wide(&mut self, wide: bool, cx: &mut Context<Self>) {
+        if self.bottom_dock_wide == wide {
+            return;
+        }
+        self.bottom_dock_wide = wide;
+        if let Some(database_id) = self.database_id() {
+            let kvp = db::kvp::KeyValueStore::global(cx);
+            let key = i64::from(database_id).to_string();
+            cx.background_spawn(async move {
+                let scope = kvp.scoped(BOTTOM_DOCK_WIDE_KEY);
+                if wide {
+                    scope.write(key, "1".into()).await
+                } else {
+                    scope.delete(key).await
+                }
+            })
+            .detach_and_log_err(cx);
+        }
+        cx.notify();
+    }
+
+    /// The bottom dock's layout setting, widened to span the left dock while
+    /// the bottom dock is wide.
+    fn bottom_dock_layout(&self, cx: &App) -> BottomDockLayout {
+        let layout = WorkspaceSettings::get_global(cx).bottom_dock_layout;
+        if !self.bottom_dock_wide {
+            return layout;
+        }
+        match layout {
+            BottomDockLayout::Contained => BottomDockLayout::LeftAligned,
+            BottomDockLayout::RightAligned => BottomDockLayout::Full,
+            layout => layout,
+        }
+    }
+
+    /// Whether the column holding the editor area takes no width: the editor area is
+    /// hidden and no bottom dock inside that column fills it instead.
+    fn editor_column_collapsed(&self, cx: &App) -> bool {
+        self.editor_area_hidden
+            && !(self.bottom_dock_layout(cx) == BottomDockLayout::Contained
+                && self.bottom_dock.read(cx).is_open())
     }
 
     pub fn clear_bookmarks(&mut self, _: &ClearBookmarks, _: &mut Window, cx: &mut Context<Self>) {
@@ -9125,11 +9612,26 @@ impl Workspace {
                 if let Some(min) = min_size {
                     container = container.min_w(min);
                 }
+                // A collapsed editor column's space goes to flexible docks, such as the
+                // agent panel; fixed-width ones grow only when no flexible one is open.
+                if self.editor_column_collapsed(cx)
+                    && !use_flexible
+                    && ![&self.left_dock, &self.right_dock].into_iter().any(|dock| {
+                        dock.read(cx)
+                            .visible_panel()
+                            .is_some_and(|panel| panel.has_flexible_size(window, cx))
+                    })
+                {
+                    container.style().flex_grow = Some(1.0);
+                }
             } else {
                 let size = size_state
                     .and_then(|state| state.size)
                     .unwrap_or_else(|| panel.default_size(window, cx));
                 container = container.h(size);
+                if self.editor_area_hidden {
+                    container.style().flex_grow = Some(1.0);
+                }
             }
         }
 
@@ -10157,7 +10659,8 @@ impl Render for Workspace {
             .iter()
             .map(|(_, notification)| notification.entity_id())
             .collect::<Vec<_>>();
-        let bottom_dock_layout = WorkspaceSettings::get_global(cx).bottom_dock_layout;
+        let bottom_dock_layout = self.bottom_dock_layout(cx);
+        let editor_column_collapsed = self.editor_column_collapsed(cx);
 
         let pane_render_context = PaneRenderContext {
             follower_states: &self.follower_states,
@@ -10345,9 +10848,16 @@ impl Render for Workspace {
                                                         .flex_col()
                                                         .flex_1()
                                                         .overflow_hidden()
+                                                        .when(editor_column_collapsed, |this| {
+                                                            this.flex_none().w_0()
+                                                        })
                                                         .child(
                                                             h_flex()
                                                                 .flex_1()
+                                                                .when(
+                                                                    self.editor_area_hidden,
+                                                                    |this| this.hidden(),
+                                                                )
                                                                 .when_some(
                                                                     centered_paddings.0,
                                                                     |this, p| {
@@ -10408,9 +10918,17 @@ impl Render for Workspace {
                                                                 .flex_col()
                                                                 .flex_1()
                                                                 .overflow_hidden()
+                                                                .when(
+                                                                    editor_column_collapsed,
+                                                                    |this| this.flex_none().w_0(),
+                                                                )
                                                                 .child(
                                                                     h_flex()
                                                                         .flex_1()
+                                                                        .when(
+                                                                            self.editor_area_hidden,
+                                                                            |this| this.hidden(),
+                                                                        )
                                                                         .when_some(
                                                                             centered_paddings.0,
                                                                             |this, p| {
@@ -10475,9 +10993,17 @@ impl Render for Workspace {
                                                                 .flex_col()
                                                                 .flex_1()
                                                                 .overflow_hidden()
+                                                                .when(
+                                                                    editor_column_collapsed,
+                                                                    |this| this.flex_none().w_0(),
+                                                                )
                                                                 .child(
                                                                     h_flex()
                                                                         .flex_1()
+                                                                        .when(
+                                                                            self.editor_area_hidden,
+                                                                            |this| this.hidden(),
+                                                                        )
                                                                         .when_some(
                                                                             centered_paddings.0,
                                                                             |this, p| {
@@ -10531,9 +11057,15 @@ impl Render for Workspace {
                                                 .flex_col()
                                                 .flex_1()
                                                 .overflow_hidden()
+                                                .when(editor_column_collapsed, |this| {
+                                                    this.flex_none().w_0()
+                                                })
                                                 .child(
                                                     h_flex()
                                                         .flex_1()
+                                                        .when(self.editor_area_hidden, |this| {
+                                                            this.hidden()
+                                                        })
                                                         .when_some(
                                                             centered_paddings.0,
                                                             |this, p| this.child(p.border_r_1()),
@@ -10896,8 +11428,9 @@ pub fn open_saved_workspace(
             )
                 as Box<dyn FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + Send>
         });
-        Workspace::new_local(
+        Workspace::new_local_with_identity(
             saved.paths.paths().to_vec(),
+            WorkspaceIdentity::Id(saved.workspace_id),
             app_state,
             None,
             None,

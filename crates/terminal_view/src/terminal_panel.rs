@@ -125,6 +125,7 @@ impl TerminalPanel {
         cx: &mut Context<Self>,
     ) {
         let assistant_enabled = self.assistant_enabled;
+        let workspace = self.workspace.clone();
         terminal_pane.update(cx, |pane, cx| {
             pane.set_render_tab_bar_buttons(cx, move |pane, window, cx| {
                 let split_context = pane
@@ -202,6 +203,31 @@ impl TerminalPanel {
                                 }
                             }),
                     )
+                    .child({
+                        let wide = workspace
+                            .upgrade()
+                            .is_some_and(|workspace| workspace.read(cx).bottom_dock_wide());
+                        IconButton::new("toggle_wide", IconName::ArrowRightLeft)
+                            .icon_size(IconSize::Small)
+                            .toggle_state(wide)
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(
+                                    workspace::ToggleWideBottomDock.boxed_clone(),
+                                    cx,
+                                )
+                            })
+                            .tooltip(move |_window, cx| {
+                                Tooltip::for_action(
+                                    if wide {
+                                        "Narrow: Under the Editor Only"
+                                    } else {
+                                        "Wide: Under the Agent Too"
+                                    },
+                                    &workspace::ToggleWideBottomDock,
+                                    cx,
+                                )
+                            })
+                    })
                     .child({
                         let zoomed = pane.is_zoomed();
                         IconButton::new("toggle_zoom", IconName::Maximize)
@@ -332,6 +358,9 @@ impl TerminalPanel {
                 .transpose()
                 .log_err()
                 .flatten()
+                // All its terminals were closed: restoring its empty pane would
+                // start a new shell to fill it.
+                .filter(|panel| !panel.items.is_empty())
         {
             let started_at = std::time::Instant::now();
             let deserialized = workspace
@@ -1219,6 +1248,15 @@ impl TerminalPanel {
 
     pub fn assistant_enabled(&self) -> bool {
         self.assistant_enabled
+    }
+
+    /// Its saved terminals are still being restored.
+    pub fn is_restoring(&self) -> bool {
+        self.restoring
+    }
+
+    pub fn active_pane(&self) -> &Entity<Pane> {
+        &self.active_pane
     }
 
     /// Returns all panes in the terminal panel.

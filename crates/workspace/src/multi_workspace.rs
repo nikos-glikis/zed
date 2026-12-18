@@ -2,9 +2,9 @@ use anyhow::{Context as _, Result};
 use fs::Fs;
 
 use gpui::{
-    AnyView, App, Context, Corners, DragMoveEvent, Entity, EntityId, EventEmitter, FocusHandle,
-    Focusable, ManagedView, MouseButton, Pixels, Render, Subscription, Task, TaskExt, WeakEntity,
-    Window, WindowId, actions, deferred, px,
+    AnyView, App, Context, Corners, DispatchPhase, DragMoveEvent, Entity, EntityId, EventEmitter,
+    FocusHandle, Focusable, ManagedView, MouseButton, Pixels, Render, ScrollDelta, ScrollEvent,
+    Subscription, Task, TaskExt, WeakEntity, Window, WindowId, actions, canvas, deferred, px,
 };
 pub use project::ProjectGroupKey;
 use project::{DisableAiSettings, Project, WorktreePaths};
@@ -27,9 +27,10 @@ const SIDEBAR_RESIZE_HANDLE_SIZE: Pixels = px(6.0);
 
 use crate::open_remote_project_with_existing_connection;
 use crate::{
-    CloseIntent, CloseWindow, DockPosition, Event as WorkspaceEvent, Item, ModalView, OpenMode,
-    OpenOptions, OpenVisible, Panel, Workspace, WorkspaceId,
-    client_side_decorations_with_rounded_corners, persistence::model::MultiWorkspaceState,
+    CloseActiveDock, CloseIntent, CloseWindow, DockPosition, Event as WorkspaceEvent, Item,
+    ModalView, OpenMode, OpenOptions, OpenVisible, Panel, Workspace, WorkspaceId,
+    WorkspaceIdentity, client_side_decorations_with_rounded_corners,
+    persistence::model::MultiWorkspaceState,
 };
 
 actions!(
@@ -59,6 +60,28 @@ actions!(
         MoveProjectToNewWindow,
     ]
 );
+
+/// Activates the session at this position in the session bar, counting from 0.
+#[derive(Clone, PartialEq, serde::Deserialize, schemars::JsonSchema, gpui::Action)]
+#[action(namespace = multi_workspace)]
+pub struct ActivateSession(pub usize);
+
+/// Goes to the next agent that needs you: waiting or errored first, then
+/// finished and not seen yet.
+#[derive(Clone, PartialEq, serde::Deserialize, schemars::JsonSchema, gpui::Action)]
+#[action(namespace = multi_workspace)]
+pub struct NextAgentNeedingAttention;
+
+/// Renames the session or group under the mouse in the session bar, or else
+/// the active session.
+#[derive(Clone, PartialEq, serde::Deserialize, schemars::JsonSchema, gpui::Action)]
+#[action(namespace = multi_workspace)]
+pub struct RenameSession;
+
+/// Opens the session bar's "New" panel: a new agent, terminal, session or group.
+#[derive(Clone, PartialEq, serde::Deserialize, schemars::JsonSchema, gpui::Action)]
+#[action(namespace = multi_workspace)]
+pub struct NewInSessionBar;
 
 #[derive(Default)]
 pub struct SidebarRenderState {
@@ -153,6 +176,18 @@ pub trait Sidebar: Focusable + Render + EventEmitter<SidebarEvent> + Sized {
     /// Activates the next or previous thread in sidebar order.
     fn cycle_thread(&mut self, _forward: bool, _window: &mut Window, _cx: &mut Context<Self>) {}
 
+    /// Activates the session at `index` in sidebar order.
+    fn activate_session(&mut self, _index: usize, _window: &mut Window, _cx: &mut Context<Self>) {}
+
+    /// Activates the next agent that needs the user.
+    fn activate_next_attention(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+
+    /// Starts renaming the session or group under the mouse, or else the active session.
+    fn rename_session(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+
+    /// Opens the panel to make a new agent, terminal, session or group.
+    fn open_new_panel(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+
     /// Return an opaque JSON blob of sidebar-specific state to persist.
     fn serialized_state(&self, _cx: &App) -> Option<String> {
         None
@@ -180,6 +215,10 @@ pub trait SidebarHandle: 'static + Send + Sync {
     fn toggle_thread_switcher(&self, select_last: bool, window: &mut Window, cx: &mut App);
     fn cycle_project(&self, forward: bool, window: &mut Window, cx: &mut App);
     fn cycle_thread(&self, forward: bool, window: &mut Window, cx: &mut App);
+    fn activate_session(&self, index: usize, window: &mut Window, cx: &mut App);
+    fn activate_next_attention(&self, window: &mut Window, cx: &mut App);
+    fn rename_session(&self, window: &mut Window, cx: &mut App);
+    fn open_new_panel(&self, window: &mut Window, cx: &mut App);
 
     fn is_threads_list_view_active(&self, cx: &App) -> bool;
     fn retains_project_group(
@@ -260,6 +299,42 @@ impl<T: Sidebar> SidebarHandle for Entity<T> {
         window.defer(cx, move |window, cx| {
             entity.update(cx, |this, cx| {
                 this.cycle_thread(forward, window, cx);
+            });
+        });
+    }
+
+    fn activate_session(&self, index: usize, window: &mut Window, cx: &mut App) {
+        let entity = self.clone();
+        window.defer(cx, move |window, cx| {
+            entity.update(cx, |this, cx| {
+                this.activate_session(index, window, cx);
+            });
+        });
+    }
+
+    fn activate_next_attention(&self, window: &mut Window, cx: &mut App) {
+        let entity = self.clone();
+        window.defer(cx, move |window, cx| {
+            entity.update(cx, |this, cx| {
+                this.activate_next_attention(window, cx);
+            });
+        });
+    }
+
+    fn rename_session(&self, window: &mut Window, cx: &mut App) {
+        let entity = self.clone();
+        window.defer(cx, move |window, cx| {
+            entity.update(cx, |this, cx| {
+                this.rename_session(window, cx);
+            });
+        });
+    }
+
+    fn open_new_panel(&self, window: &mut Window, cx: &mut App) {
+        let entity = self.clone();
+        window.defer(cx, move |window, cx| {
+            entity.update(cx, |this, cx| {
+                this.open_new_panel(window, cx);
             });
         });
     }
@@ -1399,6 +1474,139 @@ impl MultiWorkspace {
         })
     }
 
+    /// Returns the workspace held by this window with the given database ID.
+    pub fn workspace_for_id(
+        &self,
+        workspace_id: WorkspaceId,
+        cx: &App,
+    ) -> Option<Entity<Workspace>> {
+        self.workspaces()
+            .find(|workspace| workspace.read(cx).database_id() == Some(workspace_id))
+            .cloned()
+    }
+
+    /// Opens a new session in this window: a new workspace on `paths`, or on
+    /// the active workspace's folders, with no saved state of its own yet.
+    pub fn new_session(
+        &mut self,
+        paths: Option<Vec<PathBuf>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Entity<Workspace>>> {
+        let active_workspace = self.workspace().read(cx);
+        let paths = if let Some(paths) = paths {
+            paths
+        } else if active_workspace.project().read(cx).is_local() {
+            active_workspace
+                .root_paths(cx)
+                .iter()
+                .map(|path| path.to_path_buf())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let app_state = active_workspace.app_state().clone();
+        let window_handle = window.window_handle().downcast::<MultiWorkspace>();
+        let open_task = Workspace::new_local_with_identity(
+            paths,
+            WorkspaceIdentity::Fresh,
+            app_state,
+            window_handle,
+            None,
+            None,
+            OpenMode::Activate,
+            cx,
+        );
+        cx.spawn(async move |_, _| Ok(open_task.await?.workspace))
+    }
+
+    /// Activates the session with the given workspace ID, loading it from the
+    /// database into this window if it is not loaded yet.
+    pub fn open_session(
+        &mut self,
+        workspace_id: WorkspaceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Entity<Workspace>>> {
+        self.load_session(workspace_id, true, window, cx)
+    }
+
+    /// Loads a saved session into this window without switching to it, as
+    /// startup does for every session but the active one.
+    pub fn restore_session(
+        &mut self,
+        workspace_id: WorkspaceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Entity<Workspace>>> {
+        self.load_session(workspace_id, false, window, cx)
+    }
+
+    fn load_session(
+        &mut self,
+        workspace_id: WorkspaceId,
+        activate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Entity<Workspace>>> {
+        if let Some(workspace) = self.workspace_for_id(workspace_id, cx) {
+            if activate {
+                self.activate(workspace.clone(), None, window, cx);
+            }
+            return Task::ready(Ok(workspace));
+        }
+
+        let Some(serialized) =
+            crate::persistence::WorkspaceDb::global(cx).workspace_for_id(workspace_id)
+        else {
+            return Task::ready(Err(anyhow::anyhow!(
+                "the session's saved state {workspace_id:?} was not found"
+            )));
+        };
+        let app_state = self.workspace().read(cx).app_state().clone();
+        let Some(window_handle) = window.window_handle().downcast::<MultiWorkspace>() else {
+            return Task::ready(Err(anyhow::anyhow!("the window is not a MultiWorkspace")));
+        };
+
+        if serialized.paths.is_empty() {
+            let open_task = crate::open_workspace_by_id(
+                workspace_id,
+                app_state,
+                Some(window_handle),
+                false,
+                cx,
+            );
+            cx.spawn_in(window, async move |this, cx| {
+                open_task.await?;
+                this.update_in(cx, |this, window, cx| {
+                    let workspace = this
+                        .workspace_for_id(workspace_id, cx)
+                        .context("the opened session is not in this window")?;
+                    if activate {
+                        this.activate(workspace.clone(), None, window, cx);
+                    }
+                    Ok(workspace)
+                })?
+            })
+        } else {
+            let open_task = Workspace::new_local_with_identity(
+                serialized.paths.paths().to_vec(),
+                WorkspaceIdentity::Id(workspace_id),
+                app_state,
+                Some(window_handle),
+                None,
+                None,
+                if activate {
+                    OpenMode::Activate
+                } else {
+                    OpenMode::Add
+                },
+                cx,
+            );
+            cx.spawn(async move |_, _| Ok(open_task.await?.workspace))
+        }
+    }
+
     pub fn workspace(&self) -> &Entity<Workspace> {
         &self.held[self.displayed_index()].workspace
     }
@@ -2058,6 +2266,22 @@ impl MultiWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Workspace>>> {
+        // A workspace is a session: opening a folder changes the active session's
+        // folders and keeps its tabs, terminals and agents.
+        if self.multi_workspace_enabled(cx)
+            && open_mode != OpenMode::NewWindow
+            && self.workspace().read(cx).project().read(cx).is_local()
+        {
+            let workspace = self.workspace().clone();
+            let replace_task = workspace.update(cx, |workspace, cx| {
+                workspace.replace_folders(paths, window, cx)
+            });
+            return cx.spawn(async move |_, _| {
+                replace_task.await?;
+                Ok(workspace)
+            });
+        }
+
         if self.multi_workspace_enabled(cx) {
             let empty_workspace = if self
                 .workspace()
@@ -2228,6 +2452,10 @@ impl Render for MultiWorkspace {
                     .w(sidebar_width)
                     .flex_shrink_0()
                     .child(sidebar_handle.to_any())
+                    .when(
+                        sidebar_handle.focus_handle(cx).contains_focused(window, cx),
+                        |this| this.child(crate::pane::focus_outline(cx)),
+                    )
                     .child(resize_handle)
                     .into_any_element()
             })
@@ -2268,6 +2496,28 @@ impl Render for MultiWorkspace {
                 .font(ui_font)
                 .text_color(text_color)
                 .on_action(cx.listener(Self::close_window))
+                // Hiding what has focus: the workspace hides its panels and editor
+                // area, the bar is hidden here.
+                .on_action(
+                    cx.listener(|this: &mut Self, _: &CloseActiveDock, window, cx| {
+                        let bar_focused = this
+                            .sidebar
+                            .as_ref()
+                            .is_some_and(|bar| bar.focus_handle(cx).contains_focused(window, cx));
+                        if bar_focused {
+                            this.close_sidebar_action(window, cx);
+                            // Focus goes back where it was, unless that is the hidden
+                            // editor area, which focus would show again.
+                            this.workspace().update(cx, |workspace, cx| {
+                                if workspace.is_editor_area_hidden() {
+                                    workspace.focus_open_panel(window, cx);
+                                }
+                            });
+                        } else {
+                            cx.propagate();
+                        }
+                    }),
+                )
                 .when(self.multi_workspace_enabled(cx), |this| {
                     this.on_action(cx.listener(
                         |this: &mut Self, _: &ToggleWorkspaceSidebar, window, cx| {
@@ -2315,6 +2565,42 @@ impl Render for MultiWorkspace {
                             this.move_project_group_down(&key, cx);
                         }),
                     )
+                    .on_action(cx.listener(
+                        |this: &mut Self, action: &ActivateSession, window, cx| {
+                            if let Some(sidebar) = &this.sidebar {
+                                sidebar.activate_session(action.0, window, cx);
+                            }
+                        },
+                    ))
+                    .on_action(cx.listener(
+                        |this: &mut Self, _: &NextAgentNeedingAttention, window, cx| {
+                            if let Some(sidebar) = &this.sidebar {
+                                sidebar.activate_next_attention(window, cx);
+                            }
+                        },
+                    ))
+                    .on_action(
+                        cx.listener(|this: &mut Self, _: &RenameSession, window, cx| {
+                            // The name is edited in the bar: show it.
+                            if !this.sidebar_open() {
+                                this.open_sidebar(cx);
+                            }
+                            if let Some(sidebar) = &this.sidebar {
+                                sidebar.rename_session(window, cx);
+                            }
+                        }),
+                    )
+                    .on_action(
+                        cx.listener(|this: &mut Self, _: &NewInSessionBar, window, cx| {
+                            // The panel is in the bar: show it.
+                            if !this.sidebar_open() {
+                                this.open_sidebar(cx);
+                            }
+                            if let Some(sidebar) = &this.sidebar {
+                                sidebar.open_new_panel(window, cx);
+                            }
+                        }),
+                    )
                     .on_action(cx.listener(|this: &mut Self, _: &NextThread, window, cx| {
                         if let Some(sidebar) = &this.sidebar {
                             sidebar.cycle_thread(true, window, cx);
@@ -2358,6 +2644,8 @@ impl Render for MultiWorkspace {
                         ))
                     },
                 )
+                // First, so it hears ctrl+scroll last: only what nothing else zoomed.
+                .child(ui_wheel_zoom())
                 .children(left_sidebar)
                 .child(
                     div()
@@ -2393,4 +2681,44 @@ impl Render for MultiWorkspace {
             cx,
         )
     }
+}
+
+/// With `mouse_wheel_zoom` on, ctrl+scroll resizes the UI font (bar, panels,
+/// tabs, menus) where nothing else took it: editors, terminals and agent
+/// threads zoom their own text and stop it. Scrollable lists then leave it
+/// alone instead of scrolling. Agent text follows the UI size unless it has
+/// its own, so it is pinned at its size first, to change only when zoomed itself.
+fn ui_wheel_zoom() -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        |_, _, window, cx| {
+            let zooms = cx
+                .global::<settings::SettingsStore>()
+                .merged_settings()
+                .editor
+                .mouse_wheel_zoom
+                .unwrap_or(false);
+            window.set_secondary_scroll_zooms(zooms);
+            window.on_mouse_event(|event: &ScrollEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble
+                    || !window.secondary_scroll_zooms()
+                    || !event.modifiers.secondary(cx)
+                {
+                    return;
+                }
+                let delta_y = match event.delta {
+                    ScrollDelta::Pixels(pixels) => f32::from(pixels.y),
+                    ScrollDelta::Lines(lines) => lines.y,
+                };
+                if delta_y != 0. {
+                    let delta = px(delta_y.signum());
+                    theme_settings::adjust_agent_ui_font_size(cx, |size| size);
+                    theme_settings::adjust_ui_font_size(cx, |size| size + delta);
+                }
+                cx.stop_propagation();
+            });
+        },
+    )
+    .absolute()
+    .size_full()
 }

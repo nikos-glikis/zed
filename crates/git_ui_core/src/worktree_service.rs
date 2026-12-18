@@ -1185,12 +1185,29 @@ async fn open_worktree_workspace(
     // a freshly-created worktree for the user.
     let transfer_state = is_creating_new_worktree && activate;
 
-    let source_for_transfer = if transfer_state {
+    // A workspace is a session. Switching or creating a local worktree in the
+    // foreground changes the active session's folders, so the session keeps
+    // its tabs, terminals and agents instead of a new session opening.
+    let in_place = activate && remote_connection_options.is_none();
+
+    let source_for_transfer = if transfer_state && !in_place {
         Some(workspace.clone())
     } else {
         None
     };
 
+    let new_workspace = if in_place {
+        let (active_workspace, replace_task) =
+            window_handle.update(cx, |multi_workspace, window, cx| {
+                let active_workspace = multi_workspace.workspace().clone();
+                let replace_task = active_workspace.update(cx, |workspace, cx| {
+                    workspace.replace_folders(all_paths.clone(), window, cx)
+                });
+                (active_workspace, replace_task)
+            })?;
+        replace_task.await?;
+        active_workspace
+    } else {
     let (workspace_task, modal_workspace) =
         window_handle.update(cx, |multi_workspace, window, cx| {
             let path_list = util::path_list::PathList::new(&all_paths);
@@ -1238,7 +1255,8 @@ async fn open_worktree_workspace(
 
     let result = workspace_task.await;
     remote_connection::dismiss_connection_modal(&modal_workspace, cx);
-    let new_workspace = result?;
+    result?
+    };
 
     let panels_task = new_workspace.update(cx, |workspace, _cx| workspace.take_panels_task());
 

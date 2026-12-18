@@ -39,7 +39,9 @@ use markdown::{
     CodeBlockRenderer, CopyButtonVisibility, Markdown, MarkdownElement, MarkdownFont, MarkdownStyle,
 };
 use parking_lot::{Mutex, RwLock};
-use project::{AgentId, AgentServerStore, Project, ProjectEntryId, ProjectPath};
+use project::{
+    AgentId, AgentServerStore, Project, ProjectEntryId, ProjectPath, Worktree, WorktreeId,
+};
 
 use crate::conversation_view::elicitation::{
     ElicitationCard, ElicitationCardHandlers, ElicitationFormState, should_render_elicitation,
@@ -832,6 +834,8 @@ pub struct ConversationView {
     notification_for_action: bool,
     notification_subscriptions: Vec<Subscription>,
     auth_task: Option<Task<()>>,
+    /// Retries once Codex lets go of a conversation open in another Codex.
+    codex_release_watch: Option<Task<()>>,
     loading_status: Option<SharedString>,
     /// When settings change, use this to see if the theme has changed (which
     /// causes mermaid diagrams to re-render).
@@ -1174,6 +1178,7 @@ impl ConversationView {
             notification_for_action: false,
             notification_subscriptions: Vec::new(),
             auth_task: None,
+            codex_release_watch: None,
             loading_status: None,
             last_theme_id: Some(cx.theme().id.clone()),
             draft_prompt_persist_task: None,
@@ -1362,8 +1367,14 @@ impl ConversationView {
         }
         let session_work_dirs = work_dirs.unwrap_or_else(|| project.read(cx).default_path_list(cx));
 
+        // The agent runs with the shell environment of the thread's own folder,
+        // which it keeps when the session's folder changes.
+        let environment_dir = session_work_dirs
+            .paths()
+            .first()
+            .map(|path| Arc::<Path>::from(path.as_path()));
         let connection_entry = connection_store.update(cx, |store, cx| {
-            store.request_connection(connection_key, agent.clone(), cx)
+            store.request_connection_in(connection_key, environment_dir, agent.clone(), cx)
         });
 
         let connection_entry_subscription =
@@ -1832,7 +1843,8 @@ impl ConversationView {
             .agent_display_name(&agent_id)
             .unwrap_or_else(|| agent_id.0.clone());
 
-        let agent_icon = self.agent.logo();
+        let agent_icon =
+            agent_servers::agent_logo(&agent_id, cx).unwrap_or_else(|| self.agent.logo());
         let agent_icon_from_external_svg = self
             .agent_server_store
             .read(cx)
@@ -1954,6 +1966,12 @@ impl ConversationView {
             }
         }
         self.emit_load_error_telemetry(&err);
+        let message = err.to_string();
+        self.codex_release_watch = if message.contains("active writer") {
+            self.watch_codex_release(window, cx)
+        } else {
+            None
+        };
         self.set_server_state(ServerState::LoadError { error: err }, cx);
     }
 
@@ -2127,6 +2145,11 @@ impl ConversationView {
                                 .and_then(|entry| entry.focus_handle(cx))],
                         );
                     });
+                    // A tool call that joins a group turns the entries before it
+                    // into the group's line.
+                    let start = thread_view::tool_call_group(thread.read(cx).entries(), index, cx)
+                        .map_or(index.saturating_sub(1), |(range, _)| range.start);
+                    list_state.remeasure_items(start..index);
                     active.update(cx, |active, cx| {
                         active.sync_elicitation_state_for_entry(index, window, cx);
                         active.sync_editor_mode(cx);
@@ -2141,7 +2164,11 @@ impl ConversationView {
                     entry_view_state.update(cx, |view_state, cx| {
                         view_state.sync_entry(*index, thread, window, cx);
                     });
-                    list_state.remeasure_items(*index..*index + 1);
+                    // A tool call that joins a group turns the entries before it
+                    // into the group's line.
+                    let start = thread_view::tool_call_group(thread.read(cx).entries(), *index, cx)
+                        .map_or(index.saturating_sub(1), |(range, _)| range.start);
+                    list_state.remeasure_items(start..*index + 1);
                     active.update(cx, |active, cx| {
                         if active.editing_message == Some(*index)
                             && !active.can_edit_user_message(*index, cx)
@@ -3419,12 +3446,152 @@ impl ConversationView {
             )
     }
 
+    /// The folders this conversation ran in that no longer exist. Agents
+    /// refuse to reopen a conversation in a missing folder.
+    fn missing_folders(&self, cx: &App) -> Vec<PathBuf> {
+        if !self.project.read(cx).is_local() {
+            return Vec::new();
+        }
+        crate::thread_metadata_store::ThreadMetadataStore::try_global(cx)
+            .and_then(|store| {
+                let metadata = store.read(cx).entry(self.thread_id)?;
+                Some(
+                    metadata
+                        .folder_paths()
+                        .paths()
+                        .iter()
+                        .filter(|path| !path.exists())
+                        .cloned()
+                        .collect(),
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    fn render_missing_folders(&self, missing: Vec<PathBuf>, cx: &mut Context<Self>) -> AnyElement {
+        let folders = missing
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let action_slot = Button::new("recreate-thread-folder", "Recreate Folder")
+            .tooltip(Tooltip::text(
+                "Create the folder again, empty, and reopen the conversation",
+            ))
+            .on_click(cx.listener(move |_this, _, window, cx| {
+                let missing = missing.clone();
+                let create = cx.background_spawn(async move {
+                    for path in missing {
+                        std::fs::create_dir_all(path)?;
+                    }
+                    anyhow::Ok(())
+                });
+                cx.spawn_in(window, async move |this, cx| {
+                    let result = create.await;
+                    this.update_in(cx, |this, window, cx| match result {
+                        Ok(()) => this.retry_connection(window, cx),
+                        Err(error) => this.handle_load_error(
+                            LoadError::Other(
+                                format!("Could not create the folder: {error}").into(),
+                            ),
+                            window,
+                            cx,
+                        ),
+                    })
+                })
+                .detach_and_log_err(cx);
+            }))
+            .into_any_element();
+
+        Callout::new()
+            .severity(Severity::Warning)
+            .icon(IconName::Warning)
+            .title("Folder not found")
+            .description(format!(
+                "This conversation ran in {folders}, which no longer exists, so the agent \
+                 cannot reopen it. Recreate the folder to open the conversation again."
+            ))
+            .actions_slot(action_slot)
+            .into_any_element()
+    }
+
+    /// Codex lets go of a conversation about a minute after the client working on
+    /// it closes, deleting its lock, `<CODEX_HOME>/thread-writer-locks/<id>.lock`:
+    /// open it then. Only a lock seen here is waited for: without one (another
+    /// Codex version, a remote project), the Retry button is left to the user, so
+    /// the agent is not restarted again and again.
+    fn watch_codex_release(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Task<()>> {
+        if !self.project.read(cx).is_local() {
+            return None;
+        }
+        let session = ThreadMetadataStore::try_global(cx)?
+            .read(cx)
+            .entry(self.thread_id)?
+            .session_id
+            .clone()?;
+        let codex_home = crate::agent_connection_store::agent_folder(
+            &self.agent.agent_id().0,
+            &[],
+            "CODEX_HOME",
+            cx,
+        )
+        .unwrap_or_else(|| util::paths::home_dir().join(".codex"));
+        let lock = codex_home
+            .join("thread-writer-locks")
+            .join(format!("{}.lock", session.0));
+        if !lock.exists() {
+            return None;
+        }
+        Some(cx.spawn_in(window, async move |this, cx| {
+            while lock.exists() {
+                cx.background_executor().timer(Duration::from_secs(5)).await;
+            }
+            this.update_in(cx, |this, window, cx| {
+                if matches!(this.server_state, ServerState::LoadError { .. }) {
+                    this.retry_connection(window, cx);
+                }
+            })
+            .ok();
+        }))
+    }
+
+    /// Codex lets one client at a time work on a conversation.
+    fn render_open_elsewhere(&self, cx: &mut Context<Self>) -> AnyElement {
+        Callout::new()
+            .severity(Severity::Warning)
+            .icon(IconName::Warning)
+            .title("Open in another Codex")
+            .description(
+                "This conversation is open in another Codex: another session here, a \
+                 terminal, the Codex app or an editor. Codex lets only one of them work on it. Close it there: \
+                 Codex lets go of it about a minute later, and it opens here by itself.",
+            )
+            .actions_slot(
+                Button::new("retry-open-elsewhere", "Retry")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.retry_connection(window, cx);
+                    }))
+                    .into_any_element(),
+            )
+            .into_any_element()
+    }
+
     fn render_load_error(
         &self,
         e: &LoadError,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if !matches!(e, LoadError::Unsupported { .. }) {
+            let missing = self.missing_folders(cx);
+            if !missing.is_empty() {
+                return self.render_missing_folders(missing, cx);
+            }
+            let message = e.to_string();
+            if message.contains("thread_active_writer") || message.contains("active writer") {
+                return self.render_open_elsewhere(cx);
+            }
+        }
         let (title, message) = match e {
             LoadError::Unsupported {
                 command: path,
@@ -3651,7 +3818,7 @@ impl ConversationView {
             .unwrap_or_else(|| self.agent.agent_id().0);
 
         if settings.notify_when_agent_waiting != NotifyWhenAgentWaiting::Never {
-            window.request_attention();
+            super::system_notifications::request_attention(window);
             self.post_system_notification(
                 caption.into(),
                 title,
@@ -4202,7 +4369,18 @@ fn render_agent_markdown(
     let workspace = workspace.clone();
     let worktree_roots = code_span_resolver.worktree_roots(cx);
     let resolver = code_span_resolver.clone();
-    MarkdownElement::new(markdown, style)
+    let mut element = MarkdownElement::new(markdown, style);
+    if AgentSettings::get_global(cx).copy_on_select {
+        let workspace = workspace.clone();
+        element = element.copy_on_select(move |_, cx| {
+            workspace
+                .update(cx, |workspace, cx| {
+                    notifications::status_toast::show_copied_toast(workspace, cx)
+                })
+                .ok();
+        });
+    }
+    element
         .code_block_renderer(markdown::CodeBlockRenderer::Default {
             copy_button_visibility: markdown::CopyButtonVisibility::VisibleOnHover,
             wrap_button_visibility: markdown::WrapButtonVisibility::VisibleOnHover,
@@ -4231,6 +4409,121 @@ const CODE_SPAN_CACHE_CAPACITY: NonZeroUsize = match NonZeroUsize::new(2048) {
 struct AgentCodeSpanResolverInner {
     project: WeakEntity<Project>,
     cache: Mutex<LruCache<Arc<str>, Option<SharedString>>>,
+    files_by_name: Mutex<Option<FilesByName>>,
+    symbols: Mutex<HashMap<Arc<str>, SymbolLookup>>,
+}
+
+enum SymbolLookup {
+    Pending,
+    Found(SharedString),
+    /// The language servers answered, with no single symbol of that name.
+    Missing,
+    /// No symbols at all came back, as when no language server runs yet.
+    Unanswered(Instant),
+}
+
+/// The name to look up in `fixDates()`, `Foo::bar()`, `$this->bar()`,
+/// `Foo.bar` or `OrderValidator`, and what it is qualified with. Plain
+/// words (`audience`, `null`) are left alone: only calls, qualified names and
+/// names in camel or snake case are asked about.
+fn symbol_name(text: &str) -> Option<(Option<String>, String)> {
+    let is_call = text.ends_with(')');
+    let text = match text.split_once('(') {
+        Some((callee, _)) if is_call => callee,
+        Some(_) => return None,
+        None => text,
+    };
+    let is_identifier = |part: &str| {
+        part.chars()
+            .next()
+            .is_some_and(|c| c.is_alphabetic() || c == '_')
+            && part.chars().all(|c| c.is_alphanumeric() || c == '_')
+    };
+    let mut parts = text
+        .trim_start_matches('$')
+        .split(|c| c == ':' || c == '.' || c == '-' || c == '>')
+        .filter(|part| !part.is_empty());
+    let name = parts.next_back()?;
+    let qualifier = parts
+        .next_back()
+        .filter(|part| *part != "this" && *part != "self");
+    if name.len() < 3 || !is_identifier(name) || !qualifier.is_none_or(is_identifier) {
+        return None;
+    }
+    let code_like = name.contains('_') || name.chars().skip(1).any(char::is_uppercase);
+    if !(is_call || qualifier.is_some() || code_like) {
+        return None;
+    }
+    Some((qualifier.map(str::to_string), name.to_string()))
+}
+
+/// A link to the definition of `name`, when exactly one symbol has that name
+/// (or, among several, exactly one sits in `qualifier`).
+fn unique_symbol_link(
+    symbols: &[project::Symbol],
+    qualifier: Option<&str>,
+    name: &str,
+    project: &Project,
+    cx: &App,
+) -> Option<SharedString> {
+    // Language servers name methods `bar`, `Foo.bar` or `Foo::bar`, and
+    // phpactor names classes in full (`App\Orders\OrderValidator`).
+    let named = |symbol: &&project::Symbol| {
+        symbol.name == name
+            || [".", "::", "->", "\\"]
+                .iter()
+                .any(|separator| symbol.name.ends_with(&format!("{separator}{name}")))
+    };
+    let mut matches = symbols.iter().filter(named).collect::<Vec<_>>();
+    if let Some(qualifier) = qualifier {
+        let qualified = matches
+            .iter()
+            .copied()
+            .filter(|symbol| {
+                symbol.name.contains(qualifier)
+                    || symbol
+                        .container_name
+                        .as_deref()
+                        .is_some_and(|container| container.contains(qualifier))
+            })
+            .collect::<Vec<_>>();
+        if !qualified.is_empty() {
+            matches = qualified;
+        }
+    }
+    // Two language servers can report the same definition.
+    matches.dedup_by(|a, b| a.path == b.path && a.range.start == b.range.start);
+    let [symbol] = matches.as_slice() else {
+        return None;
+    };
+    let abs_path = match &symbol.path {
+        project::lsp_store::SymbolLocation::InProject(project_path) => {
+            project.absolute_path(project_path, cx)?
+        }
+        project::lsp_store::SymbolLocation::OutsideProject { abs_path, .. } => {
+            abs_path.to_path_buf()
+        }
+    };
+    let line = symbol.range.start.0.row;
+    let mention = MentionUri::Selection {
+        abs_path: Some(abs_path),
+        line_range: line..=line,
+        column: None,
+    };
+    Some(mention.to_uri().to_string().into())
+}
+
+/// The project's files by file name, so a file name like `main.rs:42`, or a
+/// path's end like `src/main.rs`, links to the one file it can mean. Built once from the worktrees' file lists, again
+/// only after they scan (`scans`).
+struct FilesByName {
+    scans: Vec<(WorktreeId, usize)>,
+    /// The worktree's position and the file's path in it, for each file of
+    /// the name.
+    files: HashMap<Arc<str>, Vec<(usize, Arc<RelPath>)>>,
+    /// The same, by the name without its extension (`OrderValidator` for
+    /// `OrderValidator.php`).
+    stems: HashMap<Arc<str>, Vec<(usize, Arc<RelPath>)>>,
 }
 
 impl AgentCodeSpanResolver {
@@ -4239,6 +4532,8 @@ impl AgentCodeSpanResolver {
             inner: Arc::new(AgentCodeSpanResolverInner {
                 project: project.clone(),
                 cache: Mutex::new(LruCache::new(CODE_SPAN_CACHE_CAPACITY)),
+                files_by_name: Mutex::new(None),
+                symbols: Mutex::new(HashMap::default()),
             }),
         }
     }
@@ -4264,6 +4559,11 @@ impl AgentCodeSpanResolver {
     }
 
     fn try_resolve(&self, text: &str, cx: &App) -> Option<SharedString> {
+        self.resolve_path(text, cx)
+            .or_else(|| self.resolve_symbol(text.trim(), cx))
+    }
+
+    fn resolve_path(&self, text: &str, cx: &App) -> Option<SharedString> {
         let trimmed = sanitize_path_text(text.trim());
         if !Self::is_path_like(trimmed) {
             return None;
@@ -4281,7 +4581,108 @@ impl AgentCodeSpanResolver {
         resolved
     }
 
+    /// Code naming a function, method or class (`fixDates()`, `Foo::bar()`,
+    /// `OrderValidator`) links to its definition when the language servers
+    /// know exactly one symbol of that name. They are asked in the background,
+    /// once; the link shows when they answer.
+    fn resolve_symbol(&self, text: &str, cx: &App) -> Option<SharedString> {
+        let (qualifier, name) = symbol_name(text)?;
+        let key: Arc<str> = Arc::from(text);
+        // Where a class lives in the file named after it (PHP, Java, C#…),
+        // that file is the class: no language server needed.
+        if qualifier.is_none()
+            && let Some(abs_path) = self.class_file(&name, cx)
+        {
+            return Some(MentionUri::File { abs_path }.to_uri().to_string().into());
+        }
+        {
+            let mut lookups = self.inner.symbols.lock();
+            match lookups.get(&key) {
+                Some(SymbolLookup::Found(link)) => return Some(link.clone()),
+                Some(SymbolLookup::Pending | SymbolLookup::Missing) => return None,
+                // No language server had answered yet: ask again now and then.
+                Some(SymbolLookup::Unanswered(at)) if at.elapsed() < Duration::from_secs(30) => {
+                    return None;
+                }
+                _ => {}
+            }
+            lookups.insert(key.clone(), SymbolLookup::Pending);
+        }
+
+        // `Foo::bar()` with no answer from the language servers: `bar` in the
+        // file named after `Foo`.
+        let class_file = qualifier
+            .as_deref()
+            .and_then(|qualifier| self.class_file(qualifier, cx));
+        let is_local = self
+            .inner
+            .project
+            .upgrade()
+            .is_some_and(|project| project.read(cx).is_local());
+        let project = self.inner.project.clone();
+        let inner = self.inner.clone();
+        cx.spawn(async move |cx| {
+            let symbols = project
+                .update(cx, |project, cx| {
+                    project.symbols_within(&name, Some(Duration::from_secs(5)), cx)
+                })?
+                .await
+                .unwrap_or_default();
+            let mut link = project.read_with(cx, |project, cx| {
+                unique_symbol_link(&symbols, qualifier.as_deref(), &name, project, cx)
+            })?;
+            if link.is_none()
+                && let Some(abs_path) = class_file
+            {
+                let line = if is_local {
+                    let path = abs_path.clone();
+                    cx.background_spawn(async move {
+                        definition_line(&std::fs::read_to_string(path).ok()?, &name)
+                    })
+                    .await
+                } else {
+                    None
+                };
+                let mention = match line {
+                    Some(line) => MentionUri::Selection {
+                        abs_path: Some(abs_path),
+                        line_range: line..=line,
+                        column: None,
+                    },
+                    None => MentionUri::File { abs_path },
+                };
+                link = Some(mention.to_uri().to_string().into());
+            }
+            let lookup = match link {
+                Some(link) => SymbolLookup::Found(link),
+                None if symbols.is_empty() => SymbolLookup::Unanswered(Instant::now()),
+                None => SymbolLookup::Missing,
+            };
+            let found = matches!(lookup, SymbolLookup::Found(_));
+            inner.symbols.lock().insert(key, lookup);
+            if found {
+                cx.update(|cx| cx.refresh_windows());
+            }
+            anyhow::Ok(())
+        })
+        .detach();
+        None
+    }
+
     fn resolve_uncached(&self, trimmed: &str, cx: &App) -> Option<SharedString> {
+        // A line range (`parser.php:837-840`, or with an en dash): select it.
+        let range = trimmed
+            .rsplit_once(['-', '–', '—'])
+            .and_then(|(start, end)| Some((start, end.parse::<u32>().ok()?)))
+            .filter(|(start, _)| {
+                start
+                    .rsplit_once(':')
+                    .is_some_and(|(_, row)| row.parse::<u32>().is_ok())
+            });
+        let (trimmed, last_row) = match range {
+            Some((start, last_row)) => (start, Some(last_row)),
+            None => (trimmed, None),
+        };
         let path_with_position = PathWithPosition::parse_str(trimmed);
         let candidate_path = &path_with_position.path;
         if candidate_path.as_os_str().is_empty() {
@@ -4308,23 +4709,146 @@ impl AgentCodeSpanResolver {
                     continue;
                 }
 
-                let abs_path = worktree.absolutize(&relative_path);
-                let mention = match path_with_position.row.and_then(|row| row.checked_sub(1)) {
-                    Some(line) => MentionUri::Selection {
-                        abs_path: Some(abs_path),
-                        line_range: line..=line,
-                        column: path_with_position
-                            .column
-                            .map(|column| column.saturating_sub(1)),
-                    },
-                    None => MentionUri::File { abs_path },
-                };
-
-                return Some(mention.to_uri().to_string().into());
+                return Some(Self::link(
+                    worktree.absolutize(&relative_path),
+                    &path_with_position,
+                    last_row,
+                ));
             }
         }
 
+        // A full path outside the project (`/home/me/Downloads/report.pdf`,
+        // `~/notes/`): link it when it exists on this machine.
+        if project.is_local() {
+            let abs_path = match candidate_path.strip_prefix("~") {
+                Ok(rest) => Some(util::paths::home_dir().join(rest)),
+                Err(_) => candidate_path.is_absolute().then(|| candidate_path.clone()),
+            };
+            if let Some(abs_path) = abs_path
+                && let Ok(metadata) = std::fs::metadata(&abs_path)
+            {
+                if metadata.is_dir() {
+                    return Some(
+                        MentionUri::Directory { abs_path }
+                            .to_uri()
+                            .to_string()
+                            .into(),
+                    );
+                }
+                return Some(Self::link(abs_path, &path_with_position, last_row));
+            }
+        }
+
+        // A file name, or the end of a path (`web/entry.js`): the one
+        // file in the project whose path ends so.
+        if let Some(text) = candidate_path.to_str()
+            && !candidate_path.is_absolute()
+        {
+            let ending = text.replace('\\', "/");
+            let ending = ending.trim_start_matches("./");
+            let name = ending.rsplit('/').next()?;
+            let worktrees = project.visible_worktrees(cx).collect::<Vec<_>>();
+            let (index, relative_path) = self.file_ending(name, ending, &worktrees, cx)?;
+            let abs_path = worktrees.get(index)?.read(cx).absolutize(&relative_path);
+            return Some(Self::link(abs_path, &path_with_position, last_row));
+        }
+
         None
+    }
+
+    fn link(abs_path: PathBuf, position: &PathWithPosition, last_row: Option<u32>) -> SharedString {
+        let mention = match position.row.and_then(|row| row.checked_sub(1)) {
+            Some(line) => MentionUri::Selection {
+                abs_path: Some(abs_path),
+                line_range: line..=last_row.map_or(line, |row| row.saturating_sub(1).max(line)),
+                column: position.column.map(|column| column.saturating_sub(1)),
+            },
+            None => MentionUri::File { abs_path },
+        };
+        mention.to_uri().to_string().into()
+    }
+
+    /// The only file named `name` whose path ends with `ending`, if exactly
+    /// one is.
+    fn file_ending(
+        &self,
+        name: &str,
+        ending: &str,
+        worktrees: &[Entity<Worktree>],
+        cx: &App,
+    ) -> Option<(usize, Arc<RelPath>)> {
+        let suffix = format!("/{ending}");
+        self.with_files(worktrees, cx, |files| {
+            only(files.files.get(name)?.iter().filter(|(_, path)| {
+                let path = path.as_unix_str();
+                path == ending || path.ends_with(&suffix)
+            }))
+        })
+    }
+
+    /// The only file named after class `stem` (`OrderValidator.php` for
+    /// `OrderValidator`), if exactly one is. Only capitalized names count, so
+    /// a variable like `$order->total` doesn't link to `order.js`.
+    fn class_file(&self, stem: &str, cx: &App) -> Option<PathBuf> {
+        if !stem.starts_with(|c: char| c.is_uppercase()) {
+            return None;
+        }
+        let project = self.inner.project.upgrade()?;
+        let worktrees = project.read(cx).visible_worktrees(cx).collect::<Vec<_>>();
+        let (index, relative_path) =
+            self.with_files(&worktrees, cx, |files| only(files.stems.get(stem)?.iter()))?;
+        Some(worktrees.get(index)?.read(cx).absolutize(&relative_path))
+    }
+
+    /// Runs `f` on the project's files by name, listing them again first if
+    /// the worktrees scanned since.
+    fn with_files<R>(
+        &self,
+        worktrees: &[Entity<Worktree>],
+        cx: &App,
+        f: impl FnOnce(&FilesByName) -> Option<R>,
+    ) -> Option<R> {
+        let scans = worktrees
+            .iter()
+            .map(|worktree| {
+                let worktree = worktree.read(cx);
+                (worktree.id(), worktree.scan_id())
+            })
+            .collect::<Vec<_>>();
+        let mut files_by_name = self.inner.files_by_name.lock();
+        if files_by_name
+            .as_ref()
+            .is_none_or(|files_by_name| files_by_name.scans != scans)
+        {
+            let mut files = HashMap::default();
+            let mut stems = HashMap::default();
+            for (index, worktree) in worktrees.iter().enumerate() {
+                for entry in worktree.read(cx).files(false, 0) {
+                    let Some(file_name) = entry.path.file_name() else {
+                        continue;
+                    };
+                    let file = (index, entry.path.clone());
+                    if let Some(stem) = entry.path.file_stem()
+                        && stem != file_name
+                    {
+                        stems
+                            .entry(Arc::from(stem))
+                            .or_insert_with(Vec::new)
+                            .push(file.clone());
+                    }
+                    files
+                        .entry(Arc::from(file_name))
+                        .or_insert_with(Vec::new)
+                        .push(file);
+                }
+            }
+            *files_by_name = Some(FilesByName {
+                scans,
+                files,
+                stems,
+            });
+        }
+        f(files_by_name.as_ref()?)
     }
 
     fn candidate_relative_paths(
@@ -4381,6 +4905,39 @@ impl AgentCodeSpanResolver {
             .and_then(|extension| extension.to_str())
             .is_some_and(|extension| !extension.is_empty())
     }
+}
+
+/// The single item, if there is exactly one.
+fn only<'a, T: Clone + 'a>(mut items: impl Iterator<Item = &'a T>) -> Option<T> {
+    let first = items.next()?.clone();
+    items.next().is_none().then_some(first)
+}
+
+/// The line (from 0) defining function or method `name` in source `text`:
+/// the first where `name(` follows a keyword or type (`function`, `fn`,
+/// `def`, `void`…), or starts the line, and that doesn't end like a statement.
+fn definition_line(text: &str, name: &str) -> Option<u32> {
+    let call = format!("{name}(");
+    let line = text.lines().position(|line| {
+        let line = line.trim();
+        line.match_indices(&call).any(|(at, _)| {
+            let before = &line[..at];
+            if before.is_empty() {
+                return !line.ends_with(';');
+            }
+            if !before.ends_with([' ', '\t', '*', '&']) {
+                return false;
+            }
+            let word = before.trim_end().rsplit([' ', '\t']).next().unwrap_or("");
+            let typed = word.ends_with(|c: char| {
+                c.is_alphanumeric() || matches!(c, '_' | '>' | ']' | '?' | '*' | '&')
+            });
+            typed
+                && !["return", "new", "await", "echo", "yield", "throw", "print"].contains(&word)
+                && !line.ends_with(';')
+        })
+    })?;
+    u32::try_from(line).ok()
 }
 
 fn plan_summary_label(stats: &acp_thread::PlanStats<'_>, entry_count: usize) -> String {
@@ -5495,6 +6052,208 @@ pub(crate) mod tests {
             );
             assert!(view.message_editor.read(cx).is_empty(cx));
             assert!(view.thread.read(cx).draft_prompt().is_none());
+        });
+    }
+
+    #[test]
+    fn test_symbol_name() {
+        let name = |text| symbol_name(text);
+        let some = |qualifier: Option<&str>, name: &str| {
+            Some((qualifier.map(str::to_string), name.to_string()))
+        };
+        assert_eq!(
+            name("normalizeDateRanges()"),
+            some(None, "normalizeDateRanges")
+        );
+        assert_eq!(name("run()"), some(None, "run"));
+        assert_eq!(name("Foo::bar()"), some(Some("Foo"), "bar"));
+        assert_eq!(
+            name("RequestMatcher::SUPPORTED_KEYS"),
+            some(Some("RequestMatcher"), "SUPPORTED_KEYS")
+        );
+        assert_eq!(name("$this->evaluate($x)"), some(None, "evaluate"));
+        assert_eq!(
+            name("$order->customerId"),
+            some(Some("order"), "customerId")
+        );
+        assert_eq!(name("OrderValidator"), some(None, "OrderValidator"));
+        assert_eq!(name("fan_out"), some(None, "fan_out"));
+        // Plain words, short names and expressions are not asked about.
+        assert_eq!(name("audience"), None);
+        assert_eq!(name("null"), None);
+        assert_eq!(name("go()"), None);
+        assert_eq!(name("a + b"), None);
+        assert_eq!(name("foo(bar).baz"), None);
+    }
+
+    #[gpui::test]
+    async fn test_agent_code_span_resolver_resolves_bare_file_names(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            util::path!("/project"),
+            json!({
+                "src": { "main.rs": "", "lib.rs": "" },
+                "tests": { "lib.rs": "" }
+            }),
+        )
+        .await;
+
+        let project = Project::test(fs, [Path::new(util::path!("/project"))], cx).await;
+        let resolver = cx.update(|cx| AgentCodeSpanResolver::new(&project.downgrade(), cx));
+
+        let uri = cx
+            .update(|cx| resolver.try_resolve("main.rs:10", cx))
+            .expect("the only main.rs should resolve");
+        assert_eq!(
+            MentionUri::parse(&uri, PathStyle::local()).unwrap(),
+            MentionUri::Selection {
+                abs_path: Some(PathBuf::from(util::path!("/project/src/main.rs"))),
+                line_range: 9..=9,
+                column: None,
+            }
+        );
+        // Two files are named lib.rs: it could mean either.
+        assert!(cx.update(|cx| resolver.try_resolve("lib.rs", cx)).is_none());
+        // A line range selects its lines.
+        let uri = cx
+            .update(|cx| resolver.try_resolve("main.rs:837–840", cx))
+            .expect("a line range should resolve");
+        assert_eq!(
+            MentionUri::parse(&uri, PathStyle::local()).unwrap(),
+            MentionUri::Selection {
+                abs_path: Some(PathBuf::from(util::path!("/project/src/main.rs"))),
+                line_range: 836..=839,
+                column: None,
+            }
+        );
+        // The end of its path tells them apart.
+        let uri = cx
+            .update(|cx| resolver.try_resolve("tests/lib.rs:2", cx))
+            .expect("the end of the path should pick tests/lib.rs");
+        assert_eq!(
+            MentionUri::parse(&uri, PathStyle::local()).unwrap(),
+            MentionUri::Selection {
+                abs_path: Some(PathBuf::from(util::path!("/project/tests/lib.rs"))),
+                line_range: 1..=1,
+                column: None,
+            }
+        );
+        assert!(
+            cx.update(|cx| resolver.try_resolve("other/lib.rs", cx))
+                .is_none()
+        );
+        assert!(
+            cx.update(|cx| resolver.try_resolve("missing.rs:3", cx))
+                .is_none()
+        );
+    }
+
+    #[gpui::test]
+    async fn test_agent_code_span_resolver_links_class_names_to_their_files(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            util::path!("/project"),
+            json!({
+                "App": { "OrderValidator.php": "", "Report.php": "", "order.js": "" },
+                "web": { "Report.ts": "" }
+            }),
+        )
+        .await;
+
+        let project = Project::test(fs, [Path::new(util::path!("/project"))], cx).await;
+        let resolver = cx.update(|cx| AgentCodeSpanResolver::new(&project.downgrade(), cx));
+
+        let uri = cx
+            .update(|cx| resolver.try_resolve("OrderValidator", cx))
+            .expect("the class's file should resolve");
+        assert_eq!(
+            MentionUri::parse(&uri, PathStyle::local()).unwrap(),
+            MentionUri::File {
+                abs_path: PathBuf::from(util::path!("/project/App/OrderValidator.php")),
+            }
+        );
+        // Two files are named Report: it could mean either.
+        assert!(
+            cx.update(|cx| resolver.try_resolve("ReportRunner", cx))
+                .is_none()
+        );
+        assert!(
+            cx.update(|cx| resolver.try_resolve("Report::build()", cx))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_definition_line() {
+        let php = "<?php\nclass Foo {\n    public function run() {\n        $this->build($x);\n    }\n\n    public static function build(array $rows): self\n    {\n";
+        assert_eq!(definition_line(php, "build"), Some(6));
+        assert_eq!(definition_line(php, "run"), Some(2));
+        let java = "class Foo {\n    List<String> rows() {\n        return rows();\n    }\n}";
+        assert_eq!(definition_line(java, "rows"), Some(1));
+        let js = "class Foo {\n  load() {\n    load(1);\n  }\n}";
+        assert_eq!(definition_line(js, "load"), Some(1));
+        // Calls are not definitions.
+        assert_eq!(
+            definition_line("x = build(1)\nreturn build(2);", "build"),
+            None
+        );
+    }
+
+    #[gpui::test]
+    async fn test_agent_code_span_resolver_links_paths_outside_the_project(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let outside = tempfile::tempdir().unwrap();
+        let pdf = outside.path().join("report.pdf");
+        std::fs::write(&pdf, b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n1 0 obj").unwrap();
+        let notes = outside.path().join("notes.md");
+        std::fs::write(&notes, "# Notes\n").unwrap();
+        let image = outside.path().join("shot.png");
+        std::fs::write(&image, b"\x89PNG\r\n\x1a\n\0\0").unwrap();
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(util::path!("/project"), json!({ "main.rs": "" }))
+            .await;
+        let project = Project::test(fs, [Path::new(util::path!("/project"))], cx).await;
+        let resolver = cx.update(|cx| AgentCodeSpanResolver::new(&project.downgrade(), cx));
+
+        let uri = cx
+            .update(|cx| resolver.try_resolve(&format!("{}:3", notes.display()), cx))
+            .expect("an existing file outside the project should resolve");
+        assert_eq!(
+            MentionUri::parse(&uri, PathStyle::local()).unwrap(),
+            MentionUri::Selection {
+                abs_path: Some(notes.clone()),
+                line_range: 2..=2,
+                column: None,
+            }
+        );
+        let uri = cx
+            .update(|cx| resolver.try_resolve(&format!("{}/", outside.path().display()), cx))
+            .expect("an existing folder outside the project should resolve");
+        assert!(matches!(
+            MentionUri::parse(&uri, PathStyle::local()).unwrap(),
+            MentionUri::Directory { .. }
+        ));
+        assert!(
+            cx.update(|cx| resolver.try_resolve("/no/such/dir/report.pdf", cx))
+                .is_none()
+        );
+
+        // Files Zed can't show as text, and outside folders, go to the system.
+        project.read_with(cx, |project, cx| {
+            assert!(crate::opens_in_system_app(project, &pdf, cx));
+            assert!(crate::opens_in_system_app(project, outside.path(), cx));
+            assert!(!crate::opens_in_system_app(project, &notes, cx));
+            assert!(!crate::opens_in_system_app(project, &image, cx));
         });
     }
 

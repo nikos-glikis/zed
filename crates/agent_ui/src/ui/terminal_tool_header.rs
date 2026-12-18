@@ -156,12 +156,20 @@ impl RenderOnce for TerminalToolHeader {
         let header_row = h_flex()
             .id(child_id("header"))
             .pt_1()
-            .pl_1p5()
+            .pl_1()
             .pr_1()
             .flex_none()
             .gap_1()
             .justify_between()
             .rounded_t_md()
+            // The expand toggle sits on the left, like a tool call group's.
+            .child(
+                Disclosure::new(child_id("disclosure"), is_expanded)
+                    .opened_icon(IconName::ChevronUp)
+                    .closed_icon(IconName::ChevronDown)
+                    .visible_on_hover(&hover_group)
+                    .when_some(on_toggle_expand, |this, handler| this.on_click(handler)),
+            )
             .child(
                 div().w_full().min_w_0().overflow_hidden().child(
                     Label::new(working_dir)
@@ -170,13 +178,6 @@ impl RenderOnce for TerminalToolHeader {
                         .color(Color::Muted)
                         .truncate_start(),
                 ),
-            )
-            .child(
-                Disclosure::new(child_id("disclosure"), is_expanded)
-                    .opened_icon(IconName::ChevronUp)
-                    .closed_icon(IconName::ChevronDown)
-                    .visible_on_hover(&hover_group)
-                    .when_some(on_toggle_expand, |this, handler| this.on_click(handler)),
             )
             .when(show_elapsed, |header| {
                 let elapsed = elapsed.unwrap_or_default();

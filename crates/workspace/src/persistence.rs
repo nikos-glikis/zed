@@ -1236,6 +1236,7 @@ impl WorkspaceDb {
                 WHERE
                     paths IS ? AND
                     remote_connection_id IS ?
+                ORDER BY timestamp DESC
                 LIMIT 1
             })
             .and_then(|mut prepared_statement| {
@@ -1561,6 +1562,7 @@ impl WorkspaceDb {
         let paths = workspace.paths.serialize();
         let identity_paths = workspace.identity_paths.map(|paths| paths.serialize());
         let path_style = serialize_path_style(workspace.path_style);
+        let session_id = workspace.session_id.clone();
         log::debug!("Saving workspace at location: {:?}", workspace.location);
         self.write(move |conn| {
             conn.with_savepoint("update_worktrees", || {
@@ -1651,10 +1653,11 @@ impl WorkspaceDb {
                     }
                 }
 
-                // Clear out old workspaces with the same paths.
-                // Skip this for empty workspaces - they are identified by workspace_id, not paths.
-                // Multiple empty workspaces with different content should coexist.
-                if !paths.paths.is_empty() {
+                // Clear out old remote workspaces with the same paths.
+                // Local workspaces are sessions identified by workspace_id, not paths:
+                // several sessions may share the same folders. Empty workspaces are
+                // identified by workspace_id too.
+                if !paths.paths.is_empty() && remote_connection_id.is_some() {
                     conn.exec_bound(sql!(
                         DELETE
                         FROM workspaces
@@ -1730,6 +1733,9 @@ impl WorkspaceDb {
                 );
 
                 prepared_query(args).context("Updating workspace")?;
+                if let Some(session_id) = &session_id {
+                    Self::take_over_session(conn, session_id).log_err();
+                }
 
                 conn.exec_bound(sql!(
                     DELETE FROM recent_navigation_history WHERE workspace_id = ?;
@@ -2567,12 +2573,37 @@ impl WorkspaceDb {
         }
     }
 
-    query! {
-        pub(crate) async fn set_session_binding(workspace_id: WorkspaceId, session_id: Option<String>, window_id: Option<u64>) -> Result<()> {
-            UPDATE workspaces
-            SET session_id = ?2, window_id = ?3
-            WHERE workspace_id = ?1
-        }
+    pub(crate) async fn set_session_binding(
+        &self,
+        workspace_id: WorkspaceId,
+        session_id: Option<String>,
+        window_id: Option<u64>,
+    ) -> Result<()> {
+        self.write(move |conn| {
+            conn.with_savepoint("set_session_binding", || {
+                conn.exec_bound(sql!(
+                    UPDATE workspaces
+                    SET session_id = ?2, window_id = ?3
+                    WHERE workspace_id = ?1
+                ))?((workspace_id, session_id.clone(), window_id))?;
+                if let Some(session_id) = &session_id {
+                    Self::take_over_session(conn, session_id).log_err();
+                }
+                Ok(())
+            })
+        })
+        .await
+    }
+
+    /// Makes `session_id` the session the next start restores, together with
+    /// saving a workspace in it. Not when Zed starts: one that quits or dies
+    /// before it has restored anything would leave an empty session, and the
+    /// next start would restore nothing.
+    fn take_over_session(conn: &Connection, session_id: &str) -> Result<()> {
+        conn.exec_bound(sql!(
+            INSERT OR REPLACE INTO kv_store(key, value) VALUES (?1, ?2)
+        ))?(("session_id", session_id))
+        .context("Marking the session to restore")
     }
 
     pub(crate) async fn toolchains(

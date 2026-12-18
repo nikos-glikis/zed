@@ -194,6 +194,22 @@ fn shared_session_error(error: Arc<anyhow::Error>) -> anyhow::Error {
 }
 
 /// An ACP v2 backend with auth, initial sessions/config and receipt-driven prompts.
+struct AcpV2SessionSetTitle {
+    connection: V2ConnectionTo<Agent>,
+    session_id: acp::SessionId,
+}
+
+impl acp_thread::AgentSessionSetTitle for AcpV2SessionSetTitle {
+    fn run(&self, title: SharedString, cx: &mut App) -> Task<Result<()>> {
+        let request = acp::SetSessionTitleRequest::new(self.session_id.clone(), title.to_string());
+        let conn = self.connection.clone();
+        cx.foreground_executor().spawn(async move {
+            conn.send_request(request).block_task().await?;
+            Ok(())
+        })
+    }
+}
+
 pub struct AcpV2Connection {
     id: AgentId,
     connection: V2ConnectionTo<Agent>,
@@ -1560,6 +1576,58 @@ impl AgentConnection for AcpV2Connection {
     fn announces_subagents(&self) -> bool {
         // Subagents are part of v2's baseline session model.
         true
+    }
+
+    fn supports_fork_session(&self) -> bool {
+        self.initialize_response
+            .capabilities
+            .session
+            .as_ref()
+            .is_some_and(|session| session.fork.is_some())
+    }
+
+    fn fork_session(
+        &self,
+        session_id: &acp::SessionId,
+        work_dirs: &PathList,
+        cx: &mut App,
+    ) -> Task<Result<acp::SessionId>> {
+        if !self.supports_fork_session() {
+            return Task::ready(Err(anyhow!("Forking sessions is not supported by this agent.")));
+        }
+        let context = match self.session_context(Vec::new(), work_dirs, |path| path.is_absolute()) {
+            Ok(context) => context,
+            Err(error) => return Task::ready(Err(error)),
+        };
+        let request = acp::ForkSessionRequest::new(session_id.clone(), context.cwd)
+            .additional_directories(context.additional_directories);
+        let conn = self.connection.clone();
+        cx.foreground_executor().spawn(async move {
+            let response = conn.send_request(request).block_task().await?;
+            // The agent opens the copy; close it so Zed opens it like any saved session.
+            conn.send_request(acp::CloseSessionRequest::new(response.session_id.clone()))
+                .block_task()
+                .await
+                .log_err();
+            Ok(response.session_id)
+        })
+    }
+
+    fn set_title(
+        &self,
+        session_id: &acp::SessionId,
+        _cx: &App,
+    ) -> Option<Rc<dyn acp_thread::AgentSessionSetTitle>> {
+        self.initialize_response
+            .capabilities
+            .session
+            .as_ref()?
+            .title
+            .as_ref()?;
+        Some(Rc::new(AcpV2SessionSetTitle {
+            connection: self.connection.clone(),
+            session_id: session_id.clone(),
+        }))
     }
 
     fn close_session(

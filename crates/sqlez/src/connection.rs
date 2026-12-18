@@ -59,6 +59,11 @@ impl Connection {
         )
     }
 
+    /// Opens another program's database at `path` for reading only.
+    pub fn open_read_only(path: &str) -> Result<Self> {
+        Self::open_with_flags(path, true, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX)
+    }
+
     /// Attempts to open the database at uri. If it fails, a shared memory db will be opened
     /// instead.
     pub fn open_file(uri: &str) -> Self {

@@ -193,6 +193,19 @@ impl ProjectEnvironment {
         self.local_directory_environment(&Shell::System, abs_path, cx)
     }
 
+    /// The environment of an agent serving a thread in `directory`: a shell's
+    /// there, as if the user had `cd`'d into it, or else the project's default.
+    pub fn agent_environment(
+        &mut self,
+        directory: Option<Arc<Path>>,
+        cx: &mut App,
+    ) -> Shared<Task<Option<HashMap<String, String>>>> {
+        match directory {
+            Some(directory) => self.local_directory_environment(&Shell::System, directory, cx),
+            None => self.default_environment(cx),
+        }
+    }
+
     /// Returns the project environment, if possible.
     /// If the project was opened from the CLI, then the inherited CLI environment is returned.
     /// If it wasn't opened from the CLI, and an absolute path is given, then a shell is spawned in

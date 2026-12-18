@@ -3,10 +3,10 @@ use std::collections::HashMap;
 use gpui::{App, Global, SharedString, SystemNotification};
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(crate) struct NotificationTag(SharedString);
+pub struct NotificationTag(SharedString);
 
 impl NotificationTag {
-    pub(crate) fn new(tag: impl Into<SharedString>) -> Self {
+    pub fn new(tag: impl Into<SharedString>) -> Self {
         Self(tag.into())
     }
 }
@@ -18,7 +18,16 @@ struct NotificationRouter {
 
 impl Global for NotificationRouter {}
 
-pub(crate) fn show(
+/// Asks for the user's attention along with a notification: the dock icon bounces on
+/// macOS, the taskbar flashes on Windows. Not on Linux, where GNOME turns the request
+/// into a second notification of its own ("<window title> is ready").
+pub fn request_attention(window: &mut gpui::Window) {
+    if !cfg!(target_os = "linux") {
+        window.request_attention();
+    }
+}
+
+pub fn show(
     cx: &mut App,
     tag: NotificationTag,
     title: SharedString,

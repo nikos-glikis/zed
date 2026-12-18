@@ -100,6 +100,22 @@ pub(crate) use edit_prediction::{
     EditPredictionKeybindAction, EditPredictionKeybindSurface, edit_prediction_edit_text,
 };
 pub use edit_prediction_types::Direction;
+
+/// See `Editor::set_changed_file_opener`.
+pub type ChangedFileOpener = Rc<dyn Fn(ProjectPath, Direction, &mut Window, &mut App)>;
+
+/// The order F7 goes through changed files in: the sort key of each, set by
+/// the git panel so it matches its list (tree view, sorting, grouping).
+pub struct ChangedFileOrder(
+    pub  fn(
+        &project::git_store::Repository,
+        &::git::repository::RepoPath,
+        ::git::status::FileStatus,
+        &App,
+    ) -> PathKey,
+);
+
+impl gpui::Global for ChangedFileOrder {}
 pub use edit_prediction_types::EditPredictionRequestTrigger;
 pub use editor_settings::{
     CompletionDetailAlignment, CompletionMenuItemKind, CurrentLineHighlight, DiffViewStyle,
@@ -1187,6 +1203,13 @@ pub struct Editor {
     registered_buffers: HashMap<BufferId, OpenLspBufferHandle>,
     language_detection_task: Task<()>,
     load_diff_task: Option<Shared<Task<()>>>,
+    /// Set when next/previous hunk found no more changes in this file and offered
+    /// the next changed file; pressing again at the same cursor opens it.
+    changed_file_offer: Option<(Direction, Point)>,
+    /// Opens the changed file that next/previous hunk went on to, set by a view
+    /// wrapping this editor (the file diff) to open it in that view. Without
+    /// it, the file opens in a plain editor.
+    changed_file_opener: Option<ChangedFileOpener>,
     diff_hunk_renderer: Option<Arc<dyn DiffHunkRenderer>>,
     diff_hunk_action_target: Option<WeakEntity<Editor>>,
     selection_mark_mode: bool,
@@ -2582,6 +2605,8 @@ impl Editor {
             serialize_folds: Task::ready(()),
             text_style_refinement: None,
             load_diff_task: None,
+            changed_file_offer: None,
+            changed_file_opener: None,
             diff_hunk_renderer: None,
             diff_hunk_action_target: None,
             minimap: None,

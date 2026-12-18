@@ -2,11 +2,11 @@ use crate::{
     CycleResponseSpeed, DEFAULT_THREAD_TITLE, SelectPermissionGranularity,
     conversation_view::thread_search_bar::{ThreadSearchBar, ThreadSearchBarEvent},
     entry_view_state::TERMINAL_CONTENT_TOP_PADDING,
-    open_abs_path_at_point, project_path_for_file_link,
+    open_abs_path_at_point, open_in_system_app, project_path_for_file_link,
     thread_metadata_store::{ThreadId, ThreadMetadataStore},
 };
 use agent_client_protocol::v2::schema as acp_v2;
-use std::{cell::RefCell, path::Path};
+use std::{cell::RefCell, ops::Range, path::Path};
 
 use acp_thread::{
     Elicitation, ElicitationEntryId, ElicitationStatus, ForegroundActivity, OutputTokensUpdate,
@@ -33,9 +33,10 @@ use crate::ui::{
 use crate::unicode_confusables;
 
 use db::kvp::KeyValueStore;
-use gpui::List;
+use editor::EditorSettings;
 use gpui::Stateful;
 use gpui::TaskExt;
+use gpui::{DispatchPhase, List, ScrollDelta, ScrollEvent, canvas};
 use heapless::Vec as ArrayVec;
 use itertools::Itertools;
 use language_model::{
@@ -760,6 +761,10 @@ pub struct ThreadView {
     pub list_state: ListState,
     pub session_capabilities: SharedSessionCapabilities,
     pub expanded_tool_call_raw_inputs: HashSet<acp_v2::ToolCallId>,
+    /// Open tool call groups, by the ID of their first tool call.
+    expanded_tool_call_groups: HashSet<acp_v2::ToolCallId>,
+    /// The user message a text selection began in, copied on release with `copy_on_select`.
+    selecting_in: Option<gpui::EntityId>,
     collapsed_sandbox_authorization_details: HashSet<acp_v2::ToolCallId>,
     collapsed_sandbox_network_details: HashSet<acp_v2::ToolCallId>,
     /// Sandbox escalation prompts whose "surprising Unicode" warning the user
@@ -883,6 +888,137 @@ impl ToolCallLayout {
             ToolCallLayout::Floating => "floating",
         }
     }
+}
+
+fn tool_kind_icon(kind: &acp_v2::ToolKind) -> IconName {
+    match kind {
+        acp_v2::ToolKind::Read => IconName::ToolSearch,
+        acp_v2::ToolKind::Edit => IconName::ToolPencil,
+        acp_v2::ToolKind::Delete => IconName::ToolDeleteFile,
+        acp_v2::ToolKind::Move => IconName::ArrowRightLeft,
+        acp_v2::ToolKind::Search => IconName::ToolSearch,
+        acp_v2::ToolKind::Execute => IconName::ToolTerminal,
+        acp_v2::ToolKind::Think => IconName::ToolThink,
+        acp_v2::ToolKind::Fetch => IconName::ToolWeb,
+        acp_v2::ToolKind::SwitchMode => IconName::ArrowRightLeft,
+        _ => IconName::ToolHammer,
+    }
+}
+
+/// An entry that can be part of a run of tool calls folded into one line: a
+/// finished tool call, failed ones included, or the agent's thinking between
+/// them. A tool call that waits for permission or still runs stays outside,
+/// as does a subagent, and so does text the agent writes to the user.
+fn is_group_member(entry: &AgentThreadEntry, cx: &App) -> bool {
+    match entry {
+        AgentThreadEntry::ToolCall(tool_call) => {
+            !tool_call.is_subagent()
+                && matches!(
+                    tool_call.status(),
+                    ToolCallStatus::Completed | ToolCallStatus::Failed
+                )
+                && tool_call.authorization_id().is_none()
+        }
+        AgentThreadEntry::AssistantMessage(message) => {
+            !message.is_subagent_output
+                && message.chunks.iter().all(|chunk| match chunk {
+                    AssistantMessageChunk::Thought { .. } => true,
+                    AssistantMessageChunk::Message { block, .. } => !block.visible_content(cx),
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Whether a tool call failed, or ran a command that exited with an error.
+fn tool_call_failed(tool_call: &ToolCall, cx: &App) -> bool {
+    tool_call.status() == ToolCallStatus::Failed
+        || tool_call.terminals().any(|terminal| {
+            terminal.read(cx).output().is_some_and(|output| {
+                output
+                    .exit_status
+                    .exit_code
+                    .is_some_and(|exit_code| exit_code != 0)
+                    || output.exit_status.signal.is_some()
+            })
+        })
+}
+
+/// The run that holds `entry_ix` and folds into one line: it starts and ends
+/// with a tool call and has two or more. With the ID of its first tool call,
+/// which names the group.
+pub(super) fn tool_call_group(
+    entries: &[AgentThreadEntry],
+    entry_ix: usize,
+    cx: &App,
+) -> Option<(Range<usize>, acp_v2::ToolCallId)> {
+    if !is_group_member(entries.get(entry_ix)?, cx) {
+        return None;
+    }
+    let run_start = entries[..entry_ix]
+        .iter()
+        .rposition(|entry| !is_group_member(entry, cx))
+        .map_or(0, |ix| ix + 1);
+    let run_end = entries[entry_ix..]
+        .iter()
+        .position(|entry| !is_group_member(entry, cx))
+        .map_or(entries.len(), |ix| entry_ix + ix);
+    // Thinking before the first tool call or after the last stays outside.
+    let is_tool_call = |ix: &usize| matches!(entries[*ix], AgentThreadEntry::ToolCall(_));
+    let start = (run_start..run_end).find(is_tool_call)?;
+    let end = (run_start..run_end).rfind(is_tool_call)? + 1;
+    let tool_calls = (start..end).filter(is_tool_call).count();
+    if !(start..end).contains(&entry_ix) || tool_calls < 2 {
+        return None;
+    }
+    let AgentThreadEntry::ToolCall(first) = &entries[start] else {
+        return None;
+    };
+    Some((start..end, first.id.clone()))
+}
+
+/// A tool call's first line of text, such as the command it ran.
+fn tool_call_first_line(tool_call: &ToolCall, cx: &App) -> SharedString {
+    let label = tool_call.label.read(cx).source();
+    label
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("```"))
+        .unwrap_or_default()
+        .trim_matches('`')
+        .to_string()
+        .into()
+}
+
+/// With `mouse_wheel_zoom` on, ctrl-scroll over the thread resizes the agent
+/// panel's text, as ctrl-= and ctrl-- do there, instead of scrolling it.
+fn agent_wheel_zoom() -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        |bounds, _, window, _| {
+            window.on_mouse_event(move |event: &ScrollEvent, phase, _, cx| {
+                if phase != DispatchPhase::Capture
+                    || !bounds.contains(&event.position)
+                    || !event.modifiers.secondary(cx)
+                    || !EditorSettings::get_global(cx).mouse_wheel_zoom
+                {
+                    return;
+                }
+                let delta_y = match event.delta {
+                    ScrollDelta::Pixels(pixels) => f32::from(pixels.y),
+                    ScrollDelta::Lines(lines) => lines.y,
+                };
+                if delta_y != 0. {
+                    let delta = px(delta_y.signum());
+                    theme_settings::adjust_agent_ui_font_size(cx, |size| size + delta);
+                    theme_settings::adjust_agent_buffer_font_size(cx, |size| size + delta);
+                }
+                cx.stop_propagation();
+            });
+        },
+    )
+    .absolute()
+    .size_full()
 }
 
 fn full_path_for_empty_project_path(file: &dyn language::File, cx: &App) -> Option<String> {
@@ -1312,6 +1448,8 @@ impl ThreadView {
             last_token_limit_telemetry: None,
             thread_feedback: Default::default(),
             expanded_tool_call_raw_inputs: HashSet::default(),
+            expanded_tool_call_groups: HashSet::default(),
+            selecting_in: None,
             collapsed_sandbox_authorization_details: HashSet::default(),
             collapsed_sandbox_network_details: HashSet::default(),
             acknowledged_confusable_warnings: HashSet::default(),
@@ -1467,6 +1605,7 @@ impl ThreadView {
             PromptLocalCommand::ThumbsDown => {
                 self.handle_feedback_click(ThreadFeedback::Negative, window, cx);
             }
+            PromptLocalCommand::Fork => self.fork(window, cx),
         }
     }
 
@@ -2296,6 +2435,58 @@ impl ThreadView {
                 cx.notify();
                 return;
             }
+        }
+
+        // `/fork` and `/rename <title>` work the same for every agent that can.
+        if text == "/fork" {
+            message_editor.update(cx, |editor, cx| editor.clear(window, cx));
+            self.fork(window, cx);
+            return;
+        }
+        if let Some(title) = text.strip_prefix("/rename ").map(str::trim)
+            && !title.is_empty()
+        {
+            let title = SharedString::from(title.to_string());
+            message_editor.update(cx, |editor, cx| editor.clear(window, cx));
+            self.rename(title, window, cx);
+            return;
+        }
+
+        // Claude's own `/status` is a terminal screen the panel cannot show:
+        // answer it here with the profile's account.
+        if text == "/status"
+            && let Some(account) =
+                crate::agent_connection_store::agent_account(&self.agent_id.0, &[], cx)
+            && account.is_claude
+        {
+            let mut lines = vec![format!("**Account:** {}", account.email)];
+            lines.extend(account.plan.map(|plan| format!("**Plan:** {plan}")));
+            lines.extend(
+                account
+                    .organization
+                    .map(|organization| format!("**Organization:** {organization}")),
+            );
+            lines.push(format!(
+                "**Profile:** {} (`{}`)",
+                self.agent_id.0,
+                util::paths::PathExt::compact(&account.file).display()
+            ));
+            lines.push(format!(
+                "**Session:** `{}`",
+                self.thread.read(cx).session_id()
+            ));
+            message_editor.update(cx, |editor, cx| editor.clear(window, cx));
+            self.thread.update(cx, |thread, cx| {
+                thread.push_user_content_block(None, "/status".into(), cx);
+            });
+            // Apart, so the view adds the first entry before hearing of the second.
+            let thread = self.thread.clone();
+            cx.defer(move |cx| {
+                thread.update(cx, |thread, cx| {
+                    thread.push_assistant_content_block(lines.join("  \n").into(), false, cx);
+                });
+            });
+            return;
         }
 
         // A built-in command (e.g. `/compact`): run the bare command without
@@ -3404,6 +3595,84 @@ impl ThreadView {
         self.apply_renamed_title(title, cx);
     }
 
+    /// Copies this thread into a new one, with the same agent and folders, and
+    /// opens it in the agent panel. The agent does the copy (`session/fork`).
+    pub fn fork(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let thread = self.thread.read(cx);
+        let connection = thread.connection().clone();
+        if !connection.supports_fork_session() {
+            self.show_toast(
+                format!("{} can't fork threads.", self.agent_display_name),
+                cx,
+            );
+            return;
+        }
+        let Some(work_dirs) = thread.work_dirs().cloned() else {
+            return;
+        };
+        let session_id = thread.session_id().clone();
+        let title: SharedString = format!(
+            "{} (fork)",
+            thread
+                .title()
+                .unwrap_or_else(|| DEFAULT_THREAD_TITLE.into())
+        )
+        .into();
+        let Some(agent) = self
+            .server_view
+            .upgrade()
+            .map(|view| view.read(cx).agent_key().clone())
+        else {
+            return;
+        };
+        let fork = connection.fork_session(&session_id, &work_dirs, cx);
+        let workspace = self.workspace.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            match fork.await {
+                Ok(session_id) => {
+                    // Named at the agent before it opens, or it opens with the original's title.
+                    let rename = cx.update(|_, cx| {
+                        connection
+                            .set_title(&session_id, cx)
+                            .map(|set_title| set_title.run(title.clone(), cx))
+                    })?;
+                    if let Some(rename) = rename {
+                        rename.await.log_err();
+                    }
+                    workspace.update_in(cx, |workspace, window, cx| {
+                        if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
+                            panel.update(cx, |panel, cx| {
+                                panel.open_forked_thread(
+                                    agent, session_id, work_dirs, title, window, cx,
+                                )
+                            });
+                        }
+                    })
+                }
+                Err(error) => this.update(cx, |this, cx| {
+                    this.show_toast(format!("Couldn't fork the thread: {error}"), cx)
+                }),
+            }
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn show_toast(&self, message: String, cx: &mut App) {
+        struct ThreadToast;
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace.show_toast(
+                    workspace::Toast::new(
+                        workspace::notifications::NotificationId::unique::<ThreadToast>(),
+                        message,
+                    )
+                    .autohide(),
+                    cx,
+                );
+            })
+            .ok();
+    }
+
     fn apply_renamed_title(&mut self, title: SharedString, cx: &mut Context<Self>) {
         if let Some(store) = ThreadMetadataStore::try_global(cx)
             && !self.is_subagent()
@@ -3413,10 +3682,10 @@ impl ThreadView {
                 store.set_title_override(thread_id, title.clone(), cx);
             });
         }
+        // The thread keeps the name even when its agent can't be told (`set_title` tells it
+        // only when it can), so every view of the thread shows it.
         self.thread.update(cx, |thread, cx| {
-            if thread.can_set_title(cx) {
-                thread.set_title(title, cx).detach_and_log_err(cx);
-            }
+            thread.set_title(title, cx).detach_and_log_err(cx);
         });
     }
 
@@ -5827,8 +6096,91 @@ impl ThreadView {
         )
     }
 
-    fn render_activity_status_label(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+    /// Commands the agent sent to the background: their terminal still runs
+    /// while their tool call is done, the agent wrote after it, or the turn ended.
+    fn background_commands(&self, cx: &App) -> Vec<(usize, Entity<acp_thread::Terminal>)> {
         let thread = self.thread.read(cx);
+        let entries = thread.entries();
+        let idle = thread.status() == ThreadStatus::Idle;
+        let last_agent_message = entries
+            .iter()
+            .rposition(|entry| matches!(entry, AgentThreadEntry::AssistantMessage(_)));
+        let mut commands = Vec::new();
+        for (index, entry) in entries.iter().enumerate() {
+            let AgentThreadEntry::ToolCall(call) = entry else {
+                continue;
+            };
+            let moved_on =
+                idle || matches!(
+                    call.status(),
+                    ToolCallStatus::Completed | ToolCallStatus::Failed
+                ) || last_agent_message.is_some_and(|last| last > index);
+            if !moved_on {
+                continue;
+            }
+            for terminal in call.terminals() {
+                let running = terminal.read(cx);
+                if running.output().is_none() && running.display_state().is_some() {
+                    commands.push((index, terminal.clone()));
+                }
+            }
+        }
+        commands
+    }
+
+    /// Opens the cards of the background commands, which show their live
+    /// output, and scrolls to the first one.
+    fn show_background_commands(&mut self, cx: &mut Context<Self>) {
+        let commands = self.background_commands(cx);
+        let Some(first) = commands.first().map(|(index, _)| *index) else {
+            return;
+        };
+        let thread = self.thread.read(cx);
+        let entries = thread.entries();
+        let mut groups = Vec::new();
+        let mut tool_calls = Vec::new();
+        for (index, _) in &commands {
+            if let Some(AgentThreadEntry::ToolCall(call)) = entries.get(*index) {
+                tool_calls.push(call.id.clone());
+            }
+            if let Some(group) = tool_call_group(entries, *index, cx) {
+                groups.push(group);
+            }
+        }
+        self.entry_view_state.update(cx, |state, _| {
+            for id in tool_calls {
+                state.expand_tool_call(id);
+            }
+        });
+        for (range, group_id) in groups {
+            self.expanded_tool_call_groups.insert(group_id);
+            self.list_state.remeasure_items(range);
+        }
+        self.scroll_to_entry(first, cx);
+    }
+
+    fn render_activity_status_label(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let thread = self.thread.read(cx);
+        {
+            let count = self.background_commands(cx).len();
+            if count > 0 {
+                let label = if count == 1 {
+                    "1 command running".to_string()
+                } else {
+                    format!("{count} commands running")
+                };
+                return Some(
+                    Button::new("background-commands", label)
+                        .label_size(LabelSize::Small)
+                        .color(Color::Muted)
+                        .tooltip(Tooltip::text(
+                            "Commands the agent left running in the background. Click to see their output.",
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| this.show_background_commands(cx)))
+                        .into_any_element(),
+                );
+            }
+        }
         let (id, label, tooltip): (_, SharedString, _) = match thread.foreground_activity() {
             ForegroundActivity::Unconfirmed => (
                 "activity-unconfirmed",
@@ -5862,7 +6214,8 @@ impl ThreadView {
                 .id(id)
                 .debug_selector(move || id.into())
                 .child(Label::new(label).size(LabelSize::Small).color(Color::Muted))
-                .tooltip(Tooltip::text(tooltip)),
+                .tooltip(Tooltip::text(tooltip))
+                .into_any_element(),
         )
     }
 
@@ -7725,6 +8078,35 @@ impl ThreadView {
                                             })
                                     })
                                     .text_xs()
+                                    .when(AgentSettings::get_global(cx).copy_on_select, |this| {
+                                        let editor = editor.read(cx).editor().clone();
+                                        let editor_id = editor.entity_id();
+                                        // A selection can end outside the message: copy on
+                                        // that release too, when the drag began in it.
+                                        let release = |editor: Entity<Editor>| {
+                                            cx.listener(move |this, event: &gpui::MouseUpEvent, window, cx| {
+                                                if event.button == gpui::MouseButton::Left
+                                                    && this.selecting_in.take_if(|id| *id == editor_id).is_some()
+                                                {
+                                                    copy_selection_on_release(
+                                                        editor.clone(),
+                                                        this.workspace.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            })
+                                        };
+                                        this.capture_any_mouse_down(cx.listener(
+                                            move |this, event: &gpui::MouseDownEvent, _, _| {
+                                                if event.button == gpui::MouseButton::Left {
+                                                    this.selecting_in = Some(editor_id);
+                                                }
+                                            },
+                                        ))
+                                        .capture_any_mouse_up(release(editor.clone()))
+                                        .on_mouse_up_out(gpui::MouseButton::Left, release(editor))
+                                    })
                                     .child(editor.clone().into_any_element())
                             )
                             .when(editor_focus, |this| {
@@ -7811,6 +8193,16 @@ impl ThreadView {
                             }),
                     )
                     .into_any()
+            }
+            // Thinking between the tool calls of a closed group is folded
+            // into the group's line.
+            AgentThreadEntry::AssistantMessage(_)
+                if tool_call_group(self.thread.read(cx).entries(), entry_ix, cx).is_some_and(
+                    |(_, group_id)| !self.expanded_tool_call_groups.contains(&group_id),
+                ) =>
+            {
+                assistant_message_is_blank = true;
+                Empty.into_any()
             }
             AgentThreadEntry::AssistantMessage(AssistantMessage {
                 chunks,
@@ -7902,25 +8294,58 @@ impl ThreadView {
                     }
                 }
 
-                let tool_call = self.render_any_tool_call(
-                    self.thread.read(cx).session_id(),
-                    entry_ix,
-                    tool_call,
-                    &self.focus_handle(cx),
-                    ToolCallLayout::Standalone,
-                    window,
-                    cx,
-                );
+                // Finished tool calls in a row fold into one line. Opened, the
+                // group lists them a line each, and each line opens its card.
+                'tool_call: {
+                    let mut group_header = None;
+                    if let Some((range, group_id)) =
+                        tool_call_group(self.thread.read(cx).entries(), entry_ix, cx)
+                    {
+                        let group_expanded = self.expanded_tool_call_groups.contains(&group_id);
+                        group_header = (range.start == entry_ix).then(|| {
+                            self.render_tool_call_group_header(range, group_id, group_expanded, cx)
+                        });
+                        let card_expanded = group_expanded
+                            && self
+                                .entry_view_state
+                                .read(cx)
+                                .is_tool_call_expanded(&tool_call.id);
+                        if !card_expanded {
+                            let line = group_expanded.then(|| {
+                                self.render_grouped_tool_call_line(entry_ix, tool_call, cx)
+                            });
+                            break 'tool_call v_flex()
+                                .w_full()
+                                .children(group_header)
+                                .children(line)
+                                .into_any();
+                        }
+                    }
 
-                if let Some(handle) = self
-                    .entry_view_state
-                    .read(cx)
-                    .entry(entry_ix)
-                    .and_then(|entry| entry.focus_handle(cx))
-                {
-                    tool_call.track_focus(&handle).into_any()
-                } else {
-                    tool_call.into_any()
+                    let tool_call = self.render_any_tool_call(
+                        self.thread.read(cx).session_id(),
+                        entry_ix,
+                        tool_call,
+                        &self.focus_handle(cx),
+                        ToolCallLayout::Standalone,
+                        window,
+                        cx,
+                    );
+
+                    let tool_call = if let Some(handle) = self
+                        .entry_view_state
+                        .read(cx)
+                        .entry(entry_ix)
+                        .and_then(|entry| entry.focus_handle(cx))
+                    {
+                        tool_call.track_focus(&handle).into_any()
+                    } else {
+                        tool_call.into_any()
+                    };
+                    match group_header {
+                        Some(header) => v_flex().w_full().child(header).child(tool_call).into_any(),
+                        None => tool_call,
+                    }
                 }
             }
             AgentThreadEntry::Elicitation(elicitation_id) => {
@@ -8484,6 +8909,9 @@ impl ThreadView {
         if self.is_thread_feedback_enabled(cx) {
             commands.push(PromptLocalCommand::ThumbsUp);
             commands.push(PromptLocalCommand::ThumbsDown);
+        }
+        if self.thread.read(cx).connection().supports_fork_session() {
+            commands.push(PromptLocalCommand::Fork);
         }
 
         commands
@@ -9601,18 +10029,30 @@ impl ThreadView {
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "current directory".to_string());
 
-        let command_element = self.render_collapsible_command(
-            header_group.clone(),
-            false,
-            tool_call.label.clone(),
-            window,
-            cx,
-        );
-
         let is_expanded = self
             .entry_view_state
             .read(cx)
             .is_tool_call_expanded(&tool_call.id);
+
+        // A collapsed card shows the command's first lines; expanding shows all of
+        // it, and a permission request always does. Lines are 17px under 6px of padding.
+        let collapsed_command_lines = AgentSettings::get_global(cx).collapsed_command_lines;
+        let command_element = self
+            .render_collapsible_command(
+                header_group.clone(),
+                false,
+                tool_call.label.clone(),
+                window,
+                cx,
+            )
+            .when(
+                !is_expanded && !needs_confirmation && collapsed_command_lines > 0,
+                |command| {
+                    command
+                        .max_h(rems_from_px(collapsed_command_lines as f32 * 17. + 6.))
+                        .overflow_hidden()
+                },
+            );
 
         let truncated_tooltip = truncated_output.then(|| {
             if let Some(output) = output {
@@ -9842,6 +10282,132 @@ impl ThreadView {
                 self.thread.read(cx).session_id() == &pending_session_id
                     && tool_call_id == &pending_tool_call_id
             })
+    }
+
+    fn render_tool_call_group_header(
+        &self,
+        range: Range<usize>,
+        group_id: acp_v2::ToolCallId,
+        expanded: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let tool_calls = self.thread.read(cx).entries()[range.clone()]
+            .iter()
+            .filter_map(|entry| match entry {
+                AgentThreadEntry::ToolCall(tool_call) => Some(tool_call),
+                _ => None,
+            });
+        let noun = if tool_calls
+            .clone()
+            .all(|tool_call| *tool_call.kind() == acp_v2::ToolKind::Execute)
+        {
+            "command"
+        } else {
+            "tool call"
+        };
+        let latest = tool_calls
+            .clone()
+            .last()
+            .map(|tool_call| tool_call_first_line(tool_call, cx))
+            .unwrap_or_default();
+        let count = tool_calls.clone().count();
+        let failed = tool_calls
+            .filter(|tool_call| tool_call_failed(tool_call, cx))
+            .count();
+
+        h_flex()
+            .id(("tool-call-group", range.start))
+            .min_w_0()
+            .mx_5()
+            .my_1()
+            .px_1()
+            .gap_1p5()
+            .rounded_sm()
+            .cursor_pointer()
+            .hover(|style| style.bg(cx.theme().colors().element_hover))
+            .child(
+                Icon::new(if expanded {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .size(IconSize::Small)
+                .color(Color::Muted),
+            )
+            .child(
+                Label::new(format!("{count} {}", pluralize(noun, count)))
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
+            .when(failed > 0, |header| {
+                header.child(
+                    Label::new(format!("· {failed} failed"))
+                        .size(LabelSize::Small)
+                        .color(Color::Error),
+                )
+            })
+            .child(
+                Label::new(latest)
+                    .size(LabelSize::Small)
+                    .buffer_font(cx)
+                    .truncate(),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !this.expanded_tool_call_groups.remove(&group_id) {
+                    this.expanded_tool_call_groups.insert(group_id.clone());
+                }
+                this.list_state.remeasure_items(range.clone());
+                cx.notify();
+            }))
+            .into_any()
+    }
+
+    /// A tool call in an open group, one line until clicked open into its card.
+    fn render_grouped_tool_call_line(
+        &self,
+        entry_ix: usize,
+        tool_call: &ToolCall,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let id = tool_call.id.clone();
+        h_flex()
+            .id(("grouped-tool-call", entry_ix))
+            .min_w_0()
+            .ml_10()
+            .mr_5()
+            .px_1()
+            .gap_1p5()
+            .rounded_sm()
+            .cursor_pointer()
+            .hover(|style| style.bg(cx.theme().colors().element_hover))
+            .child(
+                Icon::new(if tool_call_failed(tool_call, cx) {
+                    IconName::Close
+                } else {
+                    tool_kind_icon(tool_call.kind())
+                })
+                .size(IconSize::Small)
+                .color(if tool_call_failed(tool_call, cx) {
+                    Color::Error
+                } else {
+                    Color::Muted
+                }),
+            )
+            .child(
+                Label::new(tool_call_first_line(tool_call, cx))
+                    .size(LabelSize::Small)
+                    .buffer_font(cx)
+                    .truncate(),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.entry_view_state.update(cx, |state, _cx| {
+                    state.expand_tool_call(id.clone());
+                });
+                this.materialize_tool_call_views(entry_ix, window, cx);
+                this.list_state.remeasure_items(entry_ix..entry_ix + 1);
+                cx.notify();
+            }))
+            .into_any()
     }
 
     fn render_any_tool_call(
@@ -11714,21 +12280,10 @@ impl ThreadView {
                 .color(Color::Muted)
                 .into_any_element()
         } else {
-            Icon::new(match tool_call.kind() {
-                acp_v2::ToolKind::Read => IconName::ToolSearch,
-                acp_v2::ToolKind::Edit => IconName::ToolPencil,
-                acp_v2::ToolKind::Delete => IconName::ToolDeleteFile,
-                acp_v2::ToolKind::Move => IconName::ArrowRightLeft,
-                acp_v2::ToolKind::Search => IconName::ToolSearch,
-                acp_v2::ToolKind::Execute => IconName::ToolTerminal,
-                acp_v2::ToolKind::Think => IconName::ToolThink,
-                acp_v2::ToolKind::Fetch => IconName::ToolWeb,
-                acp_v2::ToolKind::SwitchMode => IconName::ArrowRightLeft,
-                _ => IconName::ToolHammer,
-            })
-            .size(IconSize::Small)
-            .color(Color::Muted)
-            .into_any_element()
+            Icon::new(tool_kind_icon(tool_call.kind()))
+                .size(IconSize::Small)
+                .color(Color::Muted)
+                .into_any_element()
         };
 
         let gradient_overlay = {
@@ -14198,7 +14753,9 @@ impl Render for ThreadView {
                 if has_messages {
                     this.flex_1()
                         .size_full()
+                        .relative()
                         .child(self.render_entries(cx))
+                        .child(agent_wheel_zoom())
                         .vertical_scrollbar_for(&list_state, window, cx)
                         .into_any()
                 } else {
@@ -14304,6 +14861,9 @@ impl Render for ThreadView {
                             view.navigate_to_thread(parent_session_id, window, cx);
                         })
                         .ok();
+                } else {
+                    // Not a sub-agent's thread: back through the workspace's history.
+                    cx.propagate();
                 }
             }))
             .on_action(cx.listener(Self::keep_all))
@@ -14674,9 +15234,22 @@ pub(crate) fn open_link(
                     };
                     let Some(task) = workspace
                         .update_in(cx, |workspace, window, cx| {
-                            workspace.open_resolved_path(target, window, cx)
+                            let project = workspace.project().read(cx);
+                            let abs_path = match &target {
+                                ResolvedPath::ProjectPath { project_path, .. } => {
+                                    project.absolute_path(project_path, cx)
+                                }
+                                ResolvedPath::AbsPath { path, .. } => Some(PathBuf::from(path)),
+                            };
+                            if abs_path
+                                .is_some_and(|abs_path| open_in_system_app(project, &abs_path, cx))
+                            {
+                                return None;
+                            }
+                            Some(workspace.open_resolved_path(target, window, cx))
                         })
                         .ok()
+                        .flatten()
                     else {
                         return Ok(());
                     };
@@ -14730,6 +15303,9 @@ pub(crate) fn open_link(
             }
             MentionUri::PastedImage { .. } => {}
             MentionUri::Directory { abs_path } => {
+                if open_in_system_app(workspace.project().read(cx), &abs_path, cx) {
+                    return;
+                }
                 let project = workspace.project();
                 let Some(entry_id) = project.update(cx, |project, cx| {
                     let path = project.find_project_path(abs_path, cx)?;
@@ -16270,4 +16846,42 @@ pub(crate) fn reset_fast_mode_warnings(cx: &mut App) {
             .log_err();
     })
     .detach();
+}
+
+/// Copies a user message's selected text when the mouse is released, as the
+/// agent's replies do with `copy_on_select`.
+fn copy_selection_on_release(
+    editor: Entity<Editor>,
+    workspace: WeakEntity<Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    // The editor ends the selection on this same release.
+    window.defer(cx, move |_, cx| {
+        let text = editor.update(cx, |editor, cx| {
+            let display = editor.display_snapshot(cx);
+            let buffer = editor.buffer().read(cx).snapshot(cx);
+            editor
+                .selections
+                .all::<Point>(&display)
+                .iter()
+                .filter(|selection| !selection.is_empty())
+                .map(|selection| {
+                    buffer
+                        .text_for_range(selection.start..selection.end)
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+        if text.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        workspace
+            .update(cx, |workspace, cx| {
+                notifications::status_toast::show_copied_toast(workspace, cx)
+            })
+            .ok();
+    });
 }

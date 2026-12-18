@@ -1,3 +1,4 @@
+pub mod session_bar;
 mod thread_switcher;
 
 use acp_thread::ThreadStatus;
@@ -206,6 +207,7 @@ impl ActiveEntry {
 
 #[derive(Clone, Debug)]
 struct ActiveThreadInfo {
+    thread_id: ThreadId,
     session_id: acp::SessionId,
     title: SharedString,
     status: AgentThreadStatus,
@@ -8430,6 +8432,7 @@ fn all_thread_infos_for_workspace(
             let diff_stats = thread.action_log().read(cx).diff_stats(cx);
 
             Some(ActiveThreadInfo {
+                thread_id: conversation_thread_id,
                 session_id,
                 title,
                 status,

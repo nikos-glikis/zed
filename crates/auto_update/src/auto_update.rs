@@ -281,10 +281,7 @@ pub fn init(client: Arc<Client>, cx: &mut App) {
             .map(|channel| channel.poll_for_updates())
             .unwrap_or(false);
 
-        if option_env!("ZED_UPDATE_EXPLANATION").is_none()
-            && env::var("ZED_UPDATE_EXPLANATION").is_err()
-            && poll_for_updates
-        {
+        if update_explanation().is_none() && poll_for_updates {
             let mut update_subscription = AutoUpdateSetting::get_global(cx)
                 .0
                 .then(|| updater.start_polling(cx));
@@ -306,14 +303,22 @@ pub fn init(client: Arc<Client>, cx: &mut App) {
     cx.set_global(GlobalAutoUpdate(Some(auto_updater)));
 }
 
-pub fn check(_: &Check, window: &mut Window, cx: &mut App) {
-    if let Some(message) = option_env!("ZED_UPDATE_EXPLANATION")
+/// Why this build doesn't update itself. This fork never does: Zed's
+/// updates are stock Zed, and installing one would replace the fork (on
+/// Linux it is copied over `~/.local/zed.app`, wherever the fork runs from).
+fn update_explanation() -> Option<String> {
+    let fork = "This is a custom build of Zed (the session-bar fork). Updating would replace it with stock Zed, so it doesn't update itself: pull the fork's branch and rebuild instead.";
+    option_env!("ZED_UPDATE_EXPLANATION")
         .map(ToOwned::to_owned)
         .or_else(|| env::var("ZED_UPDATE_EXPLANATION").ok())
-    {
+        .or(Some(fork.to_owned()))
+}
+
+pub fn check(_: &Check, window: &mut Window, cx: &mut App) {
+    if let Some(message) = update_explanation() {
         drop(window.prompt(
             gpui::PromptLevel::Info,
-            "Zed was installed via a package manager.",
+            "This Zed doesn't update itself.",
             Some(&message),
             &["OK"],
             cx,
@@ -518,6 +523,9 @@ impl AutoUpdater {
     }
 
     pub fn poll(&mut self, check_type: UpdateCheckType, cx: &mut Context<Self>) {
+        if update_explanation().is_some() {
+            return;
+        }
         if check_type.is_manual() {
             self.dismissed_status = None;
         }

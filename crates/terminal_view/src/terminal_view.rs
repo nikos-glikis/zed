@@ -4,6 +4,7 @@ pub mod terminal_panel;
 mod terminal_path_like_target;
 pub mod terminal_scrollbar;
 
+use db::kvp::KeyValueStore;
 use editor::{
     Editor, EditorSettings, actions::SelectAll, blink_manager::BlinkManager,
     ui_scrollbar_settings_from_raw,
@@ -146,9 +147,14 @@ pub struct TerminalView {
     // Explicit override for whether workspace-specific context menu actions are shown.
     // When `None`, visibility is derived from `mode` (hidden for embedded terminals).
     show_workspace_actions: Option<bool>,
+    /// Its owner restores it, so the pane holding it does not save it.
+    saved_by_owner: bool,
     blinking_terminal_enabled: bool,
     needs_serialize: bool,
     custom_title: Option<String>,
+    /// The resume command this terminal was restored with: kept until an agent
+    /// runs in it again, so it is offered on every restart until then.
+    restored_agent_command: Option<String>,
     hover: Option<HoverTarget>,
     hover_tooltip_update: Task<()>,
     workspace_id: Option<WorkspaceId>,
@@ -289,12 +295,14 @@ impl TerminalView {
             content_top_padding: Rems::ZERO,
             read_only: false,
             show_workspace_actions: None,
+            saved_by_owner: false,
             workspace_id,
             show_breadcrumbs: TerminalSettings::get_global(cx).toolbar.breadcrumbs,
             block_below_cursor: None,
             scroll_top: Pixels::ZERO,
             scroll_handle,
             needs_serialize: false,
+            restored_agent_command: None,
             custom_title: None,
             ime_state: None,
             self_handle: cx.entity().downgrade(),
@@ -375,6 +383,14 @@ impl TerminalView {
     pub fn set_show_workspace_actions(&mut self, show: bool, cx: &mut Context<Self>) {
         self.show_workspace_actions = Some(show);
         cx.notify();
+    }
+
+    pub fn set_saved_by_owner(&mut self, saved_by_owner: bool) {
+        self.saved_by_owner = saved_by_owner;
+    }
+
+    pub fn saved_by_owner(&self) -> bool {
+        self.saved_by_owner
     }
 
     fn shows_workspace_actions(&self) -> bool {
@@ -1205,6 +1221,7 @@ fn subscribe_for_terminal_events(
 ) -> Vec<Subscription> {
     let terminal_subscription = cx.observe(terminal, |_, _, cx| cx.notify());
     let mut previous_cwd = None;
+    let mut previous_agent_command = None;
     let terminal_events_subscription = cx.subscribe_in(
         terminal,
         window,
@@ -1212,6 +1229,14 @@ fn subscribe_for_terminal_events(
             let current_cwd = terminal.read(cx).working_directory();
             if current_cwd != previous_cwd {
                 previous_cwd = current_cwd;
+                terminal_view.needs_serialize = true;
+            }
+            let current_agent_command = terminal.read(cx).foreground_agent_resume_command();
+            if current_agent_command.is_some() {
+                terminal_view.restored_agent_command = None;
+            }
+            if current_agent_command != previous_agent_command {
+                previous_agent_command = current_agent_command;
                 terminal_view.needs_serialize = true;
             }
 
@@ -1236,6 +1261,15 @@ fn subscribe_for_terminal_events(
                     cx.emit(SearchEvent::ActiveMatchChanged);
                     cx.emit(ItemEvent::UpdateTab);
                     cx.notify();
+                }
+
+                Event::Copied => {
+                    terminal_view
+                        .workspace
+                        .update(cx, |workspace, cx| {
+                            notifications::status_toast::show_copied_toast(workspace, cx)
+                        })
+                        .ok();
                 }
 
                 Event::Bell => {
@@ -2002,7 +2036,7 @@ impl SerializableItem for TerminalView {
         cx: &mut Context<Self>,
     ) -> Option<Task<anyhow::Result<()>>> {
         let terminal = self.terminal().read(cx);
-        if terminal.task().is_some() {
+        if terminal.task().is_some() || self.saved_by_owner {
             return None;
         }
 
@@ -2012,10 +2046,14 @@ impl SerializableItem for TerminalView {
 
         let workspace_id = self.workspace_id?;
         let cwd = terminal.working_directory();
+        let agent_command = terminal
+            .foreground_agent_resume_command()
+            .or_else(|| self.restored_agent_command.clone());
         let custom_title = self.custom_title.clone();
         self.needs_serialize = false;
 
         let db = TerminalDb::global(cx);
+        let kvp = KeyValueStore::global(cx);
         Some(cx.background_spawn(async move {
             if let Some(cwd) = cwd {
                 db.save_working_directory(item_id, workspace_id, cwd)
@@ -2023,6 +2061,12 @@ impl SerializableItem for TerminalView {
             }
             db.save_custom_title(item_id, workspace_id, custom_title)
                 .await?;
+            let agent_commands = kvp.scoped(AGENT_COMMANDS_NAMESPACE);
+            let key = agent_command_key(workspace_id, item_id);
+            match agent_command {
+                Some(agent_command) => agent_commands.write(key, agent_command).await?,
+                None => agent_commands.delete(key).await?,
+            }
             Ok(())
         }))
     }
@@ -2040,7 +2084,7 @@ impl SerializableItem for TerminalView {
         cx: &mut App,
     ) -> Task<anyhow::Result<Entity<Self>>> {
         window.spawn(cx, async move |cx| {
-            let (cwd, custom_title) = cx
+            let (cwd, custom_title, agent_command) = cx
                 .update(|_window, cx| {
                     let db = TerminalDb::global(cx);
                     let from_db = db
@@ -2062,14 +2106,53 @@ impl SerializableItem for TerminalView {
                         .log_err()
                         .flatten()
                         .filter(|title| !title.trim().is_empty());
-                    (cwd, custom_title)
+                    // Earlier builds saved `resume --last` and `--continue`, which
+                    // open whatever ran last in the folder: offer only exact ones.
+                    let agent_command = KeyValueStore::global(cx)
+                        .scoped(AGENT_COMMANDS_NAMESPACE)
+                        .read(&agent_command_key(workspace_id, item_id))
+                        .log_err()
+                        .flatten()
+                        .filter(|command| {
+                            !command.ends_with(" resume --last")
+                                && !command.ends_with(" --continue")
+                        });
+                    (cwd, custom_title, agent_command)
                 })
                 .ok()
-                .unwrap_or((None, None));
+                .unwrap_or((None, None, None));
 
             let terminal = project
                 .update(cx, |project, cx| project.create_terminal_shell(cwd, cx))
                 .await?;
+            // Type the agent's resume command at the prompt, without running it,
+            // once the shell has drawn its prompt: typed earlier, it lands before it.
+            if let Some(agent_command) = agent_command.clone() {
+                let terminal = terminal.downgrade();
+                cx.spawn(async move |cx| {
+                    for _ in 0..50 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(100))
+                            .await;
+                        let prompt_drawn = terminal
+                            .read_with(cx, |terminal, _| {
+                                !terminal.last_n_non_empty_lines(1).is_empty()
+                            })
+                            .unwrap_or(true);
+                        if prompt_drawn {
+                            break;
+                        }
+                    }
+                    // Let the rest of the prompt arrive.
+                    cx.background_executor()
+                        .timer(Duration::from_millis(300))
+                        .await;
+                    terminal
+                        .update(cx, |terminal, _| terminal.input(agent_command.into_bytes()))
+                        .ok();
+                })
+                .detach();
+            }
             cx.update(|window, cx| {
                 cx.new(|cx| {
                     let mut view = TerminalView::new(
@@ -2083,11 +2166,20 @@ impl SerializableItem for TerminalView {
                     if custom_title.is_some() {
                         view.custom_title = custom_title;
                     }
+                    view.restored_agent_command = agent_command;
+                    view.needs_serialize = true;
                     view
                 })
             })
         })
     }
+}
+
+/// Where the resume commands of agents running in terminals are kept, by workspace and item.
+const AGENT_COMMANDS_NAMESPACE: &str = "terminal_agent_commands";
+
+fn agent_command_key(workspace_id: WorkspaceId, item_id: workspace::ItemId) -> String {
+    format!("{}-{item_id}", i64::from(workspace_id))
 }
 
 impl SearchableItem for TerminalView {

@@ -353,6 +353,28 @@ fn main() {
         .with_assets(Assets)
         .with_restart_arguments(restart_arguments);
 
+    // Before Zed opens its database, so before this version changes it.
+    if !*zed_env_vars::ZED_STATELESS {
+        match db::backup::back_up() {
+            Ok(path) => log::info!("backed up Zed's data to {}", path.display()),
+            Err(error) => log::error!("backing up Zed's data: {error:#}"),
+        }
+        let executor = app.background_executor();
+        app.background_executor()
+            .spawn(async move {
+                loop {
+                    executor.timer(Duration::from_secs(60 * 60)).await;
+                    match db::backup::back_up_if_older_than(Duration::from_secs(24 * 60 * 60)) {
+                        Ok(Some(path)) => {
+                            log::info!("backed up Zed's data to {}", path.display())
+                        }
+                        Ok(None) => {}
+                        Err(error) => log::error!("backing up Zed's data: {error:#}"),
+                    }
+                }
+            })
+            .detach();
+    }
     let app_db = db::AppDatabase::new();
     let system_id = app.background_executor().spawn(system_id());
     let installation_id = app

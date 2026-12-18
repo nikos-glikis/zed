@@ -236,6 +236,9 @@ impl ReleaseChannel {
             // Used as the Wayland application ID and X11 WM_CLASS.
             // Must also match the macOS bundle identifier.
             match self {
+                // This fork's dev builds keep the stable profile, but their
+                // windows group under the separate "Zed Dev" launcher.
+                ReleaseChannel::Stable if cfg!(debug_assertions) => "dev.zed.Zed-Dev",
                 ReleaseChannel::Dev => "dev.zed.Zed-Dev",
                 ReleaseChannel::Nightly => "dev.zed.Zed-Nightly",
                 ReleaseChannel::Preview => "dev.zed.Zed-Preview",

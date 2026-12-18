@@ -670,6 +670,8 @@ pub enum Event {
     SelectionsChanged,
     NewNavigationTarget(Option<MaybeNavigationTarget>),
     Open(MaybeNavigationTarget),
+    /// The selection was copied to the clipboard.
+    Copied,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1819,6 +1821,7 @@ impl Terminal {
                 trace!("Copying selection: keep_selection={keep_selection:?}");
                 if let Some(txt) = selection_text(term) {
                     cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                    cx.emit(Event::Copied);
                     if !keep_selection.unwrap_or_else(|| {
                         let settings = TerminalSettings::get_global(cx);
                         settings.keep_selection_on_copy
@@ -2999,6 +3002,109 @@ impl Terminal {
         }
     }
 
+    /// The command that reopens the conversation of the agent CLI running in the
+    /// foreground, so a restored terminal can offer it: `<launcher> resume <id>`
+    /// for Codex, `<launcher> --resume <id>` for Claude Code and
+    /// `<launcher> --session <id>` for OpenCode. The launcher is
+    /// the `AGENT_PROFILE` the agent was started with, or the agent's own command,
+    /// then with the folder it was started with (`CODEX_HOME=… codex`), which a new
+    /// shell would not have. Just `<launcher>` while there is no conversation yet:
+    /// Codex writes it from the first message.
+    pub fn foreground_agent_resume_command(&self) -> Option<String> {
+        let (command, launcher) = self.foreground_agent()?;
+        let session = self.foreground_agent_session();
+        let resume_flag = match command.as_str() {
+            "codex" => "resume",
+            "opencode" => "--session",
+            _ => "--resume",
+        };
+        let launcher = if launcher == command {
+            let variable = match command.as_str() {
+                "codex" => "CODEX_HOME",
+                _ => "CLAUDE_CONFIG_DIR",
+            };
+            match self
+                .foreground_agent_dirs()
+                .into_iter()
+                .find(|(name, _)| name == variable)
+            {
+                Some((name, folder)) => format!("{name}={} {command}", shell_quote(&folder)),
+                None => command,
+            }
+        } else {
+            launcher
+        };
+        Some(match session {
+            Some(session) => format!("{launcher} {resume_flag} {session}"),
+            None => launcher,
+        })
+    }
+
+    /// Where the agent CLI in the foreground keeps its login and conversations, when
+    /// its environment says: `(variable, folder)` pairs such as `CODEX_HOME`.
+    pub fn foreground_agent_dirs(&self) -> Vec<(String, String)> {
+        let TerminalType::Pty { info, .. } = &self.terminal_type else {
+            return Vec::new();
+        };
+        info.current
+            .read()
+            .as_ref()
+            .map(|process| process.agent_dirs.clone())
+            .unwrap_or_default()
+    }
+
+    /// Whether the terminal's shell is in the foreground, waiting for a command.
+    pub fn shell_in_foreground(&self) -> bool {
+        match &self.terminal_type {
+            TerminalType::Pty { info, .. } => info
+                .current
+                .read()
+                .as_ref()
+                .is_none_or(|process| process.shell_in_foreground),
+            TerminalType::DisplayOnly => true,
+        }
+    }
+
+    /// The conversation of the agent CLI running in the foreground, once it has one.
+    pub fn foreground_agent_session(&self) -> Option<String> {
+        let TerminalType::Pty { info, .. } = &self.terminal_type else {
+            return None;
+        };
+        info.current.read().as_ref()?.agent_session.clone()
+    }
+
+    /// The agent CLI (`codex`, `claude` or `opencode`) running in the foreground, and the
+    /// launcher it was started with (its `AGENT_PROFILE`, or the command).
+    pub fn foreground_agent(&self) -> Option<(String, String)> {
+        let TerminalType::Pty { info, .. } = &self.terminal_type else {
+            return None;
+        };
+        let process = info.current.read();
+        let process = process.as_ref()?;
+        // Agents often run from a full path (npm's Codex starts its native
+        // binary as `/usr/lib/node_modules/.../bin/codex`): match on the file name.
+        let mut argv = process.argv.clone();
+        if let Some(program) = argv.first_mut()
+            && let Some(file_name) = Path::new(program.as_str())
+                .file_name()
+                .and_then(|name| name.to_str())
+        {
+            *program = file_name.to_string();
+        }
+        let command = foreground_process_command_from_argv(&argv)?;
+        if !matches!(command.as_str(), "codex" | "claude" | "opencode") {
+            return None;
+        }
+        // A profile inherited from elsewhere (for example a Codex launched from a
+        // shell that a Claude Code profile started) is not this agent's launcher.
+        let launcher = process
+            .agent_profile
+            .clone()
+            .filter(|profile| profile.starts_with(command.as_str()))
+            .unwrap_or(command.clone());
+        Some((command, launcher))
+    }
+
     /// Returns the working directory of the process that's connected to the PTY.
     /// That means it returns the working directory of the local shell or program
     /// that's running inside the terminal.
@@ -3671,6 +3777,19 @@ pub fn rgba_color(r: u8, g: u8, b: u8) -> Hsla {
     .into()
 }
 
+/// `text` as one POSIX shell word: single-quoted unless it only has safe characters.
+fn shell_quote(text: &str) -> String {
+    if !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+=:@,".contains(c))
+    {
+        text.to_string()
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -3770,6 +3889,15 @@ mod tests {
         assert_eq!(normalize_path_command_name("zsh"), Some("zsh".into()));
         assert_eq!(normalize_path_command_name("-zsh"), None);
         assert_eq!(normalize_path_command_name("pwsh.exe"), Some("pwsh".into()));
+    }
+
+    #[test]
+    fn test_shell_quote() {
+        assert_eq!(shell_quote("/home/me/.codex-work"), "/home/me/.codex-work");
+        assert_eq!(shell_quote("/home/me/My Codex"), "'/home/me/My Codex'");
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+        assert_eq!(shell_quote("~/x"), "'~/x'");
+        assert_eq!(shell_quote(""), "''");
     }
 
     #[test]

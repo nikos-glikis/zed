@@ -347,6 +347,17 @@ impl Render for TitleBar {
                             },
                         )
                         .children(self.render_restricted_mode(cx))
+                        // This fork marks dev builds, to tell them from release builds.
+                        .when(cfg!(debug_assertions), |title_bar| {
+                            title_bar.child(
+                                div().px_1p5().rounded_sm().bg(gpui::rgb(0xff6a00)).child(
+                                    Label::new("DEV")
+                                        .size(LabelSize::XSmall)
+                                        .weight(gpui::FontWeight::BOLD)
+                                        .color(Color::Custom(gpui::white())),
+                                ),
+                            )
+                        })
                         .when(render_project_items, |title_bar| {
                             title_bar
                                 .when(title_bar_settings.show_project_items, |title_bar| {

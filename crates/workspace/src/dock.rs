@@ -1260,7 +1260,7 @@ impl Dock {
 }
 
 impl Render for Dock {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let dispatch_context = Self::dispatch_context(cx);
         if let Some(entry) = self.visible_entry() {
             let position = self.position;
@@ -1358,6 +1358,9 @@ impl Render for Dock {
                 )
                 .when(self.resizable(cx), |this| {
                     this.child(create_resize_handle())
+                })
+                .when(self.focus_handle(cx).contains_focused(window, cx), |this| {
+                    this.child(crate::pane::focus_outline(cx))
                 })
         } else {
             div()

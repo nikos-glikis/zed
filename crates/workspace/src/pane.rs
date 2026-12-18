@@ -445,6 +445,8 @@ pub struct Pane {
     pub new_item_context_menu_handle: PopoverMenuHandle<ContextMenu>,
     pub split_item_context_menu_handle: PopoverMenuHandle<ContextMenu>,
     pinned_tab_count: usize,
+    /// Items set apart from the rest: a line follows the last one in the tab row.
+    leading_tab_group: HashSet<EntityId>,
     diagnostics: HashMap<ProjectPath, DiagnosticSeverity>,
     zoom_out_on_close: bool,
     focus_follows_mouse: FocusFollowsMouse,
@@ -615,6 +617,7 @@ impl Pane {
             split_item_context_menu_handle: Default::default(),
             new_item_context_menu_handle: Default::default(),
             pinned_tab_count: 0,
+            leading_tab_group: HashSet::default(),
             diagnostics: Default::default(),
             zoom_out_on_close: true,
             focus_follows_mouse: WorkspaceSettings::get_global(cx).focus_follows_mouse,
@@ -832,6 +835,13 @@ impl Pane {
 
     pub fn set_should_display_welcome_page(&mut self, should_display_welcome_page: bool) {
         self.should_display_welcome_page = should_display_welcome_page;
+    }
+
+    pub fn set_leading_tab_group(&mut self, items: HashSet<EntityId>, cx: &mut Context<Self>) {
+        if self.leading_tab_group != items {
+            self.leading_tab_group = items;
+            cx.notify();
+        }
     }
 
     pub fn set_can_split(
@@ -3538,8 +3548,27 @@ impl Pane {
             .enumerate()
             .zip(tab_details(&self.items, window, cx))
             .map(|((ix, item), detail)| {
-                self.render_tab(ix, &**item, detail, &focus_handle, window, cx)
-                    .into_any_element()
+                let tab = self.render_tab(ix, &**item, detail, &focus_handle, window, cx);
+                let group_ends = self.leading_tab_group.contains(&item.item_id())
+                    && self
+                        .items
+                        .get(ix + 1)
+                        .is_some_and(|next| !self.leading_tab_group.contains(&next.item_id()));
+                if group_ends {
+                    h_flex()
+                        .h_full()
+                        .child(tab)
+                        .child(
+                            div().w(px(2.)).h_full().bg(cx
+                                .theme()
+                                .colors()
+                                .text_accent
+                                .opacity(0.6)),
+                        )
+                        .into_any_element()
+                } else {
+                    tab.into_any_element()
+                }
             })
             .collect::<Vec<_>>();
         let tab_count = tab_items.len();
@@ -4733,7 +4762,25 @@ impl Render for Pane {
                     }
                 }),
             )
+            // Outline the focused center pane. A dock outlines itself as a whole.
+            .when(
+                self.focus_handle.contains_focused(window, cx)
+                    && self
+                        .workspace
+                        .upgrade()
+                        .is_some_and(|workspace| workspace.read(cx).panes().contains(&cx.entity())),
+                |pane| pane.child(focus_outline(cx)),
+            )
     }
+}
+
+/// A thin accent border over the area that has keyboard focus.
+pub(crate) fn focus_outline(cx: &App) -> impl IntoElement {
+    div()
+        .absolute()
+        .inset_0()
+        .border_1()
+        .border_color(cx.theme().colors().text_accent)
 }
 
 impl ItemNavHistory {
@@ -4854,6 +4901,18 @@ impl NavHistory {
         state.tag_stack.clear();
         state.tag_stack_pos = 0;
         state.did_update(cx);
+    }
+
+    /// When the next step back (or forward) was recorded, by the workspace's
+    /// shared counter.
+    pub fn next_step_timestamp(&self, mode: NavigationMode) -> Option<usize> {
+        let state = self.0.lock();
+        match mode {
+            NavigationMode::GoingBack => state.backward_stack.back(),
+            NavigationMode::GoingForward => state.forward_stack.back(),
+            _ => None,
+        }
+        .map(|entry| entry.timestamp)
     }
 
     pub fn pop(&mut self, mode: NavigationMode, cx: &mut App) -> Option<NavigationEntry> {

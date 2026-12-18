@@ -1395,6 +1395,17 @@ impl LocalWorktree {
                 let fs_case_sensitive = fs.is_case_sensitive().await;
 
                 let is_single_file = snapshot.snapshot.root_dir().is_none();
+                // A watch on a file follows the file, which is gone once it is
+                // replaced (written elsewhere and renamed over it, as agents and
+                // editors save). Its folder's watch sees the new one; events for
+                // the folder's other files are dropped as outside the worktree.
+                if is_single_file
+                    && scanning_enabled
+                    && !defer_watch
+                    && let Some(parent) = abs_path.parent()
+                {
+                    watcher.add(parent).log_err();
+                }
                 let mut scanner = BackgroundScanner {
                     fs,
                     fs_case_sensitive,

@@ -16,6 +16,18 @@ pub struct StatusToast {
     focus_handle: FocusHandle,
 }
 
+/// Briefly shows "Copied to clipboard" at the bottom of the workspace.
+pub fn show_copied_toast(workspace: &mut workspace::Workspace, cx: &mut App) {
+    let toast = StatusToast::new("Copied to clipboard", cx, |this, _| {
+        this.icon(
+            Icon::new(IconName::Check)
+                .size(IconSize::Small)
+                .color(Color::Success),
+        )
+    });
+    workspace.show_status_toast_for(toast, std::time::Duration::from_millis(1500), cx);
+}
+
 impl StatusToast {
     pub fn new(
         text: impl Into<SharedString>,

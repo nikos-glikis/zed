@@ -292,14 +292,24 @@ impl MarkdownStyle {
                 },
                 ..Default::default()
             },
-            inline_code: TextStyleRefinement {
-                font_family: Some(code_font_family),
-                font_fallbacks: theme_settings.buffer_font.fallbacks.clone(),
-                font_features: Some(theme_settings.buffer_font.features.clone()),
-                font_size: Some(buffer_font_size.into()),
-                font_weight: Some(buffer_font_weight),
-                background_color: Some(colors.editor_foreground.opacity(0.08)),
-                ..Default::default()
+            // In agent messages, code in a sentence keeps the text's font and is
+            // told apart by color, as the agent CLIs show it, so it never looks
+            // a different size from the text around it.
+            inline_code: if matches!(font, MarkdownFont::Agent) {
+                TextStyleRefinement {
+                    color: Some(colors.terminal_ansi_cyan),
+                    ..Default::default()
+                }
+            } else {
+                TextStyleRefinement {
+                    font_family: Some(code_font_family),
+                    font_fallbacks: theme_settings.buffer_font.fallbacks.clone(),
+                    font_features: Some(theme_settings.buffer_font.features.clone()),
+                    font_size: Some(buffer_font_size.into()),
+                    font_weight: Some(buffer_font_weight),
+                    background_color: Some(colors.editor_foreground.opacity(0.08)),
+                    ..Default::default()
+                }
             },
             link: TextStyleRefinement {
                 background_color: Some(colors.editor_foreground.opacity(0.025)),
@@ -1855,6 +1865,9 @@ pub struct MarkdownElement {
     on_mermaid_zoom: Option<MermaidZoomCallback>,
     image_resolver: Option<Box<dyn Fn(&str, &App) -> Option<ImageSource>>>,
     show_root_block_markers: bool,
+    /// Copy a finished, non-empty mouse selection to the clipboard, then
+    /// call this.
+    copy_on_select: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
     autoscroll: AutoscrollBehavior,
     /// Test-only hook to observe the laid-out text when this element is
     /// rendered beneath a view, where the layout state isn't otherwise
@@ -1882,6 +1895,7 @@ impl MarkdownElement {
             on_mermaid_zoom: None,
             image_resolver: None,
             show_root_block_markers: false,
+            copy_on_select: None,
             autoscroll: AutoscrollBehavior::Propagate,
             #[cfg(test)]
             on_render: None,
@@ -1980,6 +1994,13 @@ impl MarkdownElement {
         resolver: impl Fn(&str, &App) -> Option<ImageSource> + 'static,
     ) -> Self {
         self.image_resolver = Some(Box::new(resolver));
+        self
+    }
+
+    /// Copies a finished, non-empty mouse selection to the clipboard, then
+    /// calls `on_copied`, for example to show that it was copied.
+    pub fn copy_on_select(mut self, on_copied: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.copy_on_select = Some(Rc::new(on_copied));
         self
     }
 
@@ -2580,6 +2601,7 @@ impl MarkdownElement {
                 }
             }
         });
+        let copy_on_select = self.copy_on_select.clone();
         self.on_mouse_event(window, cx, {
             let rendered_text = rendered_text.clone();
             move |markdown, event: &MouseUpEvent, phase, window, cx| {
@@ -2608,11 +2630,15 @@ impl MarkdownElement {
                     }
                 } else if markdown.selection.pending {
                     markdown.selection.pending = false;
+                    let text = rendered_text
+                        .text_for_range(markdown.selection.start..markdown.selection.end);
                     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                    cx.write_to_primary(ClipboardItem::new_string(text.clone()));
+                    if let Some(on_copied) = copy_on_select.as_ref()
+                        && markdown.selection.end > markdown.selection.start
                     {
-                        let text = rendered_text
-                            .text_for_range(markdown.selection.start..markdown.selection.end);
-                        cx.write_to_primary(ClipboardItem::new_string(text))
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        on_copied(window, cx);
                     }
                     cx.notify();
                 }

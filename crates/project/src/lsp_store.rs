@@ -9455,6 +9455,17 @@ impl LspStore {
     }
 
     pub fn symbols(&self, query: &str, cx: &mut Context<Self>) -> Task<Result<Vec<Symbol>>> {
+        self.symbols_within(query, None, cx)
+    }
+
+    /// Like `symbols`, but a local language server that takes longer than
+    /// `timeout` adds nothing, instead of holding back the others' answers.
+    pub fn symbols_within(
+        &self,
+        query: &str,
+        timeout: Option<Duration>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Vec<Symbol>>> {
         let language_registry = self.languages.clone();
 
         if let Some((upstream_client, project_id)) = self.upstream_client().as_ref() {
@@ -9484,9 +9495,11 @@ impl LspStore {
 
             let mut requests = Vec::new();
             let mut requested_servers = BTreeSet::new();
-            let request_timeout = ProjectSettings::get_global(cx)
-                .global_lsp_settings
-                .get_request_timeout();
+            let request_timeout = timeout.unwrap_or_else(|| {
+                ProjectSettings::get_global(cx)
+                    .global_lsp_settings
+                    .get_request_timeout()
+            });
 
             for (seed, state) in local.language_server_ids.iter() {
                 let Some(worktree_handle) = self

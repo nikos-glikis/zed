@@ -501,7 +501,8 @@ impl RenderOnce for ThreadItem {
                             |this| {
                                 this.when_some(self.project_name, |this, name| {
                                     this.child(
-                                        Label::new(name).size(LabelSize::Small).color(Color::Muted),
+                                        // Readable on a selected row too, where muted text fades.
+                                        Label::new(name).size(LabelSize::Small).alpha(0.85),
                                     )
                                 })
                                 .when(

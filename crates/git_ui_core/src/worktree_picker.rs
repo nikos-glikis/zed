@@ -2014,23 +2014,21 @@ impl PickerDelegate for WorktreePickerDelegate {
                             .await
                             {
                                 Ok(()) => {
-                                    let Ok(open_task) = multi_workspace.update_in(
+                                    // A workspace is a session: the checkout
+                                    // replaces the active session's folders.
+                                    let Ok((workspace, replace_task)) = multi_workspace.update_in(
                                         cx,
                                         |multi_workspace, window, cx| {
-                                            multi_workspace.find_or_create_local_workspace(
-                                                PathList::new(&paths),
-                                                None,
-                                                None,
-                                                OpenMode::Add,
-                                                None,
-                                                window,
-                                                cx,
-                                            )
+                                            let workspace = multi_workspace.workspace().clone();
+                                            let replace_task = workspace.update(cx, |workspace, cx| {
+                                                workspace.replace_folders(paths, window, cx)
+                                            });
+                                            (workspace, replace_task)
                                         },
                                     ) else {
                                         return;
                                     };
-                                    open_task.await
+                                    replace_task.await.map(|()| workspace)
                                 }
                                 Err(error) => Err(error),
                             };

@@ -214,6 +214,7 @@ pub struct AgentSettings {
     pub dock: DockPosition,
     pub flexible: bool,
     pub max_idle_retained_threads: usize,
+    pub copy_on_select: bool,
     pub threads_sidebar: ThreadsSidebarSettings,
     pub default_width: Pixels,
     pub default_height: Pixels,
@@ -241,6 +242,7 @@ pub struct AgentSettings {
     pub enable_feedback: bool,
     pub expand_edit_card: bool,
     pub expand_terminal_card: bool,
+    pub collapsed_command_lines: u32,
     pub terminal_init_command: Option<String>,
     pub thinking_display: ThinkingBlockDisplay,
     pub cancel_generation_on_terminal_stop: bool,
@@ -769,6 +771,7 @@ impl Settings for AgentSettings {
             button: agent.button.unwrap(),
             dock: agent.dock.unwrap(),
             max_idle_retained_threads: agent.max_idle_retained_threads.unwrap(),
+            copy_on_select: agent.copy_on_select.unwrap(),
             threads_sidebar: ThreadsSidebarSettings {
                 auto_open: threads_sidebar.auto_open.unwrap(),
                 position: threads_sidebar.position.unwrap(),
@@ -829,6 +832,7 @@ impl Settings for AgentSettings {
             enable_feedback: agent.enable_feedback.unwrap(),
             expand_edit_card: agent.expand_edit_card.unwrap(),
             expand_terminal_card: agent.expand_terminal_card.unwrap(),
+            collapsed_command_lines: agent.collapsed_command_lines.unwrap(),
             terminal_init_command: agent
                 .terminal_init_command
                 .filter(|command| !command.trim().is_empty()),
@@ -1312,7 +1316,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn test_max_idle_retained_threads_defaults_to_five_and_follows_user_settings(
+    fn test_max_idle_retained_threads_defaults_to_default_json_and_follows_user_settings(
         cx: &mut gpui::App,
     ) {
         let store = SettingsStore::test(cx);
@@ -1322,15 +1326,18 @@ mod tests {
 
         assert_eq!(
             AgentSettings::get_global(cx).max_idle_retained_threads,
-            5,
+            1000,
             "default.json supplies the retained thread limit"
         );
 
         for (content, expected) in [
             (r#"{ "agent": { "max_idle_retained_threads": 0 } }"#, 0),
             (r#"{ "agent": { "max_idle_retained_threads": 12 } }"#, 12),
-            (r#"{ "agent": { "max_idle_retained_threads": null } }"#, 5),
-            (r#"{ "agent": {} }"#, 5),
+            (
+                r#"{ "agent": { "max_idle_retained_threads": null } }"#,
+                1000,
+            ),
+            (r#"{ "agent": {} }"#, 1000),
         ] {
             SettingsStore::update_global(cx, |store, cx| {
                 store

@@ -1,6 +1,9 @@
 use crate::{
-    git_panel::GitStatusEntry, git_panel_settings::GitPanelSettings, git_status_icon,
-    staged_diff::StagedDiffHunkRenderer, unstaged_diff::UnstagedDiffHunkRenderer,
+    git_panel::{GitPanel, GitStatusEntry},
+    git_panel_settings::GitPanelSettings,
+    git_status_icon,
+    staged_diff::StagedDiffHunkRenderer,
+    unstaged_diff::UnstagedDiffHunkRenderer,
 };
 use anyhow::{Context as _, Result};
 use buffer_diff::DiffHunkSecondaryStatus;
@@ -31,6 +34,7 @@ use settings::{Settings, SettingsStore, StatusStyle};
 use std::{
     any::{Any, TypeId},
     ops::Range,
+    rc::Rc,
     sync::Arc,
 };
 use ui::{ContextMenu, DiffStat, Divider, PopoverMenu, Tooltip, prelude::*};
@@ -39,8 +43,8 @@ use util::{
     paths::{PathExt as _, PathStyle},
 };
 use workspace::{
-    Item, ItemHandle, ItemNavHistory, ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView,
-    Workspace,
+    Item, ItemHandle, ItemNavHistory, SaveIntent, ToolbarItemEvent, ToolbarItemLocation,
+    ToolbarItemView, Workspace,
     item::{ItemEvent, SaveOptions},
     notifications::{NotifyResultExt, NotifyTaskExt},
     searchable::SearchableItemHandle,
@@ -238,6 +242,16 @@ impl SoloDiffView {
             editor
         });
 
+        let view = cx.weak_entity();
+        let rhs_editor = editor.read(cx).rhs_editor().clone();
+        rhs_editor.update(cx, |editor, _| {
+            editor.set_changed_file_opener(Rc::new(move |path, direction, window, cx| {
+                if let Some(view) = view.upgrade() {
+                    Self::open_changed_file(view, path, direction, window, cx);
+                }
+            }))
+        });
+
         let mut previous_diff_view_style = EditorSettings::get_global(cx).diff_view_style;
         let settings_subscription =
             cx.observe_global_in::<SettingsStore>(window, move |this, window, cx| {
@@ -265,6 +279,71 @@ impl SoloDiffView {
             load_diff_base_task: None,
             _settings_subscription: settings_subscription,
         }
+    }
+
+    /// F7 went on to another changed file: its diff, with the same base, takes
+    /// this one's place (unless this file has unsaved edits), on its first
+    /// change, or its last going back.
+    fn open_changed_file(
+        this: Entity<Self>,
+        path: ProjectPath,
+        direction: Direction,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let view = this.read(cx);
+        let repository = view.repository.read(cx);
+        let Some(repo_path) = repository.project_path_to_repo_path(&path, cx) else {
+            return;
+        };
+        let Some(status) = repository.status_for_path(&repo_path) else {
+            return;
+        };
+        let entry = GitStatusEntry {
+            repo_path,
+            status: status.status,
+            staging: status.status.staging(),
+            diff_stat: status.diff_stat,
+        };
+        let keep_this_tab = view.loaded_diff_buffer.main_buffer.read(cx).is_dirty();
+        let pane = view
+            .workspace
+            .upgrade()
+            .and_then(|workspace| workspace.read(cx).pane_for(&this));
+        let (repository, diff_base, workspace) = (
+            view.repository.clone(),
+            view.diff_base.clone(),
+            view.workspace.clone(),
+        );
+        let open = Self::open_or_focus(entry, repository, diff_base, workspace.clone(), window, cx);
+        window
+            .spawn(cx, async move |cx| {
+                let view = open.await?;
+                // The git panel selects the file F7 went on to.
+                workspace.update_in(cx, |workspace, window, cx| {
+                    if let Some(git_panel) = workspace.panel::<GitPanel>(cx) {
+                        git_panel.update(cx, |git_panel, cx| {
+                            git_panel.select_entry_by_path(path, window, cx)
+                        });
+                    }
+                })?;
+                if !keep_this_tab
+                    && view != this
+                    && let Some(pane) = pane
+                {
+                    pane.update_in(cx, |pane, window, cx| {
+                        pane.close_item_by_id(this.entity_id(), SaveIntent::Skip, window, cx)
+                            .detach_and_log_err(cx)
+                    })?;
+                }
+                view.update_in(cx, |view, window, cx| {
+                    let editor = view.editor.read(cx).rhs_editor().clone();
+                    editor.update(cx, |editor, cx| {
+                        editor.select_edge_hunk(direction, window, cx)
+                    })
+                })
+            })
+            .detach_and_log_err(cx);
     }
 
     fn build_multibuffer(

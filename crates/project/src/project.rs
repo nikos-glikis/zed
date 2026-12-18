@@ -4659,8 +4659,20 @@ impl Project {
     }
 
     pub fn symbols(&self, query: &str, cx: &mut Context<Self>) -> Task<Result<Vec<Symbol>>> {
-        self.lsp_store
-            .update(cx, |lsp_store, cx| lsp_store.symbols(query, cx))
+        self.symbols_within(query, None, cx)
+    }
+
+    /// Like `symbols`, but a local language server that takes longer than
+    /// `timeout` adds nothing, instead of holding back the others' answers.
+    pub fn symbols_within(
+        &self,
+        query: &str,
+        timeout: Option<Duration>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Vec<Symbol>>> {
+        self.lsp_store.update(cx, |lsp_store, cx| {
+            lsp_store.symbols_within(query, timeout, cx)
+        })
     }
 
     pub fn open_buffer_for_symbol(

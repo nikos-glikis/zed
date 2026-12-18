@@ -1,6 +1,6 @@
 use crate::{
-    ItemHandle, MultiWorkspace, Pane, SidebarSide, ToggleWorkspaceSidebar,
-    sidebar_side_context_menu,
+    ItemHandle, MultiWorkspace, Pane, SidebarSide, ToggleEditorArea, ToggleWorkspaceSidebar,
+    Workspace, sidebar_side_context_menu,
 };
 use gpui::{
     Anchor, AnyView, App, Context, Decorations, Entity, FocusHandle, Focusable, IntoElement,
@@ -450,5 +450,55 @@ impl<T: StatusItemView> StatusItemViewHandle for Entity<T> {
 impl From<&dyn StatusItemViewHandle> for AnyView {
     fn from(val: &dyn StatusItemViewHandle) -> Self {
         val.to_any()
+    }
+}
+
+/// Shows or hides the editor area; lit while it is shown, like the panel buttons.
+pub struct EditorAreaButton {
+    workspace: WeakEntity<Workspace>,
+    _observe_workspace: Subscription,
+}
+
+impl EditorAreaButton {
+    pub fn new(workspace: Entity<Workspace>, cx: &mut Context<Self>) -> Self {
+        Self {
+            _observe_workspace: cx.observe(&workspace, |_, _, cx| cx.notify()),
+            workspace: workspace.downgrade(),
+        }
+    }
+}
+
+impl Render for EditorAreaButton {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let shown = self
+            .workspace
+            .upgrade()
+            .is_some_and(|workspace| !workspace.read(cx).is_editor_area_hidden());
+        let workspace = self.workspace.clone();
+        IconButton::new("toggle-editor-area", IconName::FileCode)
+            .icon_size(IconSize::Small)
+            .toggle_state(shown)
+            .tooltip(|_window, cx| Tooltip::for_action("Toggle Editor Area", &ToggleEditorArea, cx))
+            .on_click(move |_, window, cx| {
+                workspace
+                    .update(cx, |workspace, cx| {
+                        workspace.toggle_editor_area(&ToggleEditorArea, window, cx)
+                    })
+                    .ok();
+            })
+    }
+}
+
+impl StatusItemView for EditorAreaButton {
+    fn set_active_pane_item(
+        &mut self,
+        _active_pane_item: Option<&dyn ItemHandle>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+    }
+
+    fn hide_setting(&self, _: &App) -> Option<HideStatusItem> {
+        None
     }
 }

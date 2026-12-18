@@ -966,16 +966,213 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.go_to_hunk_or_changed_file(Direction::Next, window, cx);
+    }
+
+    /// Moves to the next or previous change. In a file tab, once there are no more
+    /// changes in that direction, the first press names the next changed file of the
+    /// repository and a second press opens it in place of this tab.
+    fn go_to_hunk_or_changed_file(
+        &mut self,
+        direction: Direction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let snapshot = self.snapshot(window, cx);
-        let selection = self.selections.newest::<Point>(&self.display_snapshot(cx));
-        self.go_to_hunk_before_or_after_position(
-            &snapshot,
-            selection.head(),
-            Direction::Next,
-            true,
-            window,
-            cx,
+        let head = self
+            .selections
+            .newest::<Point>(&snapshot.display_snapshot)
+            .head();
+        let changed_file = if self.mode.is_full() {
+            self.changed_file_in_direction(direction, cx)
+        } else {
+            None
+        };
+        let Some(changed_file) = changed_file else {
+            self.go_to_hunk_before_or_after_position(&snapshot, head, direction, true, window, cx);
+            return;
+        };
+        let has_hunk = match direction {
+            Direction::Next => self.hunk_after_position(&snapshot, head, false).is_some(),
+            Direction::Prev => self.hunk_before_position(&snapshot, head, false).is_some(),
+        };
+        if has_hunk {
+            self.changed_file_offer = None;
+            self.go_to_hunk_before_or_after_position(&snapshot, head, direction, false, window, cx);
+            return;
+        }
+
+        struct ChangedFileOffer;
+        let toast_id = NotificationId::unique::<ChangedFileOffer>();
+        let Some(workspace) = self.workspace() else {
+            return;
+        };
+        if self.changed_file_offer != Some((direction, head)) {
+            self.changed_file_offer = Some((direction, head));
+            let (edge, action): (_, &dyn Action) = match direction {
+                Direction::Next => ("Last", &GoToHunk),
+                Direction::Prev => ("First", &GoToPreviousHunk),
+            };
+            let key = window
+                .highest_precedence_binding_for_action_in(action, &self.focus_handle)
+                .map(|binding| ui::text_for_keybinding_keystrokes(binding.keystrokes(), cx));
+            let path_style = workspace.read(cx).project().read(cx).path_style(cx);
+            let message = format!(
+                "{edge} change in this file. Press {} again for {}",
+                key.unwrap_or_else(|| "it".into()),
+                changed_file.path.display(path_style)
+            );
+            workspace.update(cx, |workspace, cx| {
+                workspace.show_toast(Toast::new(toast_id, message).autohide(), cx)
+            });
+            return;
+        }
+
+        self.changed_file_offer = None;
+        workspace.update(cx, |workspace, cx| workspace.dismiss_toast(&toast_id, cx));
+        if let Some(opener) = self.changed_file_opener.clone() {
+            // It replaces the view holding this editor: not while it's updated.
+            window.defer(cx, move |window, cx| {
+                opener(changed_file, direction, window, cx)
+            });
+            return;
+        }
+        let this = cx.entity();
+        let keep_this_tab = self.buffer.read(cx).is_dirty(cx);
+        let (open, pane) = workspace.update(cx, |workspace, cx| {
+            let pane = workspace.pane_for(&this);
+            let open = workspace.open_path(
+                changed_file,
+                pane.as_ref().map(|pane| pane.downgrade()),
+                true,
+                window,
+                cx,
+            );
+            (open, pane)
+        });
+        cx.spawn_in(window, async move |_, cx| {
+            let item = open.await?;
+            if !keep_this_tab
+                && item.item_id() != this.entity_id()
+                && let Some(pane) = pane
+            {
+                pane.update_in(cx, |pane, window, cx| {
+                    pane.close_item_by_id(this.entity_id(), workspace::SaveIntent::Skip, window, cx)
+                        .detach_and_log_err(cx)
+                })?;
+            }
+            let Some(editor) = item.downcast::<Editor>() else {
+                return Ok(());
+            };
+            let load_diff = editor.read_with(cx, |editor, _| editor.load_diff_task.clone());
+            if let Some(load_diff) = load_diff {
+                load_diff.await;
+            }
+            editor.update_in(cx, |editor, window, cx| {
+                editor.select_edge_hunk(direction, window, cx)
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// Opens the changed file that next/previous hunk goes on to with `opener`
+    /// instead of in a plain editor.
+    pub fn set_changed_file_opener(&mut self, opener: ChangedFileOpener) {
+        self.changed_file_opener = Some(opener);
+    }
+
+    /// Moves to the first change (going forward) or the last (going back).
+    pub fn select_edge_hunk(
+        &mut self,
+        direction: Direction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let snapshot = self.snapshot(window, cx);
+        let buffer = snapshot.buffer_snapshot();
+        let row = match direction {
+            Direction::Next => buffer
+                .diff_hunks_in_range(Point::zero()..buffer.max_point())
+                .next()
+                .map(|hunk| hunk.row_range.start),
+            Direction::Prev => buffer.diff_hunk_before(Point::MAX),
+        };
+        if let Some(row) = row {
+            let destination = Point::new(row.0, 0);
+            self.change_selections(
+                SelectionEffects::scroll(Autoscroll::center()),
+                window,
+                cx,
+                |selections| selections.select_ranges([destination..destination]),
+            );
+        }
+    }
+
+    /// The changed file after (or before) this one, in the git panel's order
+    /// ([`ChangedFileOrder`]; without it conflicts, then tracked files, then
+    /// untracked ones, each by path). Deleted files are skipped. Returns None
+    /// when this tab is not a repository file or no other file has changes.
+    fn changed_file_in_direction(&self, direction: Direction, cx: &App) -> Option<ProjectPath> {
+        let multibuffer = self.buffer.read(cx);
+        let buffer = match multibuffer.as_singleton() {
+            Some(buffer) => buffer,
+            // The file diff shows one file, in excerpts.
+            None if self.changed_file_opener.is_some() => {
+                let mut buffers = multibuffer.all_buffers_iter();
+                let buffer = buffers.next()?;
+                if buffers.next().is_some() {
+                    return None;
+                }
+                buffer
+            }
+            None => return None,
+        };
+        let project = self.project.as_ref()?.read(cx);
+        let (repository, current) = project
+            .git_store()
+            .read(cx)
+            .repository_and_path_for_buffer_id(buffer.read(cx).remote_id(), cx)?;
+        let repository = repository.read(cx);
+        let order = cx.try_global::<ChangedFileOrder>().map(|order| order.0);
+        let key = |repo_path: &RepoPath, status: FileStatus| match order {
+            Some(order) => order(repository, repo_path, status, cx),
+            None => {
+                let group = if status.is_conflicted() {
+                    0
+                } else if status.is_created() {
+                    2
+                } else {
+                    1
+                };
+                PathKey::with_sort_prefix(group, repo_path.as_ref().clone())
+            }
+        };
+        let mut changed = repository
+            .cached_status()
+            .filter(|entry| !entry.status.is_deleted())
+            .map(|entry| (key(&entry.repo_path, entry.status), entry.repo_path))
+            .collect::<Vec<_>>();
+        changed.sort();
+        let current_status = repository.status_for_path(&current).map_or(
+            FileStatus::worktree(::git::status::StatusCode::Modified),
+            |entry| entry.status,
         );
+        let current = (key(&current, current_status), current);
+        let target = match direction {
+            Direction::Next => changed
+                .iter()
+                .find(|entry| **entry > current)
+                .or(changed.first()),
+            Direction::Prev => changed
+                .iter()
+                .rev()
+                .find(|entry| **entry < current)
+                .or(changed.last()),
+        }?;
+        if *target == current {
+            return None;
+        }
+        repository.repo_path_to_project_path(&target.1, cx)
     }
 
     pub(super) fn collapse_all_diff_hunks(
@@ -2046,16 +2243,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let snapshot = self.snapshot(window, cx);
-        let selection = self.selections.newest::<Point>(&snapshot.display_snapshot);
-        self.go_to_hunk_before_or_after_position(
-            &snapshot,
-            selection.head(),
-            Direction::Prev,
-            true,
-            window,
-            cx,
-        );
+        self.go_to_hunk_or_changed_file(Direction::Prev, window, cx);
     }
 
     /// Calculates the appropriate block height for the diff review overlay.

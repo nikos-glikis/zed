@@ -1,3 +1,4 @@
+pub mod backup;
 pub mod kvp;
 pub mod query;
 

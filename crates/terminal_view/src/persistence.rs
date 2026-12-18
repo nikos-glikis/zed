@@ -43,18 +43,43 @@ fn build_serialized_pane_group(
             members,
             flexes,
             bounding_boxes: _,
-        }) => SerializedPaneGroup::Group {
-            axis: SerializedAxis(*axis),
-            children: members
-                .iter()
-                .map(|member| build_serialized_pane_group(member, active_pane, cx))
-                .collect::<Vec<_>>(),
-            flexes: Some(flexes.lock().clone()),
-        },
+        }) => {
+            // A split pane holding only terminals that their owner restores
+            // would come back as a blank pane, which gets a new shell.
+            let flexes = flexes.lock().clone();
+            let mut children = Vec::new();
+            let mut kept_flexes = Vec::new();
+            for (member, flex) in members.iter().zip(flexes) {
+                if let Member::Pane(pane) = member
+                    && holds_only_owner_saved_terminals(pane, cx)
+                {
+                    continue;
+                }
+                children.push(build_serialized_pane_group(member, active_pane, cx));
+                kept_flexes.push(flex);
+            }
+            if children.len() == 1 {
+                return children.remove(0);
+            }
+            SerializedPaneGroup::Group {
+                axis: SerializedAxis(*axis),
+                children,
+                flexes: Some(kept_flexes),
+            }
+        }
         Member::Pane(pane_handle) => {
             SerializedPaneGroup::Pane(serialize_pane(pane_handle, pane_handle == active_pane, cx))
         }
     }
+}
+
+fn holds_only_owner_saved_terminals(pane: &Entity<Pane>, cx: &App) -> bool {
+    let pane = pane.read(cx);
+    pane.items_len() > 0
+        && pane.items().all(|item| {
+            item.act_as::<TerminalView>(cx)
+                .is_some_and(|terminal_view| terminal_view.read(cx).saved_by_owner())
+        })
 }
 
 fn serialize_pane(pane: &Entity<Pane>, active: bool, cx: &mut App) -> SerializedPane {
@@ -63,8 +88,9 @@ fn serialize_pane(pane: &Entity<Pane>, active: bool, cx: &mut App) -> Serialized
     let children = pane
         .items()
         .filter_map(|item| {
-            let terminal_view = item.act_as::<TerminalView>(cx)?;
-            if terminal_view.read(cx).terminal().read(cx).task().is_some() {
+            let terminal_view = item.act_as::<TerminalView>(cx)?.read(cx);
+            if terminal_view.terminal().read(cx).task().is_some() || terminal_view.saved_by_owner()
+            {
                 None
             } else {
                 let id = item.item_id().as_u64();
@@ -354,6 +380,17 @@ pub(crate) enum SerializedItems {
     // The data stored before terminal splits were introduced.
     NoSplits(Vec<u64>),
     WithSplits(SerializedPaneGroup),
+}
+
+impl SerializedItems {
+    /// Whether the panel had no terminals when it was saved.
+    pub(crate) fn is_empty(&self) -> bool {
+        match self {
+            Self::NoSplits(item_ids) => item_ids.is_empty(),
+            Self::WithSplits(SerializedPaneGroup::Pane(pane)) => pane.children.is_empty(),
+            Self::WithSplits(SerializedPaneGroup::Group { .. }) => false,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]

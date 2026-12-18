@@ -1,6 +1,7 @@
 mod agent_configuration;
 pub mod agent_connection_store;
 mod agent_diff;
+pub mod agent_order;
 mod agent_panel;
 mod agent_registry_ui;
 mod buffer_codegen;
@@ -22,7 +23,7 @@ mod model_search;
 mod model_selector;
 mod model_selector_popover;
 mod profile_selector;
-mod system_notifications;
+pub mod system_notifications;
 mod terminal_codegen;
 mod terminal_inline_assistant;
 pub mod terminal_thread_metadata_store;
@@ -73,13 +74,15 @@ use workspace::Workspace;
 use crate::agent_configuration::ManageProfilesModal;
 pub use crate::agent_connection_store::{ActiveAcpConnection, AgentConnectionStore};
 pub use crate::agent_panel::{
-    AgentPanel, AgentPanelEvent, AgentPanelTerminalInfo, TerminalId, ThreadTitleRegenerationResult,
+    AgentPanel, AgentPanelEvent, AgentPanelTerminalInfo, SessionTerminalsButton, TerminalId,
+    ThreadTitleRegenerationResult,
 };
 use crate::agent_registry_ui::AgentRegistryPage;
 pub use crate::inline_assistant::InlineAssistant;
 pub use crate::message_editor::MessageEditorEvent;
 pub use crate::thread_metadata_store::ThreadId;
 pub use agent_diff::{AgentDiffPane, AgentDiffToolbar};
+pub use agent_servers::agent_logo;
 pub use conversation_view::open_markdown_in_workspace;
 pub use conversation_view::{ConversationView, StateChange};
 pub use external_source_prompt::ExternalSourcePrompt;
@@ -186,6 +189,50 @@ pub(crate) fn project_path_for_file_link(
     }
 }
 
+/// Opens a linked path in the system's default app instead of Zed when Zed
+/// can't show it: a folder outside the project, or a file that isn't text (a
+/// PDF, spreadsheet, archive…; images still open in Zed's image viewer).
+/// Returns whether it did.
+pub(crate) fn open_in_system_app(project: &Project, abs_path: &Path, cx: &App) -> bool {
+    let outside_zed = opens_in_system_app(project, abs_path, cx);
+    if outside_zed {
+        cx.open_with_system(abs_path);
+    }
+    outside_zed
+}
+
+/// Whether [`open_in_system_app`] hands `abs_path` to the system. Only for
+/// local projects.
+fn opens_in_system_app(project: &Project, abs_path: &Path, cx: &App) -> bool {
+    if !project.is_local() {
+        return false;
+    }
+    let Ok(metadata) = std::fs::metadata(abs_path) else {
+        return false;
+    };
+    if metadata.is_dir() {
+        return project.find_project_path(abs_path, cx).is_none();
+    }
+    let is_image = abs_path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_lowercase)
+        .is_some_and(|extension| {
+            gpui::Img::extensions().contains(&extension.as_str()) && extension != "svg"
+        });
+    if is_image {
+        return false;
+    }
+    let mut head = Vec::new();
+    let read = std::fs::File::open(abs_path).and_then(|file| {
+        std::io::Read::read_to_end(&mut std::io::Read::take(file, 8000), &mut head)
+    });
+    read.is_ok()
+        && (head.contains(&0)
+            // A character cut off at the end of the sample is still text.
+            || std::str::from_utf8(&head).is_err_and(|error| error.error_len().is_some()))
+}
+
 /// Opens `abs_path` in the workspace, moving the cursor to `point` when one
 /// is given. Paths outside every worktree are only opened when a file exists
 /// there, so broken agent links don't create empty buffers.
@@ -196,6 +243,9 @@ pub(crate) fn open_abs_path_at_point(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
+    if open_in_system_app(workspace.project().read(cx), &abs_path, cx) {
+        return;
+    }
     let project_path = workspace.project().read_with(cx, |project, cx| {
         project_path_for_file_link(project, &abs_path, cx)
     });
@@ -292,6 +342,8 @@ actions!(
     [
         /// Toggles the menu to create new agent threads.
         ToggleNewThreadMenu,
+        /// Exits the active thread: stops it and closes it, keeping it in History.
+        ExitThread,
         /// Toggles the options menu for agent settings and preferences.
         ToggleOptionsMenu,
         /// Toggles the profile or mode selector for switching between agent profiles.
@@ -399,6 +451,9 @@ actions!(
         ImportThreadsFromOtherChannels,
         /// Starts a new terminal thread.
         NewTerminalThread,
+        /// Shows or hides the terminals under the agent session in the agent
+        /// panel, opening one when it has none.
+        ToggleSessionTerminals,
     ]
 );
 
@@ -653,6 +708,7 @@ pub fn init(
 ) {
     agent::ThreadStore::init_global(cx);
     prompt_store::init(cx);
+    agent_order::init(cx);
 
     cx.set_global(agent_skills::SkillsUpdatedHook(std::rc::Rc::new(|cx| {
         let workspaces: Vec<_> = workspace::AppState::global(cx)
@@ -1197,6 +1253,7 @@ mod tests {
             enable_feedback: false,
             expand_edit_card: true,
             expand_terminal_card: true,
+            collapsed_command_lines: 3,
             terminal_init_command: None,
             cancel_generation_on_terminal_stop: true,
             use_modifier_to_send: true,
@@ -1207,6 +1264,7 @@ mod tests {
             show_merge_conflict_indicator: true,
             auto_generate_thread_titles: true,
             max_idle_retained_threads: 5,
+            copy_on_select: false,
             threads_sidebar: agent_settings::ThreadsSidebarSettings {
                 auto_open: true,
                 default_width: px(300.),

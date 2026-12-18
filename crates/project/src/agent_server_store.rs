@@ -172,6 +172,19 @@ pub trait ExternalAgentServer {
         extra_args: Vec<String>,
         extra_env: HashMap<String, String>,
         cx: &mut AsyncApp,
+    ) -> Task<Result<ResolvedAgentServerCommand>> {
+        self.get_command_in(extra_args, extra_env, None, cx)
+    }
+
+    /// The command to start the agent with the environment of a shell in
+    /// `directory` (the folder of the thread it serves), or in the project's
+    /// first folder.
+    fn get_command_in(
+        &mut self,
+        extra_args: Vec<String>,
+        extra_env: HashMap<String, String>,
+        directory: Option<Arc<Path>>,
+        cx: &mut AsyncApp,
     ) -> Task<Result<ResolvedAgentServerCommand>>;
 
     fn version(&self) -> Option<&SharedString> {
@@ -911,10 +924,11 @@ impl ExternalAgentServer for RemoteExternalAgentServer {
         self.loading_status_tx = Some(tx);
     }
 
-    fn get_command(
+    fn get_command_in(
         &mut self,
         extra_args: Vec<String>,
         extra_env: HashMap<String, String>,
+        _directory: Option<Arc<Path>>,
         cx: &mut AsyncApp,
     ) -> Task<Result<ResolvedAgentServerCommand>> {
         let project_id = self.project_id;
@@ -1421,10 +1435,11 @@ impl ExternalAgentServer for LocalRegistryArchiveAgent {
         self.loading_status_tx = Some(tx);
     }
 
-    fn get_command(
+    fn get_command_in(
         &mut self,
         extra_args: Vec<String>,
         extra_env: HashMap<String, String>,
+        directory: Option<Arc<Path>>,
         cx: &mut AsyncApp,
     ) -> Task<Result<ResolvedAgentServerCommand>> {
         let fs = self.fs.clone();
@@ -1440,7 +1455,7 @@ impl ExternalAgentServer for LocalRegistryArchiveAgent {
         cx.spawn(async move |cx| {
             let mut env = project_environment
                 .update(cx, |project_environment, cx| {
-                    project_environment.default_environment(cx)
+                    project_environment.agent_environment(directory, cx)
                 })?
                 .await
                 .unwrap_or_default();
@@ -1617,10 +1632,11 @@ impl ExternalAgentServer for LocalRegistryNpxAgent {
         self.new_version_available_tx = Some(tx);
     }
 
-    fn get_command(
+    fn get_command_in(
         &mut self,
         extra_args: Vec<String>,
         extra_env: HashMap<String, String>,
+        directory: Option<Arc<Path>>,
         cx: &mut AsyncApp,
     ) -> Task<Result<ResolvedAgentServerCommand>> {
         let fs = self.fs.clone();
@@ -1635,7 +1651,7 @@ impl ExternalAgentServer for LocalRegistryNpxAgent {
         cx.spawn(async move |cx| {
             let mut env = project_environment
                 .update(cx, |project_environment, cx| {
-                    project_environment.default_environment(cx)
+                    project_environment.agent_environment(directory, cx)
                 })?
                 .await
                 .unwrap_or_default();
@@ -1819,10 +1835,11 @@ struct LocalCustomAgent {
 }
 
 impl ExternalAgentServer for LocalCustomAgent {
-    fn get_command(
+    fn get_command_in(
         &mut self,
         extra_args: Vec<String>,
         extra_env: HashMap<String, String>,
+        directory: Option<Arc<Path>>,
         cx: &mut AsyncApp,
     ) -> Task<Result<ResolvedAgentServerCommand>> {
         let mut command = self.command.clone();
@@ -1830,7 +1847,7 @@ impl ExternalAgentServer for LocalCustomAgent {
         cx.spawn(async move |cx| {
             let mut env = project_environment
                 .update(cx, |project_environment, cx| {
-                    project_environment.default_environment(cx)
+                    project_environment.agent_environment(directory, cx)
                 })?
                 .await
                 .unwrap_or_default();

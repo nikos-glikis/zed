@@ -313,7 +313,15 @@ impl ThreadsArchiveView {
                             .and_then(|name| name.to_str())
                             .is_some_and(|name| fuzzy_match_positions(&query, name).is_some())
                     });
-                    if !worktree_matched {
+                    // Or the agent, such as `claude-work`, or its own conversation
+                    // ID, as in `codex resume <id>` or `claude --resume <id>`.
+                    let query = query.trim();
+                    let agent_matched = session.agent_id.0.to_lowercase().contains(query);
+                    let session_id_matched = session
+                        .session_id
+                        .as_ref()
+                        .is_some_and(|id| id.0.to_lowercase().contains(query));
+                    if !worktree_matched && !agent_matched && !session_id_matched {
                         continue;
                     }
                     Vec::new()
@@ -634,7 +642,7 @@ impl ThreadsArchiveView {
                 let icon = if thread.agent_id.as_ref() == agent::ZED_AGENT_ID.as_ref() {
                     IconName::ZedAgent
                 } else {
-                    IconName::Sparkle
+                    agent_servers::agent_logo(&thread.agent_id, cx).unwrap_or(IconName::Sparkle)
                 };
 
                 let is_restoring = self.restoring.contains(&thread.thread_id);
@@ -669,7 +677,15 @@ impl ThreadsArchiveView {
                     .when_some(icon_from_external_svg, |this, svg| {
                         this.custom_icon_from_external_svg(svg)
                     })
-                    .timestamp(timestamp)
+                    // The agent (`claude-work`, `codex-personal`, …) before the age;
+                    // the icon tells only the kind of agent.
+                    .timestamp(
+                        if thread.agent_id.as_ref() == agent::ZED_AGENT_ID.as_ref() {
+                            timestamp
+                        } else {
+                            format!("{} · {timestamp}", thread.agent_id.0)
+                        },
+                    )
                     .highlight_positions(highlight_positions.clone())
                     .project_paths(thread.folder_paths().paths_owned())
                     .worktrees(worktrees)

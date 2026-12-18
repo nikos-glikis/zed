@@ -16,7 +16,7 @@ use agent_client_protocol::v2::schema as acp_v2;
 use anyhow::Result;
 use gpui::{App, AppContext, Entity, Task};
 use settings::{AgentConfigOptionValue, SettingsStore};
-use std::{any::Any, rc::Rc, sync::Arc};
+use std::{any::Any, path::Path, rc::Rc, sync::Arc};
 
 #[cfg(any(test, feature = "test-support"))]
 pub use acp::test_support::{
@@ -32,6 +32,9 @@ pub struct AgentServerDelegate {
     store: Entity<AgentServerStore>,
     new_version_available: Option<watch::Sender<Option<String>>>,
     loading_status: Option<watch::Sender<Option<String>>>,
+    /// The folder whose shell environment the agent gets: the thread's own
+    /// folder. None: the project's first folder.
+    environment_dir: Option<Arc<Path>>,
 }
 
 impl AgentServerDelegate {
@@ -44,8 +47,49 @@ impl AgentServerDelegate {
             store,
             new_version_available: new_version_tx,
             loading_status: loading_status_tx,
+            environment_dir: None,
         }
     }
+
+    pub fn with_environment_dir(mut self, environment_dir: Option<Arc<Path>>) -> Self {
+        self.environment_dir = environment_dir;
+        self
+    }
+}
+
+/// The logo of a known agent CLI named in `text`, such as a launcher (`claude`,
+/// `my-codex-wrapper`), a command line or an environment variable (`CODEX_HOME`).
+pub fn known_agent_logo(text: &str) -> Option<ui::IconName> {
+    let text = text.to_lowercase();
+    // OpenCode first: its settings can name Claude (`OPENCODE_DISABLE_CLAUDE_CODE_SKILLS`).
+    [
+        ("opencode", ui::IconName::AiOpenCode),
+        ("claude", ui::IconName::AiClaude),
+        ("codex", ui::IconName::AiOpenAi),
+        ("gemini", ui::IconName::AiGemini),
+    ]
+    .into_iter()
+    .find_map(|(name, logo)| text.contains(name).then_some(logo))
+}
+
+/// The logo of the agent CLI a configured agent server runs: from the command and
+/// arguments it starts, then its environment variable names, then its name.
+pub fn agent_logo(id: &AgentId, cx: &App) -> Option<ui::IconName> {
+    use project::agent_server_store::{AllAgentServersSettings, CustomAgentServerSettings};
+    use settings::Settings as _;
+    let settings = AllAgentServersSettings::get_global(cx).get(id.0.as_ref());
+    let (command, env) = match settings {
+        Some(CustomAgentServerSettings::Custom { command, .. }) => (
+            Some(command.path.to_string_lossy().into_owned() + " " + &command.args.join(" ")),
+            command.env.as_ref(),
+        ),
+        Some(CustomAgentServerSettings::Registry { env, .. }) => (None, Some(env)),
+        _ => (None, None),
+    };
+    command
+        .and_then(|command| known_agent_logo(&command))
+        .or_else(|| env.and_then(|env| env.keys().find_map(|key| known_agent_logo(key))))
+        .or_else(|| known_agent_logo(&id.0))
 }
 
 pub trait AgentServer: Send {
@@ -133,4 +177,23 @@ pub fn load_proxy_env(cx: &mut App) -> HashMap<String, String> {
     }
 
     env
+}
+
+#[cfg(test)]
+mod logo_tests {
+    use super::known_agent_logo;
+    use ui::IconName;
+
+    #[test]
+    fn test_known_agent_logo() {
+        assert_eq!(known_agent_logo("claude-work"), Some(IconName::AiClaude));
+        assert_eq!(known_agent_logo("/usr/bin/codex-acp"), Some(IconName::AiOpenAi));
+        assert_eq!(known_agent_logo("CODEX_HOME"), Some(IconName::AiOpenAi));
+        assert_eq!(
+            known_agent_logo("OPENCODE_DISABLE_CLAUDE_CODE_SKILLS"),
+            Some(IconName::AiOpenCode)
+        );
+        assert_eq!(known_agent_logo("gemini --acp"), Some(IconName::AiGemini));
+        assert_eq!(known_agent_logo("my-agent"), None);
+    }
 }

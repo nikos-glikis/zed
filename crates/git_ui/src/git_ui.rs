@@ -68,6 +68,9 @@ pub use conflict_view::MergeConflictIndicator;
 
 pub fn init(cx: &mut App) {
     editor::set_blame_renderer(blame_ui::GitBlameRenderer, cx);
+    cx.set_global(editor::ChangedFileOrder(
+        diff_multibuffer::project_diff_path_key,
+    ));
     commit_view::init(cx);
     git_graph::init(cx);
 
