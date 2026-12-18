@@ -1,4 +1,43 @@
-# Zed
+# Zed with Spaces (fork)
+
+This is an unofficial fork of [Zed](https://github.com/zed-industries/zed), not affiliated with Zed Industries. It is for working with several AI coding agents at once: Claude Code, Codex, OpenCode or Zed's own agent, in the agent panel or as CLIs in terminals.
+
+- **Branch:** [`session-bar`](https://github.com/nikos-glikis/zed/tree/session-bar)
+- **Based on:** Zed [`v1.32.0`](https://github.com/nikos-glikis/zed/tree/v1.32.0) (stable)
+- **What differs from stock Zed:** [the list of changes](fork/2026-12-15-changes-from-stock-zed.md), or [the full diff against v1.32.0](https://github.com/nikos-glikis/zed/compare/v1.32.0...session-bar)
+
+## What it changes
+
+- **Spaces instead of projects.** A space keeps its own folder, open files, terminals and agent sessions. Several spaces can use the same folder. Changing folder keeps the space.
+- **A space bar replaces the threads sidebar.** It lists your spaces, with labels, and under each one its agent sessions and terminals. CLI agents (`claude`, `codex`, `opencode`) running in any terminal are tracked too.
+- **Agent status at a glance:** working, waiting for you, failed, or finished while you were elsewhere, with a desktop notification.
+- **Everything comes back after a restart:** every space, its agent sessions, and the terminal agents' resume command, typed at the prompt.
+- Plus many smaller agent panel changes: file, class and function names in agent messages are links; tool calls fold into groups; fork and rename agent sessions; back and forward also go through the agent panel.
+
+The full list is in [`fork/2026-12-15-changes-from-stock-zed.md`](fork/2026-12-15-changes-from-stock-zed.md). The design and implementation notes are in [`fork/2026-12-13-session-bar-requirements.md`](fork/2026-12-13-session-bar-requirements.md).
+
+## Build and run
+
+Follow Zed's own build guide for your platform ([Linux](./docs/src/development/linux.md), [macOS](./docs/src/development/macos.md), [Windows](./docs/src/development/windows.md)). On Linux:
+
+```sh
+git clone -b session-bar https://github.com/nikos-glikis/zed.git && cd zed
+script/linux            # installs the system libraries the build needs
+cargo build --release -p zed
+target/release/zed
+```
+
+## Before you switch
+
+- **It uses the same data as stock Zed** (on Linux `~/.local/share/zed`): your settings, keymap and history carry over. Back that folder up first.
+- **Don't go back and forth with stock Zed.** Stock Zed doesn't know spaces and saves its own sidebar over them. The fork copies Zed's databases, settings and keymap to `~/.local/share/zed/backups/` at each start and daily; see `RESTORE.txt` in a backup.
+- **It doesn't update itself.** Stock Zed's updater would install stock Zed over it. To update, pull the branch and build again.
+
+---
+
+The rest of this file is Zed's own README.
+
+# Zed (upstream README)
 
 [![Zed](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zed-industries/zed/main/assets/badge/v0.json)](https://zed.dev)
 [![CI](https://github.com/zed-industries/zed/actions/workflows/run_tests.yml/badge.svg)](https://github.com/zed-industries/zed/actions/workflows/run_tests.yml)
