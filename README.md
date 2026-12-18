@@ -1,3 +1,7 @@
+> **This is a fork.** Its work is on the [`session-bar`](https://github.com/nikos-glikis/zed/tree/session-bar) branch: Zed v1.32.0 with spaces and a session bar for working with several AI coding agents at once.
+> What it changes from stock Zed: [the list of changes](https://github.com/nikos-glikis/zed/blob/session-bar/fork/2026-12-15-changes-from-stock-zed.md), or [the full diff against v1.32.0](https://github.com/nikos-glikis/zed/compare/v1.32.0...session-bar).
+> `main` is an unchanged copy of upstream Zed.
+
 # Zed
 
 [![Zed](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zed-industries/zed/main/assets/badge/v0.json)](https://zed.dev)
