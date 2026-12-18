@@ -4292,6 +4292,67 @@ mod tests {
         );
     }
 
+    /// Local workspaces are spaces, identified by their ID: several can
+    /// share folders, and saving one keeps the others on the same folders.
+    #[gpui::test]
+    async fn test_spaces_on_the_same_folders_are_all_kept() {
+        let db = WorkspaceDb::open_test_db("test_spaces_on_the_same_folders_are_all_kept").await;
+        let mut first = default_workspace(&["/work"], &Default::default());
+        first.id = WorkspaceId(10);
+        let mut second = first.clone();
+        second.id = WorkspaceId(11);
+        db.save_workspace(first.clone()).await;
+        db.save_workspace(second.clone()).await;
+        db.save_workspace(first.clone()).await;
+
+        for id in [first.id, second.id] {
+            let count = db
+                .select_row_bound::<WorkspaceId, i64>(
+                    "SELECT COUNT(*) FROM workspaces WHERE workspace_id = ?",
+                )
+                .unwrap()(id)
+            .unwrap();
+            assert_eq!(count, Some(1), "space {id:?} is kept");
+        }
+    }
+
+    /// Saving a workspace in a session marks that session as the one the
+    /// next start restores, in the same write; a start that saves nothing
+    /// (closed or crashed while starting) leaves the previous mark.
+    #[gpui::test]
+    async fn test_saving_a_workspace_marks_its_session_to_restore() {
+        let db = WorkspaceDb::open_test_db("test_saving_a_workspace_marks_its_session").await;
+        // The key-value table lives in the same database in Zed.
+        db.write(|conn| {
+            conn.exec("CREATE TABLE kv_store(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+                .unwrap()()
+            .unwrap()
+        })
+        .await;
+        let marked = |db: &WorkspaceDb| {
+            db.select_row::<String>("SELECT value FROM kv_store WHERE key = 'session_id'")
+                .unwrap()()
+            .unwrap()
+        };
+        assert_eq!(marked(&db), None);
+
+        let mut workspace = default_workspace(&["/work"], &Default::default());
+        workspace.session_id = Some("first-run".to_owned());
+        db.save_workspace(workspace.clone()).await;
+        assert_eq!(marked(&db).as_deref(), Some("first-run"));
+
+        // A save without a session leaves the mark.
+        let mut other = default_workspace(&["/other"], &Default::default());
+        other.id = WorkspaceId(12);
+        db.save_workspace(other).await;
+        assert_eq!(marked(&db).as_deref(), Some("first-run"));
+
+        db.set_session_binding(workspace.id, Some("second-run".to_owned()), Some(1))
+            .await
+            .unwrap();
+        assert_eq!(marked(&db).as_deref(), Some("second-run"));
+    }
+
     #[gpui::test]
     async fn test_session_workspaces() {
         zlog::init_test();

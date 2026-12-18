@@ -535,3 +535,178 @@ fn utc_seconds(time: &str) -> Option<u64> {
     let days = era * 146_097 + day_of_era - 719_468;
     u64::try_from(days * 86_400 + hour * 3_600 + minute * 60 + second).ok()
 }
+
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+    use std::fs;
+
+    fn args(line: &str) -> Vec<String> {
+        line.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn utc_seconds_reads_codex_timestamps() {
+        assert_eq!(utc_seconds("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(utc_seconds("2000-01-01T00:00:00.000Z"), Some(946_684_800));
+        assert_eq!(utc_seconds("2024-02-29T12:30:15.5Z"), Some(1_709_209_815));
+        assert_eq!(utc_seconds("not a time"), None);
+    }
+
+    /// Writes a Codex conversation file the way Codex lays them out.
+    fn write_codex_conversation(home: &Path, id: &str, folder: &Path, timestamp: &str) {
+        let day = home.join("sessions/2026/01/02");
+        fs::create_dir_all(&day).unwrap();
+        let first_line = serde_json::json!({
+            "type": "session_meta",
+            "payload": { "id": id, "cwd": folder, "timestamp": timestamp },
+        });
+        fs::write(
+            day.join(format!("rollout-2026-01-02T03-04-05-{id}.jsonl")),
+            format!("{first_line}\n"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn codex_resume_with_an_id_names_the_conversation() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(
+            codex_session(
+                home.path().into(),
+                &args("codex resume abc-123"),
+                Path::new("/work"),
+                0
+            ),
+            Some("abc-123".into())
+        );
+    }
+
+    #[test]
+    fn a_new_codex_finds_the_conversation_it_started_in_its_folder() {
+        let home = tempfile::tempdir().unwrap();
+        let started = "2026-01-02T03:04:05.000Z";
+        let process_start = utc_seconds(started).unwrap() - 3;
+        let folder = Path::new("/work/project");
+        write_codex_conversation(home.path(), "mine", folder, started);
+        write_codex_conversation(
+            home.path(),
+            "other-folder",
+            Path::new("/elsewhere"),
+            started,
+        );
+
+        assert_eq!(
+            codex_session(home.path().into(), &args("codex"), folder, process_start),
+            Some("mine".into())
+        );
+        // A conversation started long before this process is someone else's.
+        assert_eq!(
+            codex_session(
+                home.path().into(),
+                &args("codex"),
+                folder,
+                process_start - 600
+            ),
+            None
+        );
+        // No conversation yet in a folder: nothing to resume.
+        assert_eq!(
+            codex_session(
+                home.path().into(),
+                &args("codex"),
+                Path::new("/new"),
+                process_start
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_resumed_codex_takes_the_newest_conversation_in_its_folder_of_any_age() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = Path::new("/work/project");
+        write_codex_conversation(home.path(), "old", folder, "2020-05-05T05:05:05.000Z");
+        assert_eq!(
+            codex_session(
+                home.path().into(),
+                &args("codex resume --last"),
+                folder,
+                utc_seconds("2026-01-02T00:00:00Z").unwrap()
+            ),
+            Some("old".into())
+        );
+    }
+
+    #[test]
+    fn claude_session_is_resumable_only_once_its_transcript_exists() {
+        let config = tempfile::tempdir().unwrap();
+        fs::create_dir_all(config.path().join("sessions")).unwrap();
+        fs::write(
+            config.path().join("sessions/4242.json"),
+            r#"{"pid":4242,"sessionId":"conv-1","cwd":"/work"}"#,
+        )
+        .unwrap();
+        assert_eq!(claude_session(config.path().into(), 4242), None);
+
+        let filed_under = config.path().join("projects/-work");
+        fs::create_dir_all(&filed_under).unwrap();
+        fs::write(filed_under.join("conv-1.jsonl"), "{}\n").unwrap();
+        assert_eq!(
+            claude_session(config.path().into(), 4242),
+            Some("conv-1".into())
+        );
+        assert_eq!(claude_session(config.path().into(), 1), None);
+    }
+
+    #[test]
+    fn opencode_session_from_arguments_or_its_database() {
+        let data = tempfile::tempdir().unwrap();
+        assert_eq!(
+            opencode_session(
+                data.path().into(),
+                &args("opencode --session ses_1"),
+                Path::new("/work"),
+                0
+            ),
+            Some("ses_1".into())
+        );
+
+        let database = data.path().join("opencode/opencode.db");
+        fs::create_dir_all(database.parent().unwrap()).unwrap();
+        let connection = sqlez::connection::Connection::open_file(&database.to_string_lossy());
+        for statement in [
+            "CREATE TABLE session_v2 (id TEXT, directory TEXT, parent_id TEXT, \
+             time_created INTEGER, time_updated INTEGER)",
+            "INSERT INTO session_v2 VALUES
+               ('before', '/work', NULL, 1000000, 9000000),
+               ('sub-agent', '/work', 'mine', 2000000, 2000000),
+               ('mine', '/work', NULL, 2001000, 2001000),
+               ('elsewhere', '/other', NULL, 2000500, 9999999)",
+        ] {
+            connection.exec(statement).unwrap()().unwrap();
+        }
+
+        // Started at 2000 s: its session is the first one in its folder made
+        // after that, not a sub-agent's.
+        assert_eq!(
+            opencode_session(
+                data.path().into(),
+                &args("opencode"),
+                Path::new("/work"),
+                2000
+            ),
+            Some("mine".into())
+        );
+        // `--continue` takes the one last used in the folder.
+        assert_eq!(
+            opencode_session(
+                data.path().into(),
+                &args("opencode --continue"),
+                Path::new("/work"),
+                2000
+            ),
+            Some("before".into())
+        );
+    }
+}

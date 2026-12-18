@@ -18296,6 +18296,7 @@ dependencies = [
  "sqlez",
  "sysinfo 0.39.6",
  "task",
+ "tempfile",
  "theme",
  "theme_settings",
  "thiserror 2.0.21",

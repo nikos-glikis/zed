@@ -92,3 +92,63 @@ fn save_order(mut order: Vec<String>, cx: &mut App) {
     })
     .detach();
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conversation_view::tests::init_test;
+    use gpui::TestAppContext;
+
+    fn ids(names: &[&str]) -> Vec<AgentId> {
+        names
+            .iter()
+            .map(|name| AgentId::new(name.to_string()))
+            .collect()
+    }
+
+    fn sorted(names: &[&str], cx: &App) -> Vec<String> {
+        let mut agents = ids(names);
+        sort_agents(&mut agents, |id| id, cx);
+        agents.iter().map(|id| id.0.to_string()).collect()
+    }
+
+    /// Agents keep the order they were moved into; agents never moved keep
+    /// their usual order after them, and an agent missing from the list for
+    /// a while keeps its place.
+    #[gpui::test]
+    fn agents_keep_the_order_they_were_moved_into(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            init(cx);
+            let usual = ["claude", "codex", "opencode"];
+            assert_eq!(sorted(&usual, cx), usual, "nothing moved yet");
+
+            let listed = ids(&usual);
+            move_agent(&listed[2], true, &listed, cx);
+            assert_eq!(
+                sorted(&["claude", "codex", "gemini", "opencode"], cx),
+                ["claude", "opencode", "codex", "gemini"],
+                "opencode moved up; gemini, never moved, after"
+            );
+
+            let listed = ids(&["claude", "opencode", "codex"]);
+            move_agent(&listed[0], true, &listed, cx);
+            assert_eq!(
+                sorted(&usual, cx),
+                ["claude", "opencode", "codex"],
+                "first stays"
+            );
+            place_agent_before(&listed[2], &listed[0], &listed, cx);
+            assert_eq!(
+                sorted(&usual, cx),
+                ["codex", "claude", "opencode"],
+                "dragged"
+            );
+
+            // opencode is missing (removed from the settings) while others move.
+            let listed = ids(&["codex", "claude"]);
+            move_agent(&listed[1], true, &listed, cx);
+            assert_eq!(sorted(&usual, cx), ["claude", "codex", "opencode"]);
+        });
+    }
+}

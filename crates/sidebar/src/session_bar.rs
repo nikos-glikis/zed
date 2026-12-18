@@ -700,7 +700,24 @@ impl SessionBar {
             }
         }
 
-        for agent in &agents {
+        changed |= self.track_agents(&agents);
+        self.agents = agents;
+        self.terminals = terminals;
+
+        if changed {
+            self.serialize(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Notes what changed in the agents since the last refresh: which
+    /// finished (they want the user's attention, and a finished terminal
+    /// agent an OS notification), and pins of terminal agents that now have a
+    /// conversation. Whether a pin changed.
+    fn track_agents(&mut self, agents: &[AgentEntry]) -> bool {
+        let mut changed = false;
+        for agent in agents {
             let is_running = agent.status == AgentThreadStatus::Running;
             let was_running = if is_running {
                 !self.agents_running.insert(agent.key)
@@ -723,13 +740,13 @@ impl SessionBar {
             .retain(|key| agents.iter().any(|agent| agent.key == *key));
         self.agents_order
             .retain(|key| agents.iter().any(|agent| agent.key == *key));
-        for agent in &agents {
+        for agent in agents {
             if !self.agents_order.contains(&agent.key) {
                 self.agents_order.push(agent.key);
             }
         }
         // A pinned agent CLI that now has a conversation keeps its pin by it.
-        for agent in &agents {
+        for agent in agents {
             if let (AgentKey::Terminal(entity), Some(conversation)) =
                 (agent.key, &agent.conversation)
                 && let Some(pin) = self
@@ -741,14 +758,7 @@ impl SessionBar {
                 changed = true;
             }
         }
-        self.agents = agents;
-        self.terminals = terminals;
-
-        if changed {
-            self.serialize(cx);
-        } else {
-            cx.notify();
-        }
+        changed
     }
 
     fn unique_name(&self, base: &str) -> String {
@@ -1272,6 +1282,24 @@ impl SessionBar {
                 || self.terminals.iter().any(|terminal| {
                     terminal.workspace_id == workspace_id && self.shows_terminal(terminal)
                 }))
+    }
+
+    /// Whether the all-spaces view lists a space: it has a picked label (if
+    /// any is picked), a pinned agent (with the Pinned chip), and matches the
+    /// search.
+    fn listed_in_all_spaces(&self, session: &Session) -> bool {
+        let workspace_id = session.workspace_id;
+        let has_picked_label = self.label_filter.is_empty()
+            || self
+                .label_filter
+                .iter()
+                .any(|label| session.labels.contains(label));
+        let has_pinned = !self.pinned_only
+            || self
+                .agents
+                .iter()
+                .any(|agent| agent.workspace_id == workspace_id && self.shows_agent(agent));
+        has_picked_label && has_pinned && self.shows_session(workspace_id)
     }
 
     /// While searching: threads in History that match and aren't open in a
@@ -3209,9 +3237,9 @@ impl SessionBar {
             })
     }
 
-    /// Goes to the next agent that needs the user, cycling: waiting or
-    /// errored ones first, then those that finished unseen.
-    fn activate_next_attention(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Agents that need the user, in the order `ctrl-alt-u` goes through
+    /// them: waiting or errored ones first, then those that finished unseen.
+    fn agents_wanting_attention(&self) -> Vec<(usize, &AgentEntry)> {
         let urgent = |agent: &AgentEntry| {
             matches!(
                 agent.status,
@@ -3224,6 +3252,12 @@ impl SessionBar {
             .filter(|(_, agent)| urgent(agent) || self.agents_attention.contains(&agent.key))
             .collect::<Vec<_>>();
         wanting.sort_by_key(|(_, agent)| !urgent(agent));
+        wanting
+    }
+
+    /// Goes to the next agent that needs the user, cycling.
+    fn activate_next_attention(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let wanting = self.agents_wanting_attention();
         let current = wanting
             .iter()
             .position(|(_, agent)| Some(agent.key) == self.selected_agent);
@@ -5430,17 +5464,7 @@ impl Render for SessionBar {
                 let Some(session) = self.session(workspace_id).cloned() else {
                     continue;
                 };
-                let filtered_out = !self.label_filter.is_empty()
-                    && !self
-                        .label_filter
-                        .iter()
-                        .any(|label| session.labels.contains(label));
-                let nothing_pinned = self.pinned_only
-                    && !self
-                        .agents
-                        .iter()
-                        .any(|agent| agent.workspace_id == workspace_id && self.shows_agent(agent));
-                if filtered_out || nothing_pinned || !self.shows_session(workspace_id) {
+                if !self.listed_in_all_spaces(&session) {
                     continue;
                 }
                 let number = number_of(workspace_id);
@@ -5577,3 +5601,7 @@ fn toggle_profile(hidden: &mut Vec<String>, profile: &str) {
         None => hidden.push(profile.to_string()),
     }
 }
+
+#[cfg(test)]
+#[path = "session_bar_tests.rs"]
+mod tests;

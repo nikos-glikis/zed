@@ -3929,7 +3929,7 @@ impl Pane {
 
     /// Moves an item dragged from a panel into this pane, or a new split of
     /// it.
-    fn handle_panel_item_drop(
+    pub(crate) fn handle_panel_item_drop(
         &mut self,
         dragged: &DraggedPanelItem,
         window: &mut Window,

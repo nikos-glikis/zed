@@ -52213,3 +52213,104 @@ fn document_color_rows(
     rows.sort();
     rows
 }
+
+/// Next change (F7) past the last change of a file names the next changed
+/// file of the repository, and a second press opens it in place of the tab:
+/// in path order, skipping unchanged and deleted files, untracked files last,
+/// wrapping around. Previous change goes the other way.
+#[gpui::test]
+async fn test_go_to_hunk_continues_in_the_next_changed_file(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/project"),
+        json!({
+            ".git": {},
+            "a.txt": "one\nTWO\n",
+            "c.txt": "SAME\n",
+            "d.txt": "untouched\n",
+            "e.txt": "new file\n",
+        }),
+    )
+    .await;
+    fs.set_head_and_index_for_repo(
+        Path::new(path!("/project/.git")),
+        &[
+            ("a.txt", "one\ntwo\n".into()),
+            ("b.txt", "deleted since\n".into()),
+            ("c.txt", "same\n".into()),
+            ("d.txt", "untouched\n".into()),
+        ],
+    );
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = window
+        .read_with(cx, |mw, _| mw.workspace().clone())
+        .unwrap();
+    let cx = &mut VisualTestContext::from_window(*window, cx);
+    let open = |name: &str, cx: &mut VisualTestContext| {
+        let path = PathBuf::from(path!("/project")).join(name);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.open_abs_path(path, OpenOptions::default(), window, cx)
+        })
+    };
+    let active_file = |cx: &mut VisualTestContext| {
+        workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .active_item(cx)
+                .and_then(|item| item.project_path(cx))
+                .map(|path| path.path.as_unix_str().to_string())
+        })
+    };
+    let press = |next: bool, cx: &mut VisualTestContext| {
+        let editor = workspace.read_with(cx, |workspace, cx| {
+            workspace.active_item_as::<Editor>(cx).unwrap()
+        });
+        editor.update_in(cx, |editor, window, cx| {
+            if next {
+                editor.move_to_end(&MoveToEnd, window, cx);
+                editor.go_to_next_hunk(&GoToHunk, window, cx);
+            } else {
+                editor.move_to_beginning(&MoveToBeginning, window, cx);
+                editor.go_to_prev_hunk(&GoToPreviousHunk, window, cx);
+            }
+        });
+        cx.run_until_parked();
+    };
+
+    open("a.txt", cx).await.unwrap();
+    cx.run_until_parked();
+    press(true, cx);
+    assert_eq!(
+        active_file(cx).as_deref(),
+        Some("a.txt"),
+        "the first press only says"
+    );
+    press(true, cx);
+    assert_eq!(active_file(cx).as_deref(), Some("c.txt"), "b deleted, so c");
+    press(true, cx);
+    press(true, cx);
+    assert_eq!(
+        active_file(cx).as_deref(),
+        Some("e.txt"),
+        "d unchanged, e untracked"
+    );
+    press(true, cx);
+    press(true, cx);
+    assert_eq!(active_file(cx).as_deref(), Some("a.txt"), "wraps around");
+    workspace.read_with(cx, |workspace, cx| {
+        assert_eq!(
+            workspace.active_pane().read(cx).items_len(),
+            1,
+            "each opens in place of the tab"
+        )
+    });
+
+    press(false, cx);
+    press(false, cx);
+    assert_eq!(
+        active_file(cx).as_deref(),
+        Some("e.txt"),
+        "back wraps to the last"
+    );
+}

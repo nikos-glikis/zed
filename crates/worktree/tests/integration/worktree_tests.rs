@@ -8166,3 +8166,55 @@ fn set_file_scan_depth(cx: &mut TestAppContext, depth: Option<u32>) {
         });
     });
 }
+
+/// A file opened from outside any project is a worktree of its own. Agents
+/// and editors often save by writing a new file and renaming it over the old
+/// one: the worktree must see every such replacement, not only the first,
+/// or the open buffer stops reloading.
+#[gpui::test]
+async fn test_single_file_worktree_sees_the_file_replaced_again_and_again(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    init_test(cx);
+    let fs = RealFs::new(None, cx.executor());
+    let temp_root = TempTree::new(json!({ "notes.md": "one" }));
+    let file = temp_root.path().join("notes.md");
+    let tree = Worktree::local(
+        file.as_path(),
+        true,
+        fs.clone(),
+        Default::default(),
+        true,
+        WorktreeId::from_proto(0),
+        &mut cx.to_async(),
+    )
+    .await
+    .unwrap();
+    cx.read(|cx| tree.read(cx).as_local().unwrap().scan_complete())
+        .await;
+    let size = |cx: &mut TestAppContext| {
+        tree.read_with(cx, |tree, _| {
+            tree.entry_for_path(rel_path("")).map(|entry| entry.size)
+        })
+    };
+    assert_eq!(size(cx), Some(3));
+
+    for (round, text) in ["second", "third time", "and the fourth"]
+        .iter()
+        .enumerate()
+    {
+        let replacement = temp_root.path().join(format!(".notes.md.{round}.tmp"));
+        std::fs::write(&replacement, text).unwrap();
+        std::fs::rename(&replacement, &file).unwrap();
+        let expected = Some(text.len() as u64);
+        for _ in 0..200 {
+            if size(cx) == expected {
+                break;
+            }
+            cx.executor().run_until_parked();
+            cx.background_executor
+                .timer(std::time::Duration::from_millis(10))
+                .await;
+        }
+        assert_eq!(size(cx), expected, "replacement {round} was seen");
+    }
+}

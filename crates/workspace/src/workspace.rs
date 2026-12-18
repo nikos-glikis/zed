@@ -1,5 +1,9 @@
 pub mod active_file_name;
 pub mod dock;
+/// Tests of what this fork adds: spaces, back and forward through panels,
+/// moving items out of panels.
+#[cfg(test)]
+mod fork_tests;
 pub mod history_manager;
 pub mod invalid_item_view;
 pub mod item;

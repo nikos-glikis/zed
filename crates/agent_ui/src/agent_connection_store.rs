@@ -766,3 +766,112 @@ pub fn agent_account(agent: &str, running: &[(String, String)], cx: &App) -> Opt
     }
     None
 }
+
+#[cfg(test)]
+mod account_tests {
+    use super::*;
+    use crate::conversation_view::tests::init_test;
+    use base64::Engine as _;
+    use gpui::TestAppContext;
+
+    /// The environment of a running agent, with the API-login variables set
+    /// empty so the test machine's own environment doesn't count.
+    fn running(folder_variable: &str, folder: &Path) -> Vec<(String, String)> {
+        let mut running = vec![(
+            folder_variable.to_string(),
+            folder.to_string_lossy().into_owned(),
+        )];
+        for name in [
+            "ANTHROPIC_API_KEY",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+        ] {
+            running.push((name.to_string(), String::new()));
+        }
+        running
+    }
+
+    #[gpui::test]
+    fn claude_account_comes_from_its_config_folder(cx: &mut TestAppContext) {
+        init_test(cx);
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(
+            folder.path().join(".claude.json"),
+            serde_json::json!({
+                "oauthAccount": {
+                    "emailAddress": "you@example.com",
+                    "organizationType": "claude_team",
+                    "organizationName": "Example Org",
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let env = running("CLAUDE_CONFIG_DIR", folder.path());
+        cx.update(|cx| {
+            let account = agent_account("claude-work", &env, cx).expect("an account");
+            assert_eq!(account.email, "you@example.com");
+            assert_eq!(account.plan.as_deref(), Some("Team"));
+            assert_eq!(account.organization.as_deref(), Some("Example Org"));
+            assert!(account.is_claude);
+            assert_eq!(account.file, folder.path().join(".claude.json"));
+
+            // A login by API key has no account to show.
+            let mut with_key = env.clone();
+            with_key.retain(|(name, _)| name != "ANTHROPIC_API_KEY");
+            with_key.push(("ANTHROPIC_API_KEY".into(), "sk-test".into()));
+            assert!(agent_account("claude-work", &with_key, cx).is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn codex_account_comes_from_the_id_token_in_its_home(cx: &mut TestAppContext) {
+        init_test(cx);
+        let home = tempfile::tempdir().unwrap();
+        let encode = |value: serde_json::Value| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_string())
+        };
+        let token = format!(
+            "{}.{}.signature",
+            encode(serde_json::json!({ "alg": "none" })),
+            encode(serde_json::json!({
+                "email": "you@example.com",
+                "https://api.openai.com/auth": { "chatgpt_plan_type": "plus" },
+            })),
+        );
+        std::fs::write(
+            home.path().join("auth.json"),
+            serde_json::json!({ "tokens": { "id_token": token } }).to_string(),
+        )
+        .unwrap();
+        let env = running("CODEX_HOME", home.path());
+        cx.update(|cx| {
+            let account = agent_account("codex-work", &env, cx).expect("an account");
+            assert_eq!(account.email, "you@example.com");
+            assert_eq!(account.plan.as_deref(), Some("Plus"));
+            assert!(!account.is_claude);
+            // No login file: no account, and no panic.
+            let empty = tempfile::tempdir().unwrap();
+            assert!(
+                agent_account("codex-work", &running("CODEX_HOME", empty.path()), cx).is_none()
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn agent_folder_prefers_the_running_process_and_expands_home(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            let running = vec![("CODEX_HOME".to_string(), "~/.codex-test".to_string())];
+            assert_eq!(
+                agent_folder("codex-work", &running, "CODEX_HOME", cx),
+                Some(util::paths::home_dir().join(".codex-test"))
+            );
+            let absolute = vec![("CODEX_HOME".to_string(), "/srv/codex".to_string())];
+            assert_eq!(
+                agent_folder("codex-work", &absolute, "CODEX_HOME", cx),
+                Some(PathBuf::from("/srv/codex"))
+            );
+        });
+    }
+}

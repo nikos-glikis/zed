@@ -6636,3 +6636,81 @@ mod tests {
         assert_eq!(terminal.pending_cwd_boundary, None);
     }
 }
+
+#[cfg(all(test, unix))]
+mod busy_tests {
+    use super::*;
+    use gpui::{Entity, TestAppContext};
+
+    async fn interactive_bash(cx: &mut TestAppContext) -> Entity<Terminal> {
+        cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let builder = cx
+            .update(|cx| {
+                TerminalBuilder::new(
+                    None,
+                    TerminalMode::interactive(),
+                    task::Shell::WithArguments {
+                        program: "bash".into(),
+                        args: vec!["--norc".into(), "--noprofile".into(), "-i".into()],
+                        title_override: None,
+                    },
+                    HashMap::default(),
+                    SettingsCursorShape::default(),
+                    AlternateScroll::On,
+                    None,
+                    Vec::new(),
+                    Duration::ZERO,
+                    false,
+                    0,
+                    cx,
+                    Vec::new(),
+                    PathStyle::local(),
+                )
+            })
+            .await
+            .unwrap();
+        cx.new(|cx| builder.subscribe(cx))
+    }
+
+    /// Waits up to 5 seconds for the terminal to look busy (or idle).
+    async fn becomes(busy: bool, terminal: &Entity<Terminal>, cx: &mut TestAppContext) -> bool {
+        for _ in 0..100 {
+            if terminal.read_with(cx, |terminal, _| !terminal.shell_in_foreground()) == busy {
+                return true;
+            }
+            cx.executor().timer(Duration::from_millis(50)).await;
+        }
+        false
+    }
+
+    /// The bar shows a terminal as busy while a command runs and idle once
+    /// the shell is back, also after a command that prints a lot. This does
+    /// not reproduce the race `PtyProcessInfo::check_again` fixes (a check
+    /// dropped while another was in flight): it passes without that fix too.
+    #[gpui::test]
+    async fn test_terminal_is_idle_again_after_a_command_ends(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let terminal = interactive_bash(cx).await;
+        assert!(becomes(false, &terminal, cx).await, "idle at the prompt");
+
+        terminal.update(cx, |terminal, _| {
+            terminal.input(b"sh -c 'sleep 0.3; echo tick; sleep 1'\n".to_vec())
+        });
+        assert!(becomes(true, &terminal, cx).await, "busy while it runs");
+        assert!(becomes(false, &terminal, cx).await, "idle once it ends");
+
+        for run in 0..2 {
+            terminal.update(cx, |terminal, _| terminal.input(b"seq 1 30000\n".to_vec()));
+            // No output follows the prompt: the last check must see the shell.
+            cx.executor().timer(Duration::from_secs(2)).await;
+            assert!(
+                terminal.read_with(cx, |terminal, _| terminal.shell_in_foreground()),
+                "still busy after output-heavy run {run} ended"
+            );
+        }
+    }
+}
