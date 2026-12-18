@@ -96,6 +96,10 @@ pub(crate) struct PtyProcessInfo {
     last_foreground_pid: Mutex<Option<Pid>>,
     pub(crate) current: RwLock<Option<ProcessInfo>>,
     task: Mutex<Option<Task<()>>>,
+    /// Output arrived while `task` was checking: check again after it, or the
+    /// last change (a command ending, the shell back in the foreground) is
+    /// missed until the terminal prints something else.
+    check_again: std::sync::atomic::AtomicBool,
     /// The conversation found for a new Codex or OpenCode CLI, and its process.
     found_session: Mutex<Option<(Pid, String)>>,
 }
@@ -130,6 +134,7 @@ impl PtyProcessInfo {
             last_foreground_pid: Mutex::new(None),
             current: RwLock::new(None),
             task: Mutex::new(None),
+            check_again: std::sync::atomic::AtomicBool::new(false),
             found_session: Mutex::new(None),
         }
     }
@@ -291,6 +296,8 @@ impl PtyProcessInfo {
     /// Updates the cached process info, emitting a [`Event::TitleChanged`] event if the Zed-relevant info has changed
     pub(crate) fn emit_title_changed_if_changed(self: &Arc<Self>, cx: &mut Context<'_, Terminal>) {
         if self.task.lock().is_some() {
+            self.check_again
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             return;
         }
         let this = self.clone();
@@ -315,18 +322,24 @@ impl PtyProcessInfo {
         let this = Arc::downgrade(self);
         *self.task.lock() = Some(cx.spawn(async move |term, cx| {
             let (has_changed, new_cwd) = change_task.await;
-            if has_changed {
-                term.update(cx, |terminal, cx| {
+            term.update(cx, |terminal, cx| {
+                if has_changed {
                     if let Some(cwd) = new_cwd {
                         terminal.record_cwd_change(cwd);
                     }
                     cx.emit(Event::TitleChanged);
-                })
-                .ok();
-            }
-            if let Some(this) = this.upgrade() {
-                this.task.lock().take();
-            }
+                }
+                if let Some(this) = this.upgrade() {
+                    this.task.lock().take();
+                    if this
+                        .check_again
+                        .swap(false, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        this.emit_title_changed_if_changed(cx);
+                    }
+                }
+            })
+            .ok();
         }));
     }
 

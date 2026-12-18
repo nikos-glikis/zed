@@ -1726,6 +1726,36 @@ impl SessionBar {
         }
     }
 
+    /// Switches to the space and opens a terminal in its editor area, in the
+    /// space's folder, as `workspace: new center terminal` does.
+    fn new_center_terminal(
+        &mut self,
+        workspace_id: WorkspaceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(multi_workspace) = self.multi_workspace.upgrade() else {
+            return;
+        };
+        let open_session = multi_workspace.update(cx, |multi_workspace, cx| {
+            multi_workspace.open_session(workspace_id, window, cx)
+        });
+        cx.spawn_in(window, async move |_, cx| {
+            let workspace = open_session.await?;
+            cx.update(|window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    TerminalView::deploy(
+                        workspace,
+                        &workspace::NewCenterTerminal::default(),
+                        window,
+                        cx,
+                    )
+                })
+            })
+        })
+        .detach_and_prompt_err("Failed to open the terminal", window, cx, |_, _, _| None);
+    }
+
     /// Shows a step, with its likeliest choice highlighted: what and which
     /// agent were started last, the session you're on.
     fn new_go(&mut self, step: NewStep, window: &mut Window, cx: &mut Context<Self>) {
@@ -4140,10 +4170,17 @@ impl SessionBar {
                             }),
                         )
                         .entry(
-                            "New Terminal",
+                            "New Agent Terminal",
                             None,
                             entry(&this, |this, id, window, cx| {
                                 this.new_in_space(NewWhat::Terminal, id, window, cx)
+                            }),
+                        )
+                        .entry(
+                            "New Center Terminal",
+                            None,
+                            entry(&this, |this, id, window, cx| {
+                                this.new_center_terminal(id, window, cx)
                             }),
                         )
                         .separator()

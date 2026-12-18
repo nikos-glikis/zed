@@ -106,8 +106,8 @@ use ui::{
 };
 use util::ResultExt as _;
 use workspace::{
-    CollaboratorId, DraggedSelection, DraggedTab, MultiWorkspace, PanelPlace, PathList,
-    SerializedPathList, ToggleWorkspaceSidebar, ToggleZoom, ToolbarItemView, Workspace,
+    CollaboratorId, DraggedPanelItem, DraggedSelection, DraggedTab, MultiWorkspace, PanelPlace,
+    PathList, SerializedPathList, ToggleWorkspaceSidebar, ToggleZoom, ToolbarItemView, Workspace,
     WorkspaceId,
     dock::{DockPosition, Panel, PanelEvent},
     item::{ItemEvent, ItemHandle},
@@ -2713,6 +2713,22 @@ impl AgentPanel {
         cx: &mut Context<Self>,
     ) {
         self.close_terminal_internal(terminal_id, false, window, cx);
+    }
+
+    /// Hands the terminal to a pane it was dragged to: it leaves the panel,
+    /// its shell and what runs in it keep running.
+    fn release_terminal(
+        &mut self,
+        terminal_id: TerminalId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(terminal) = self.terminals.get(&terminal_id) {
+            terminal.view.update(cx, |view, cx| {
+                view.set_show_workspace_actions(true, cx);
+            });
+        }
+        self.close_terminal(terminal_id, window, cx);
     }
 
     fn close_terminal_internal(
@@ -6087,13 +6103,14 @@ impl AgentPanel {
                 }
             }
             VisibleSurface::Terminal(_) => {
-                if let Some((terminal_id, title_editor, title)) =
+                if let Some((terminal_id, title_editor, title, view)) =
                     self.active_terminal_id().and_then(|terminal_id| {
                         self.terminals.get(&terminal_id).map(|terminal| {
                             (
                                 terminal_id,
                                 terminal.title_editor.clone(),
                                 terminal.title(cx),
+                                terminal.view.clone(),
                             )
                         })
                     })
@@ -6112,15 +6129,30 @@ impl AgentPanel {
                             .child(title_editor)
                             .into_any_element()
                     } else {
+                        let panel = cx.weak_entity();
+                        let dragged = DraggedPanelItem {
+                            item: Box::new(view),
+                            take: Rc::new(move |window, cx| {
+                                panel
+                                    .update(cx, |panel, cx| {
+                                        panel.release_terminal(terminal_id, window, cx)
+                                    })
+                                    .ok();
+                            }),
+                        };
                         div()
                             .id("terminal-title")
                             .flex_1()
                             .cursor_text()
                             .overflow_x_scroll()
                             .child(Label::new(title).color(Color::Muted).single_line())
+                            .tooltip(Tooltip::text(
+                                "Click to rename. Drag to the editor area or the terminal dock to move it there.",
+                            ))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.edit_terminal_title(terminal_id, window, cx);
                             }))
+                            .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
                             .into_any_element()
                     }
                 } else {

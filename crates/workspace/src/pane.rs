@@ -528,6 +528,39 @@ pub struct DraggedTab {
     pub is_active: bool,
 }
 
+/// An item dragged from outside the panes, such as a terminal in the agent
+/// panel. Dropped on a pane, `take` removes it from where it was and the pane
+/// adds the item, so the same item moves.
+#[derive(Clone)]
+pub struct DraggedPanelItem {
+    pub item: Box<dyn ItemHandle>,
+    pub take: Rc<dyn Fn(&mut Window, &mut App)>,
+}
+
+impl Render for DraggedPanelItem {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ui_font = ThemeSettings::get_global(cx).ui_font.clone();
+        let label = self.item.tab_content(
+            TabContentParams {
+                detail: None,
+                selected: false,
+                preview: false,
+                deemphasized: false,
+                max_title_len: None,
+                truncate_title_middle: false,
+            },
+            window,
+            cx,
+        );
+        Tab::new("")
+            .toggle_state(true)
+            .children(self.item.tab_icon(window, cx))
+            .child(label)
+            .render(window, cx)
+            .font(ui_font)
+    }
+}
+
 impl EventEmitter<Event> for Pane {}
 
 pub enum Side {
@@ -3894,6 +3927,32 @@ impl Pane {
         self.drag_split_direction = direction;
     }
 
+    /// Moves an item dragged from a panel into this pane, or a new split of
+    /// it.
+    fn handle_panel_item_drop(
+        &mut self,
+        dragged: &DraggedPanelItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut to_pane = cx.entity();
+        let split_direction = self.drag_split_direction;
+        let dragged = dragged.clone();
+        self.workspace
+            .update(cx, |_, cx| {
+                cx.defer_in(window, move |workspace, window, cx| {
+                    (dragged.take)(window, cx);
+                    if let Some(split_direction) = split_direction {
+                        to_pane = workspace.split_pane(to_pane, split_direction, window, cx);
+                    }
+                    to_pane.update(cx, |pane, cx| {
+                        pane.add_item(dragged.item, true, true, None, window, cx)
+                    });
+                })
+            })
+            .log_err();
+    }
+
     pub fn handle_tab_drop(
         &mut self,
         dragged_tab: &DraggedTab,
@@ -4640,6 +4699,7 @@ impl Render for Pane {
                     .overflow_hidden()
                     .on_drag_move::<DraggedTab>(cx.listener(Self::handle_drag_move))
                     .on_drag_move::<DraggedSelection>(cx.listener(Self::handle_drag_move))
+                    .on_drag_move::<DraggedPanelItem>(cx.listener(Self::handle_drag_move))
                     .when(accepts_external_paths, |div| {
                         div.on_drag_move::<ExternalPaths>(cx.listener(Self::handle_drag_move))
                     })
@@ -4691,12 +4751,18 @@ impl Render for Pane {
                             .bg(cx.theme().colors().drop_target_background)
                             .group_drag_over::<DraggedTab>("", |style| style.visible())
                             .group_drag_over::<DraggedSelection>("", |style| style.visible())
+                            .group_drag_over::<DraggedPanelItem>("", |style| style.visible())
                             .when(accepts_external_paths, |div| {
                                 div.group_drag_over::<ExternalPaths>("", |style| style.visible())
                             })
                             .when_some(self.can_drop_predicate.clone(), |this, p| {
                                 this.can_drop(move |a, window, cx| p(a, window, cx))
                             })
+                            .on_drop(cx.listener(
+                                move |this, dragged: &DraggedPanelItem, window, cx| {
+                                    this.handle_panel_item_drop(dragged, window, cx)
+                                },
+                            ))
                             .on_drop(cx.listener(move |this, dragged_tab, window, cx| {
                                 this.handle_tab_drop(
                                     dragged_tab,
