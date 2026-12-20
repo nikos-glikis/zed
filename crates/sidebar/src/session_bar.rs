@@ -5353,7 +5353,7 @@ impl SessionBar {
             "pinned-filter".into(),
             Some(IconName::Pin),
             "Pinned".into(),
-            cx.theme().colors().text_muted,
+            cx.theme().colors().text,
             self.pinned_only,
         )
         .on_click(cx.listener(|this, _, _, cx| {
@@ -5388,8 +5388,8 @@ impl SessionBar {
             .into_any_element()
     }
 
-    /// A chip of the all-spaces view: outlined when off, filled and checked
-    /// when on, never dimmed. None on lists everything.
+    /// A chip of the all-spaces view: a faint outline when off, a bright one
+    /// when on; the text never dims. None on lists everything.
     fn filter_chip(
         id: ElementId,
         icon: Option<IconName>,
@@ -5405,11 +5405,7 @@ impl SessionBar {
             .rounded_sm()
             .border_1()
             .cursor_pointer()
-            .border_color(color.opacity(if picked { 1. } else { 0.5 }))
-            .when(picked, |chip| {
-                chip.bg(color.opacity(0.35))
-                    .child(Icon::new(IconName::Check).size(IconSize::XSmall))
-            })
+            .border_color(color.opacity(if picked { 1. } else { 0.3 }))
             .when_some(icon, |chip, icon| {
                 chip.child(Icon::new(icon).size(IconSize::XSmall).color(Color::Muted))
             })
