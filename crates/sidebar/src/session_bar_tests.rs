@@ -76,6 +76,7 @@ fn space(value: i64, name: &str, labels: &[u64]) -> Session {
         folder: String::new(),
         labels: labels.to_vec(),
         group: None,
+        files: Vec::new(),
     }
 }
 
@@ -241,7 +242,7 @@ async fn test_saved_state_comes_back(cx: &mut TestAppContext) {
         bar.sessions = vec![space(1, "a", &[7]), space(2, "b", &[])];
         bar.pinned_agents = vec![
             AgentPin::Conversation("conv-1".into()),
-            AgentPin::Terminal(42),
+            AgentPin::Terminal(id(1), uuid::Uuid::new_v4()),
         ];
         bar.search.folders = false;
         bar.view.hide_terminals = true;
@@ -328,6 +329,7 @@ fn agent(space: i64, thread_id: ThreadId, title: &str, profile: &str) -> AgentEn
         agent_dirs: Vec::new(),
         status: AgentThreadStatus::Completed,
         target: AgentTarget::Thread(thread_id),
+        lasting_id: None,
     }
 }
 
@@ -709,11 +711,12 @@ async fn test_new_wizard_steps(cx: &mut TestAppContext) {
 /// Agents that finish while running, or wait for input, want the user;
 /// `ctrl-alt-u` goes to waiting or failed ones first, then finished ones,
 /// and the space shows it. A terminal agent's pin follows it to its
-/// conversation once it has one.
+/// conversation once it has one. The dock badge counts them, urgent while
+/// one waits for input, added up over the windows.
 #[gpui::test]
 async fn test_agents_wanting_attention(cx: &mut TestAppContext) {
     let (_, bar, _, cx) = setup(cx).await;
-    bar.update(cx, |bar, _| {
+    bar.update(cx, |bar, cx| {
         bar.sessions = vec![space(1, "a", &[]), space(2, "b", &[])];
         let (worker, waiting, failed, idle) = (
             ThreadId::new(),
@@ -740,6 +743,7 @@ async fn test_agents_wanting_attention(cx: &mut TestAppContext) {
         };
         assert_eq!(wanting(bar), vec!["failed"]);
         assert!(!bar.space_attention(id(1)));
+        assert_eq!(bar.badge(), (1, false));
 
         agents[0].status = AgentThreadStatus::Completed;
         agents.push(with_status(
@@ -755,6 +759,17 @@ async fn test_agents_wanting_attention(cx: &mut TestAppContext) {
             vec!["failed", "waiting", "worker"],
             "urgent first, then the one that finished"
         );
+        assert_eq!(bar.badge(), (3, true), "one waits for input");
+        let other_window = EntityId::from(99u64);
+        AppBadge::set(cx.entity_id(), Some(bar.badge()), cx);
+        AppBadge::set(other_window, Some((2, false)), cx);
+        assert_eq!(cx.global::<AppBadge>().shown, (5, true));
+        AppBadge::set(cx.entity_id(), None, cx);
+        assert_eq!(
+            cx.global::<AppBadge>().shown,
+            (2, false),
+            "a closed window's count goes"
+        );
         assert!(bar.space_attention(id(1)), "its space shows it");
 
         // An agent that is gone no longer counts.
@@ -764,10 +779,12 @@ async fn test_agents_wanting_attention(cx: &mut TestAppContext) {
         assert!(!bar.space_attention(id(1)));
 
         let terminal = EntityId::from(7u64);
-        bar.pinned_agents = vec![AgentPin::Terminal(terminal.as_u64())];
+        let lasting_id = uuid::Uuid::new_v4();
+        bar.pinned_agents = vec![AgentPin::Terminal(id(1), lasting_id)];
         let cli = AgentEntry {
             key: AgentKey::Terminal(terminal),
             conversation: Some("conv-9".into()),
+            lasting_id: Some(lasting_id),
             target: AgentTarget::AgentPanelTerminal(TerminalId::test_new()),
             ..agent(1, ThreadId::new(), "codex", "codex-work")
         };
@@ -849,7 +866,7 @@ async fn test_moving_spaces_up_and_down(cx: &mut TestAppContext) {
 }
 
 /// Dragging an agent session before another of its space puts it there,
-/// remembered; an agent running in a terminal can't move to another space.
+/// remembered.
 #[gpui::test]
 async fn test_dragging_agent_sessions(cx: &mut TestAppContext) {
     let (_, bar, _, cx) = setup(cx).await;
@@ -883,7 +900,7 @@ async fn test_dragging_agent_sessions(cx: &mut TestAppContext) {
         bar.drop_agent(
             &dragged(AgentKey::Thread(third), 1),
             id(1),
-            Some(AgentKey::Thread(first)),
+            Some(AgentPin::Thread(first)),
             window,
             cx,
         );
@@ -893,13 +910,19 @@ async fn test_dragging_agent_sessions(cx: &mut TestAppContext) {
         bar.drop_agent(
             &dragged(AgentKey::Thread(second), 1),
             id(1),
-            Some(AgentKey::Thread(third)),
+            Some(AgentPin::Thread(third)),
             window,
             cx,
         );
         assert_eq!(order(bar), vec!["second", "third", "first", "cli"]);
+        bar.drop_agent_on_space(&dragged(AgentKey::Thread(second), 1), id(1), window, cx);
+        assert_eq!(
+            order(bar),
+            vec!["second", "third", "first", "cli"],
+            "dropped on its own space's row: nothing changes"
+        );
         bar.drop_agent(
-            &dragged(AgentKey::Thread(first), 1),
+            &dragged(AgentKey::Thread(third), 1),
             id(1),
             None,
             window,
@@ -907,8 +930,8 @@ async fn test_dragging_agent_sessions(cx: &mut TestAppContext) {
         );
         assert_eq!(
             order(bar),
-            vec!["second", "third", "first", "cli"],
-            "dropped on its own space: nothing changes"
+            vec!["second", "first", "third", "cli"],
+            "after the last row"
         );
 
         bar.drop_agent(
@@ -918,13 +941,440 @@ async fn test_dragging_agent_sessions(cx: &mut TestAppContext) {
             window,
             cx,
         );
-        assert!(
-            bar.agents
-                .iter()
-                .all(|agent| agent.key != AgentKey::Terminal(terminal)
-                    || agent.workspace_id == id(2)),
-            "a terminal agent stays in its space"
+        assert_eq!(
+            order(bar),
+            vec!["second", "first", "third", "cli"],
+            "a terminal agent moves with its terminal, here not open"
         );
-        assert_eq!(order(bar), vec!["second", "third", "first", "cli"]);
+    });
+}
+
+/// Files dropped on a space are listed under it, each once and without
+/// folders; they are saved, found by the search, open in their space, and
+/// can be taken off.
+#[gpui::test]
+async fn test_files_dropped_on_a_space(cx: &mut TestAppContext) {
+    let (multi_workspace, bar, _, cx) = setup(cx).await;
+    let workspace =
+        multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+    let work = workspace.read_with(cx, |workspace, _| workspace.database_id().unwrap());
+    let file = PathBuf::from(path!("/work/a.txt"));
+    let saved = bar.update(cx, |bar, cx| {
+        bar.sessions.push(space(2, "blog", &[]));
+        assert_eq!(
+            files_only(vec![std::env::temp_dir(), file.clone()]),
+            vec![file.clone()],
+            "folders are left out"
+        );
+        bar.add_files(work, vec![file.clone()], cx);
+        bar.add_files(work, vec![file.clone()], cx);
+        assert_eq!(
+            bar.session(work).unwrap().files,
+            vec![file.clone()],
+            "each once"
+        );
+        bar.add_files(id(2), vec![PathBuf::from(path!("/blog/post.md"))], cx);
+
+        bar.filter = "a.txt".into();
+        assert!(bar.shows_session(work), "a space found by its file");
+        assert!(!bar.shows_session(id(2)));
+        bar.filter.clear();
+        bar.pinned_only = true;
+        assert!(
+            !bar.shows_file(work, &file),
+            "the Pinned chip shows agents only"
+        );
+        bar.pinned_only = false;
+        bar.serialized_state(cx).expect("saves")
+    });
+
+    let restored =
+        cx.update(|window, cx| cx.new(|cx| SessionBar::new(multi_workspace.clone(), window, cx)));
+    restored.update_in(cx, |bar, window, cx| {
+        bar.restore_serialized_state(&saved, window, cx);
+    });
+    cx.run_until_parked();
+    restored.update_in(cx, |bar, window, cx| {
+        assert_eq!(
+            bar.session(work).unwrap().files,
+            vec![file.clone()],
+            "saved"
+        );
+        bar.open_file(work, file.clone(), window, cx);
+    });
+    cx.run_until_parked();
+    workspace.read_with(cx, |workspace, cx| {
+        let opened = workspace.active_item(cx).expect("the file opens");
+        assert_eq!(opened.tab_content_text(0, cx), "a.txt");
+    });
+    restored.update(cx, |bar, cx| {
+        bar.remove_file(work, &file, cx);
+        assert!(bar.session(work).unwrap().files.is_empty());
+    });
+}
+
+/// A listed file takes its place among its space's agent sessions: dragged
+/// before one, or one dragged before it; files never placed come last.
+#[gpui::test]
+async fn test_files_between_agent_sessions(cx: &mut TestAppContext) {
+    let (_, bar, _, cx) = setup(cx).await;
+    bar.update_in(cx, |bar, window, cx| {
+        bar.sessions = vec![space(1, "a", &[])];
+        let (first, second) = (ThreadId::new(), ThreadId::new());
+        bar.agents = vec![
+            agent(1, first, "first", "claude-work"),
+            agent(1, second, "second", "claude-work"),
+        ];
+        bar.agents_order = bar.agents.iter().map(|agent| agent.key).collect();
+        let (notes, todo) = (PathBuf::from("/a/notes.md"), PathBuf::from("/a/todo.md"));
+        bar.add_files(id(1), vec![notes.clone(), todo.clone()], cx);
+        let rows = |bar: &SessionBar| {
+            let session = bar.session(id(1)).unwrap();
+            bar.space_rows(session)
+                .into_iter()
+                .map(|row| match row {
+                    SpaceRow::Agent(index) => bar.agents[index].title.to_string(),
+                    SpaceRow::File(index) => session.files[index]
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
+                    SpaceRow::Terminal(index) => bar.terminals[index].title.to_string(),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows(bar), ["first", "second", "notes.md", "todo.md"]);
+
+        bar.place_file(todo.clone(), id(1), Some(AgentPin::Thread(second)), cx);
+        assert_eq!(
+            rows(bar),
+            ["first", "todo.md", "second", "notes.md"],
+            "between agent sessions"
+        );
+        bar.place_file(notes.clone(), id(1), Some(AgentPin::Thread(first)), cx);
+        assert_eq!(rows(bar), ["notes.md", "first", "todo.md", "second"]);
+
+        let dragged = DraggedAgent {
+            key: AgentKey::Thread(second),
+            workspace_id: id(1),
+            title: "".into(),
+        };
+        let before_notes = Some(AgentPin::File(id(1), notes.clone()));
+        bar.drop_agent(&dragged, id(1), before_notes, window, cx);
+        assert_eq!(
+            rows(bar),
+            ["second", "notes.md", "first", "todo.md"],
+            "an agent session before a file"
+        );
+
+        bar.remove_file(id(1), &notes, cx);
+        assert!(
+            !bar.agent_order
+                .contains(&AgentPin::File(id(1), notes.clone())),
+            "its place goes with it"
+        );
+        assert_eq!(rows(bar), ["second", "first", "todo.md"]);
+    });
+}
+
+/// A terminal with no shell, as a tab of the editor area, and its row.
+fn terminal_in_editor(
+    workspace: &Entity<Workspace>,
+    title: &str,
+    cx: &mut VisualTestContext,
+) -> TerminalEntry {
+    workspace.update_in(cx, |workspace, window, cx| {
+        let project = workspace.project().clone();
+        let terminal = cx.new(|cx| {
+            terminal::TerminalBuilder::new_display_only(
+                terminal::terminal_settings::CursorShape::Block,
+                terminal::terminal_settings::AlternateScroll::On,
+                None,
+                0,
+                cx.background_executor(),
+                project.read(cx).path_style(cx),
+            )
+            .subscribe(cx)
+        });
+        let view = cx.new(|cx| {
+            TerminalView::new(
+                terminal,
+                workspace.weak_handle(),
+                workspace.database_id(),
+                project.downgrade(),
+                window,
+                cx,
+            )
+        });
+        workspace.active_pane().update(cx, |pane, cx| {
+            pane.add_item(Box::new(view.clone()), true, false, None, window, cx)
+        });
+        TerminalEntry {
+            target: AgentTarget::Terminal(view.clone()),
+            lasting_id: view.read(cx).lasting_id(),
+            under: None,
+            view,
+            workspace: workspace.weak_handle(),
+            workspace_id: workspace.database_id().unwrap(),
+            title: title.to_string().into(),
+            busy: false,
+        }
+    })
+}
+
+/// A terminal takes its place among its space's rows; dropped between two,
+/// it becomes the agent panel's own entry there, its shell still running.
+/// Its menu offers the moves from where it is.
+#[gpui::test]
+async fn test_terminals_among_rows_and_their_moves(cx: &mut TestAppContext) {
+    let (multi_workspace, bar, fs, cx) = setup(cx).await;
+    let workspace =
+        multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+    let work = workspace.read_with(cx, |workspace, _| workspace.database_id().unwrap());
+    let panel = workspace.update_in(cx, |workspace, window, cx| {
+        let panel = cx.new(|cx| AgentPanel::test_new(workspace, window, cx));
+        workspace.add_panel(panel.clone(), window, cx);
+        panel
+    });
+    let shell = terminal_in_editor(&workspace, "shell", cx);
+    let (view, terminal) = (
+        shell.view.clone(),
+        shell.view.read_with(cx, |view, _| view.terminal().clone()),
+    );
+    let (first, second) = (ThreadId::new(), ThreadId::new());
+    let rows = bar.update(cx, |bar, cx| {
+        bar.sessions = vec![space(work.into(), "work", &[])];
+        bar.agents = vec![
+            agent(work.into(), first, "first", "claude-work"),
+            agent(work.into(), second, "second", "claude-work"),
+        ];
+        bar.agents_order = bar.agents.iter().map(|agent| agent.key).collect();
+        bar.terminals = vec![shell];
+        let session = bar.session(work).unwrap();
+        let rows = bar.space_rows(session);
+        assert_eq!(
+            bar.terminal_moves(work, &view, cx)
+                .into_iter()
+                .map(|(label, _)| label.to_string())
+                .collect::<Vec<_>>(),
+            ["Move to Agent Panel", "first", "second"],
+            "from the editor: to the panel or under a session"
+        );
+        rows
+    });
+    assert_eq!(
+        rows,
+        [
+            SpaceRow::Agent(0),
+            SpaceRow::Agent(1),
+            SpaceRow::Terminal(0)
+        ],
+        "never placed, last"
+    );
+
+    bar.update_in(cx, |bar, window, cx| {
+        let before = Some(AgentPin::Thread(second));
+        bar.drop_terminal(view.clone(), work, TerminalDrop::Place(before), window, cx)
+    });
+    cx.run_until_parked();
+    bar.update(cx, |bar, cx| {
+        let session = bar.session(work).unwrap();
+        assert_eq!(
+            bar.space_rows(session),
+            [
+                SpaceRow::Agent(0),
+                SpaceRow::Terminal(0),
+                SpaceRow::Agent(1)
+            ],
+            "where it was dropped"
+        );
+        assert_eq!(
+            bar.terminal_moves(work, &view, cx)
+                .into_iter()
+                .map(|(label, _)| label.to_string())
+                .collect::<Vec<_>>(),
+            ["first", "second", "Move to Editor"],
+            "from the panel: under a session or to the editor"
+        );
+    });
+    panel.read_with(cx, |panel, cx| {
+        assert_eq!(panel.terminal_place(&view, cx), TerminalPlace::Panel);
+    });
+
+    // Its place is saved, by its lasting ID, and comes back.
+    let saved = bar.update(cx, |bar, cx| bar.serialized_state(cx).unwrap());
+    let restored =
+        cx.update(|window, cx| cx.new(|cx| SessionBar::new(multi_workspace.clone(), window, cx)));
+    restored.update_in(cx, |restored, window, cx| {
+        restored.restore_serialized_state(&saved, window, cx);
+        assert!(
+            restored
+                .agent_order
+                .contains(&AgentPin::Terminal(work, view.read(cx).lasting_id()))
+        );
+    });
+
+    // A terminal under an agent session goes right below it.
+    let docked = terminal_in_editor(&workspace, "docked", cx);
+    bar.update(cx, |bar, _| {
+        bar.terminals.push(TerminalEntry {
+            under: Some(first),
+            ..docked
+        });
+        let session = bar.session(work).unwrap();
+        assert_eq!(
+            bar.space_rows(session),
+            [
+                SpaceRow::Agent(0),
+                SpaceRow::Terminal(1),
+                SpaceRow::Terminal(0),
+                SpaceRow::Agent(1),
+            ],
+        );
+    });
+    assert!(workspace.read_with(cx, |workspace, cx| {
+        workspace
+            .items_of_type::<TerminalView>(cx)
+            .all(|item| item != view)
+    }));
+
+    // Dropped on an agent session (its row, or its tab from the editor area),
+    // it goes under it; on the space, it is the panel's own again, last. Not
+    // into a space that isn't open.
+    let place = |cx: &mut VisualTestContext| {
+        panel.read_with(cx, |panel, cx| panel.terminal_place(&view, cx))
+    };
+    bar.update_in(cx, |bar, window, cx| {
+        bar.drop_terminal(view.clone(), work, TerminalDrop::Under(first), window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(place(cx), TerminalPlace::Under(first));
+    bar.update_in(cx, |bar, window, cx| {
+        bar.drop_terminal(view.clone(), id(99), TerminalDrop::Place(None), window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        place(cx),
+        TerminalPlace::Under(first),
+        "not into a space that isn't open"
+    );
+    bar.update_in(cx, |bar, window, cx| {
+        bar.drop_terminal(view.clone(), work, TerminalDrop::Place(None), window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(place(cx), TerminalPlace::Panel);
+    bar.read_with(cx, |bar, cx| {
+        let pin = AgentPin::Terminal(work, view.read(cx).lasting_id());
+        assert!(bar.agent_order.last() == Some(&pin), "last in its space");
+    });
+
+    // Its row dragged into the editor area: taken from the panel, a tab there.
+    let dragged = bar.read_with(cx, |bar, _| SessionBar::terminal_drag(&bar.terminals[0]));
+    let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+    pane.update_in(cx, |pane, window, cx| {
+        pane.handle_panel_item_drop(&dragged, window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(place(cx), TerminalPlace::Elsewhere);
+    assert!(
+        pane.read_with(cx, |pane, _| pane.index_for_item(&view).is_some()),
+        "in the editor area"
+    );
+    view.read_with(cx, |view, _| assert_eq!(view.terminal(), &terminal));
+
+    // Dropped on another space: taken from this one, the other's panel's own,
+    // that space's from then on (its links open there, it is saved there).
+    let project = Project::test(fs, [path!("/work").as_ref()], cx).await;
+    let other = multi_workspace.update_in(cx, |mw, window, cx| {
+        mw.test_add_workspace(project, window, cx)
+    });
+    other.update(cx, |workspace, _| workspace.set_random_database_id());
+    let other_id = other.read_with(cx, |workspace, _| workspace.database_id().unwrap());
+    let other_panel = other.update_in(cx, |workspace, window, cx| {
+        let panel = cx.new(|cx| AgentPanel::test_new(workspace, window, cx));
+        workspace.add_panel(panel.clone(), window, cx);
+        panel
+    });
+    bar.update_in(cx, |bar, window, cx| {
+        bar.sessions.push(space(other_id.into(), "other", &[]));
+        bar.drop_terminal(
+            view.clone(),
+            other_id,
+            TerminalDrop::Place(None),
+            window,
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    assert!(
+        pane.read_with(cx, |pane, _| pane.index_for_item(&view).is_none()),
+        "out of the first space"
+    );
+    other_panel.read_with(cx, |panel, cx| {
+        assert_eq!(panel.terminal_place(&view, cx), TerminalPlace::Panel)
+    });
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.workspace(), &other.downgrade());
+        assert_eq!(view.terminal(), &terminal, "the same terminal");
+    });
+}
+
+/// A file row opens the file in its space's agent panel.
+#[gpui::test]
+async fn test_file_rows_open_in_the_agent_panel(cx: &mut TestAppContext) {
+    let (multi_workspace, bar, _, cx) = setup(cx).await;
+    let workspace =
+        multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+    let work = workspace.read_with(cx, |workspace, _| workspace.database_id().unwrap());
+    let panel = workspace.update_in(cx, |workspace, window, cx| {
+        let panel = cx.new(|cx| AgentPanel::test_new(workspace, window, cx));
+        workspace.add_panel(panel.clone(), window, cx);
+        panel
+    });
+    let file = PathBuf::from(path!("/work/a.txt"));
+    bar.update_in(cx, |bar, window, cx| {
+        bar.add_files(work, vec![file.clone()], cx);
+        bar.open_file_in_panel(work, file.clone(), window, cx);
+    });
+    cx.run_until_parked();
+    panel.read_with(cx, |panel, _| {
+        assert_eq!(panel.shown_file(), Some(file.as_path()));
+    });
+    assert!(
+        workspace.read_with(cx, |workspace, cx| workspace.active_item(cx).is_none()),
+        "not in the editor area"
+    );
+}
+
+/// Files dragged from the project panel or a tab come in full, without
+/// folders.
+#[gpui::test]
+async fn test_dragged_files_come_in_full(cx: &mut TestAppContext) {
+    let (_, bar, fs, cx) = setup(cx).await;
+    fs.as_fake()
+        .insert_tree(path!("/work/src"), json!({ "main.rs": "" }))
+        .await;
+    cx.run_until_parked();
+    bar.read_with(cx, |bar, cx| {
+        let paths = bar.dragged_files(
+            |project, cx| {
+                let worktree_id = project.worktrees(cx).next().unwrap().read(cx).id();
+                ["a.txt", "src", "src/main.rs"]
+                    .into_iter()
+                    .map(|path| ProjectPath {
+                        worktree_id,
+                        path: util::rel_path::rel_path(path).into(),
+                    })
+                    .collect()
+            },
+            cx,
+        );
+        assert_eq!(
+            paths,
+            [
+                PathBuf::from(path!("/work/a.txt")),
+                PathBuf::from(path!("/work/src/main.rs"))
+            ]
+        );
     });
 }

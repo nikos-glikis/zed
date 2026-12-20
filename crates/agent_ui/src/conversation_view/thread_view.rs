@@ -55,7 +55,8 @@ use util::markdown::source_position_from_fragment;
 use workspace::{OpenOptions, SERIALIZATION_THROTTLE_TIME};
 
 use super::elicitation::{
-    ElicitationCard, ElicitationCardHandlers, ElicitationFormState, should_render_elicitation,
+    ElicitationCard, ElicitationCardHandlers, ElicitationFormState, reply_asks,
+    should_render_elicitation,
 };
 use super::subagent_card::{
     AcpSubagentCard, SubagentCardId, SubagentCardState, SubagentStatus, acp_subagent_card,
@@ -8544,6 +8545,14 @@ impl ThreadView {
         _window: &Window,
         cx: &Context<Self>,
     ) -> Div {
+        let reply = entry_ix
+            .checked_sub(1)
+            .and_then(|ix| self.thread.read(cx).entries().get(ix));
+        let said_in_reply = matches!(
+            reply,
+            Some(AgentThreadEntry::AssistantMessage(reply))
+                if reply_asks(&reply.to_markdown(cx), &elicitation.request.message)
+        );
         ElicitationCard::new(
             entry_ix,
             elicitation,
@@ -8551,6 +8560,7 @@ impl ThreadView {
             self.elicitation_form_states.get(&elicitation.id),
             self.elicitation_card_handlers(cx),
         )
+        .said_in_reply(said_in_reply)
         .render(cx)
     }
 

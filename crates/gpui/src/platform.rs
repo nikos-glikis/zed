@@ -572,6 +572,12 @@ pub trait Platform: 'static {
         _ = (identifier, name);
     }
 
+    /// Shows a count on the app's dock or taskbar icon (hidden at 0), and
+    /// marks the app urgent. No-op where the platform has no such badge.
+    fn set_app_badge(&self, count: usize, urgent: bool) {
+        _ = (count, urgent);
+    }
+
     /// Posts a notification to the operating system's notification center.
     ///
     /// Posting a notification whose [`SystemNotification::tag`] matches an

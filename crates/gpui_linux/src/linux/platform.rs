@@ -100,6 +100,8 @@ pub(crate) struct LinuxCommon {
     pub(crate) signal: LoopSignal,
     pub(crate) menus: Vec<OwnedMenu>,
     app_name: Option<String>,
+    app_id: Option<String>,
+    app_badge: Option<futures::channel::mpsc::UnboundedSender<(usize, bool)>>,
     system_notifications: crate::linux::system_notifications::SystemNotificationState,
     #[cfg_attr(
         not(all(target_os = "linux", any(feature = "wayland", feature = "x11"))),
@@ -151,6 +153,8 @@ impl LinuxCommon {
             signal,
             menus: Vec::new(),
             app_name: None,
+            app_id: None,
+            app_badge: None,
             system_notifications: crate::linux::system_notifications::SystemNotificationState::new(
             ),
             power_sender,
@@ -996,8 +1000,25 @@ impl Platform for LinuxPlatform {
         });
     }
 
-    fn set_app_identity(&self, _identifier: &str, name: &str) {
-        self.with_common(|common| common.app_name = Some(name.to_string()));
+    fn set_app_identity(&self, identifier: &str, name: &str) {
+        self.with_common(|common| {
+            common.app_name = Some(name.to_string());
+            common.app_id = Some(identifier.to_string());
+        });
+    }
+
+    fn set_app_badge(&self, count: usize, urgent: bool) {
+        self.with_common(|common| {
+            #[cfg(any(feature = "wayland", feature = "x11"))]
+            if common.app_badge.is_none()
+                && let Some(app_id) = &common.app_id
+            {
+                common.app_badge = Some(crate::linux::launcher_entry::start(app_id.clone()));
+            }
+            if let Some(sender) = &common.app_badge {
+                sender.unbounded_send((count, urgent)).ok();
+            }
+        });
     }
 
     fn show_system_notification(&self, notification: gpui::SystemNotification) {

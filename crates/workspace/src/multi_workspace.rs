@@ -19,6 +19,7 @@ use util::ResultExt;
 use util::path_list::PathList;
 use zed_actions::agents_sidebar::ToggleThreadSwitcher;
 
+use crate::ItemHandle;
 use agent_settings::AgentSettings;
 use settings::SidebarDockPosition;
 use ui::{ContextMenu, right_click_menu};
@@ -141,6 +142,24 @@ pub enum SidebarEvent {
     SerializeNeeded,
 }
 
+/// Adds the window's sidebar's entries for an item to a menu of it, such as
+/// its tab's.
+pub fn extend_item_menu(
+    item: &dyn ItemHandle,
+    menu: ContextMenu,
+    window: &Window,
+    cx: &App,
+) -> ContextMenu {
+    let multi_workspace = window.root::<MultiWorkspace>().flatten();
+    match multi_workspace
+        .as_ref()
+        .and_then(|multi_workspace| multi_workspace.read(cx).sidebar())
+    {
+        Some(sidebar) => sidebar.extend_item_menu(item, menu, cx),
+        None => menu,
+    }
+}
+
 pub trait Sidebar: Focusable + Render + EventEmitter<SidebarEvent> + Sized {
     fn width(&self, cx: &App) -> Pixels;
     fn set_width(&mut self, width: Option<Pixels>, cx: &mut Context<Self>);
@@ -182,6 +201,18 @@ pub trait Sidebar: Focusable + Render + EventEmitter<SidebarEvent> + Sized {
     /// Activates the next agent that needs the user.
     fn activate_next_attention(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
 
+    /// Adds the sidebar's own entries for an item to a menu of it, such as
+    /// its tab's.
+    fn extend_item_menu(
+        &self,
+        _this: WeakEntity<Self>,
+        _item: &dyn ItemHandle,
+        menu: ContextMenu,
+        _cx: &App,
+    ) -> ContextMenu {
+        menu
+    }
+
     /// Starts renaming the session or group under the mouse, or else the active session.
     fn rename_session(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
 
@@ -217,6 +248,7 @@ pub trait SidebarHandle: 'static + Send + Sync {
     fn cycle_thread(&self, forward: bool, window: &mut Window, cx: &mut App);
     fn activate_session(&self, index: usize, window: &mut Window, cx: &mut App);
     fn activate_next_attention(&self, window: &mut Window, cx: &mut App);
+    fn extend_item_menu(&self, item: &dyn ItemHandle, menu: ContextMenu, cx: &App) -> ContextMenu;
     fn rename_session(&self, window: &mut Window, cx: &mut App);
     fn open_new_panel(&self, window: &mut Window, cx: &mut App);
 
@@ -310,6 +342,11 @@ impl<T: Sidebar> SidebarHandle for Entity<T> {
                 this.activate_session(index, window, cx);
             });
         });
+    }
+
+    fn extend_item_menu(&self, item: &dyn ItemHandle, menu: ContextMenu, cx: &App) -> ContextMenu {
+        self.read(cx)
+            .extend_item_menu(self.downgrade(), item, menu, cx)
     }
 
     fn activate_next_attention(&self, window: &mut Window, cx: &mut App) {

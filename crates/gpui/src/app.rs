@@ -2208,6 +2208,13 @@ impl App {
         self.platform.set_app_identity(identifier, name);
     }
 
+    /// Shows a count on the app's dock or taskbar icon (hidden at 0), and
+    /// marks the app urgent. Only on Linux docks that read Ubuntu's launcher
+    /// entries (Ubuntu Dock, Dash to Dock, KDE Plasma, Plank) for now.
+    pub fn set_app_badge(&self, count: usize, urgent: bool) {
+        self.platform.set_app_badge(count, urgent);
+    }
+
     /// Posts a notification to the operating system's notification center.
     ///
     /// Posting a notification whose [`SystemNotification::tag`] matches an

@@ -829,6 +829,8 @@ pub struct ConversationView {
     recovery: Option<ThreadRecovery>,
     saved_submissions: Vec<SavedSubmission>,
     pending_selections: Vec<AgentContextSelection>,
+    /// Files dropped while the thread loads, with the worktrees added for them.
+    pending_files: Vec<(Vec<project::ProjectPath>, Vec<Entity<project::Worktree>>)>,
     focus_handle: FocusHandle,
     notification_tag: Option<NotificationTag>,
     notification_for_action: bool,
@@ -1174,6 +1176,7 @@ impl ConversationView {
             recovery: None,
             saved_submissions: Vec::new(),
             pending_selections: Vec::new(),
+            pending_files: Vec::new(),
             notification_tag: None,
             notification_for_action: false,
             notification_subscriptions: Vec::new(),
@@ -1552,6 +1555,13 @@ impl ConversationView {
                                     for selection in std::mem::take(&mut this.pending_selections) {
                                         editor.insert_selections(selection, window, cx);
                                     }
+                                });
+                            });
+                        }
+                        for (paths, added_worktrees) in std::mem::take(&mut this.pending_files) {
+                            current.update(cx, |thread, cx| {
+                                thread.message_editor.update(cx, |editor, cx| {
+                                    editor.insert_dragged_files(paths, added_worktrees, window, cx);
                                 });
                             });
                         }
@@ -4025,8 +4035,9 @@ impl ConversationView {
         }
     }
 
+    /// Files dropped while the thread still loads wait for its message editor.
     pub(crate) fn insert_dragged_files(
-        &self,
+        &mut self,
         paths: Vec<project::ProjectPath>,
         added_worktrees: Vec<Entity<project::Worktree>>,
         window: &mut Window,
@@ -4039,6 +4050,8 @@ impl ConversationView {
                     editor.focus_handle(cx).focus(window, cx);
                 })
             });
+        } else {
+            self.pending_files.push((paths, added_worktrees));
         }
     }
 
@@ -10040,6 +10053,54 @@ pub(crate) mod tests {
             assert_eq!(
                 thread_session, resume_session_id,
                 "the live AcpThread should hold the resumed session id"
+            );
+        });
+    }
+
+    /// A file dropped on a session that is still loading, such as from its
+    /// row in the session bar, lands in its message once it loads.
+    #[gpui::test]
+    async fn test_files_dropped_while_loading_wait_for_the_thread(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let connection = StubAgentConnection::new().with_supports_load_session(true);
+        let (server, fail) = FlakyAgentServer::new(connection);
+        let (conversation_view, cx) = setup_conversation_view(server, cx).await;
+        let project = conversation_view.read_with(cx, |view, _| view.project.clone());
+        let fs = project.read_with(cx, |project, _| project.fs().clone());
+        fs.as_fake()
+            .insert_tree(util::path!("/work"), json!({ "notes.md": "hello" }))
+            .await;
+        let (worktree, _) = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree(util::path!("/work"), true, cx)
+            })
+            .await
+            .unwrap();
+        // The worktree finds the file.
+        cx.run_until_parked();
+        let notes = project::ProjectPath {
+            worktree_id: worktree.read_with(cx, |worktree, _| worktree.id()),
+            path: util::rel_path::rel_path("notes.md").into(),
+        };
+
+        conversation_view.update_in(cx, |view, window, cx| {
+            assert!(view.active_thread().is_none());
+            view.insert_dragged_files(vec![notes], Vec::new(), window, cx);
+            assert_eq!(view.pending_files.len(), 1, "waits for the thread");
+        });
+
+        fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        conversation_view.update_in(cx, |view, window, cx| view.retry_connection(window, cx));
+        cx.run_until_parked();
+
+        conversation_view.read_with(cx, |view, _| assert!(view.pending_files.is_empty()));
+        let editor = message_editor(&conversation_view, cx);
+        editor.read_with(cx, |editor, cx| {
+            assert!(
+                editor.text(cx).contains("notes.md"),
+                "the file is in the message: {:?}",
+                editor.text(cx)
             );
         });
     }

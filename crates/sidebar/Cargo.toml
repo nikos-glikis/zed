@@ -42,6 +42,7 @@ remote.workspace = true
 remote_connection.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+uuid.workspace = true
 settings.workspace = true
 telemetry.workspace = true
 terminal_view.workspace = true
@@ -81,4 +82,5 @@ remote = { workspace = true, features = ["test-support"] }
 remote_connection = { workspace = true, features = ["test-support"] }
 remote_server = { workspace = true, features = ["test-support"] }
 settings = { workspace = true, features = ["test-support"] }
+terminal.workspace = true
 workspace = { workspace = true, features = ["test-support"] }

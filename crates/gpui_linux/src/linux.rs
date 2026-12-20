@@ -2,6 +2,8 @@ mod dispatcher;
 mod display_connection;
 mod headless;
 mod keyboard;
+#[cfg(any(feature = "wayland", feature = "x11"))]
+mod launcher_entry;
 mod platform;
 #[cfg(any(feature = "wayland", feature = "x11"))]
 mod power;

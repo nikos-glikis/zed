@@ -1,6 +1,6 @@
 # Release checklist
 
-Date: 2026-12-18
+Date: 2026-12-18, updated 2026-12-20
 
 Run this before using a new build daily, and after every rebase onto a newer Zed. It has two parts: the automated tests, and then what only a person at the screen can check. The changes are described in `2026-12-15-changes-from-stock-zed.md`.
 
@@ -11,21 +11,27 @@ The compiler catches renamed and removed Zed APIs. It does not catch changed beh
 Run them with one command (about 10 minutes the first time, while it builds):
 
 ```
-cargo test -p sidebar -p workspace -p terminal -p db -p agent_ui -p worktree -p editor -p acp_thread -p agent_servers -p agent_settings -- session_bar::tests fork_tests resume_tests busy_tests backup::tests account_tests agent_order::tests test_spaces_on_the_same_folders test_saving_a_workspace_marks test_single_file_worktree_sees test_go_to_hunk_continues test_restore_replayed_images test_known_agent_logo test_max_idle_retained_threads test_symbol_name test_agent_code_span_resolver test_definition_line test_shell_quote
+cargo test -p sidebar -p workspace -p terminal -p terminal_view -p gpui_linux -p db -p agent_ui -p worktree -p editor -p acp_thread -p agent_servers -p agent_settings -- session_bar::tests fork_tests resume_tests busy_tests backup::tests account_tests agent_order::tests test_spaces_on_the_same_folders test_saving_a_workspace_marks test_single_file_worktree_sees test_go_to_hunk_continues test_restore_replayed_images test_known_agent_logo test_max_idle_retained_threads test_symbol_name test_agent_code_span_resolver test_definition_line test_shell_quote test_files_dropped_while_loading test_terminal_moves_keep_the_terminal test_files_open_in_the_panel test_panel_files_save_on_close test_lasting_id_survives_a_restart test_left_draft_with_text_survives_a_restart a_dock_gets_the_count_and_urgency the_question_shows_once
 ```
 
 Every test should pass. Zed's own suites are larger and slower. Run the affected crate's full suite once after a rebase, for example `cargo test -p sidebar`. One stock test fails by design: `test_workspace_assignment` (workspace persistence) expects saving a workspace to delete another on the same folders, which the fork no longer does, so that spaces can share folders.
 
 | Area | Tests | Where |
 |---|---|---|
-| Spaces in the bar: only the space you switch to is added; two spaces on one folder get unique names ("work 2"); numbering order with labels; saved state comes back after a restart (terminal pins dropped); closing a space. Labels: add, remove, delete, reorder, drag between labels, old single groups become labels; label and Pinned chips. Filtering: hidden profiles, the search's own profiles, a space shown through a matching agent. Search: words across a row and its space, each search option, History fallback ("Other threads": matching, not open, newest first). Agents list order: pinned, space, dragged; dragging agent sessions within a space (a terminal agent can't change space). The "New" wizard: steps, choices, the likeliest highlighted, Esc back. Needs-you order for `ctrl-alt-u` and the space's dot; a terminal agent's pin moving to its conversation. What F2 renames; Move Up/Down within a label | `session_bar::tests` (18) | `crates/sidebar/src/session_bar_tests.rs` |
-| Opening a folder keeps the space and its tabs; a new space on the same folder; back/forward between files and agent sessions, between two agent sessions, skipping closed ones; dropping a terminal from the agent panel onto a pane; the hidden editor area comes back with a file and is kept per space | `fork_tests` (7) | `crates/workspace/src/fork_tests.rs` |
+| Spaces in the bar: only the space you switch to is added; two spaces on one folder get unique names ("work 2"); numbering order with labels; saved state comes back after a restart (terminal pins dropped); closing a space. Labels: add, remove, delete, reorder, drag between labels, old single groups become labels; label and Pinned chips. Filtering: hidden profiles, the search's own profiles, a space shown through a matching agent. Search: words across a row and its space, each search option, History fallback ("Other threads": matching, not open, newest first). Agents list order: pinned, space, dragged; dragging agent sessions within a space (a terminal agent can't change space). The "New" wizard: steps, choices, the likeliest highlighted, Esc back. Needs-you order for `ctrl-alt-u` and the space's dot; a terminal agent's pin moving to its conversation. What F2 renames; Move Up/Down within a label. Files in a space: each once, no folders, saved, found by the search, opened in its space, removed; placed between agent sessions and agent sessions between files; files dragged from the project panel or a tab come in full, without folders; a file row opens in the agent panel, not the editor. Terminals among a space's rows; one dropped between rows becomes the agent panel's own entry there, the same terminal; the moves its menu offers from where it is; a terminal's place saved by its lasting ID and back after a restore; a terminal under an agent session listed right below it | `session_bar::tests` (23) | `crates/sidebar/src/session_bar_tests.rs` |
+| Opening a folder keeps the space and its tabs; a new space on the same folder; back/forward between files and agent sessions, between two agent sessions, skipping closed ones; dropping a terminal from the agent panel onto a pane, and onto the pane it is already in (it stays); the hidden editor area comes back with a file and is kept per space | `fork_tests` (7) | `crates/workspace/src/fork_tests.rs` |
 | Resuming CLI agents: Codex timestamps, `codex resume <id>`, a new Codex finds its conversation, a resumed one takes the newest; Claude only once its transcript exists; OpenCode from arguments or its database | `resume_tests` (6) | `crates/terminal/src/pty_info.rs` |
 | A terminal is busy while a command runs and idle after it, with a real bash | `busy_tests` (1) | `crates/terminal/src/terminal.rs` |
 | Backups: what is kept (last 10, one a day for a week, other folders untouched), a consistent copy of an open database, restore instructions, newest first | `backup::tests` (4) | `crates/db/src/backup.rs` |
 | Agent login shown on hover: Claude from `CLAUDE_CONFIG_DIR`, none for an API key login; Codex from its ID token; `~/` in a folder variable | `account_tests` (3) | `crates/agent_ui/src/agent_connection_store.rs` |
 | A file opened from outside the project keeps reloading after being replaced more than once | `test_single_file_worktree_sees_…` (1) | `crates/worktree/tests/integration/worktree_tests.rs` |
 | Spaces on the same folders are all saved; saving a workspace marks its session as the one to restore (the safer restore) | `test_spaces_on_the_same_folders…`, `test_saving_a_workspace_marks…` (2) | `crates/workspace/src/persistence.rs` |
+| A file dropped on an agent session that is still loading lands in its message once it loads | `test_files_dropped_while_loading…` (1) | `crates/agent_ui/src/conversation_view.rs` |
+| A question the agent's reply already asks, or a field titled with it, shows once in the input card | `the_question_shows_once` (1) | `crates/agent_ui/src/conversation_view/elicitation.rs` |
+| The dock badge: what a dock gets on D-Bus (app, count, urgent); needs `dbus-daemon` installed. The bar's count (agents that need you, urgent while one waits for input), added up over windows, is in `test_agents_wanting_attention` | `a_dock_gets_the_count_and_urgency` (1) | `crates/gpui_linux/src/linux/launcher_entry.rs` |
+| A draft with text the user left for something else is open again after a restart, with its text; an empty one is not kept | `test_left_draft_with_text_survives_a_restart` (1) | `crates/agent_ui/src/agent_panel.rs` |
+| A terminal saved and restored keeps its lasting ID; the one saved under its old item goes | `test_lasting_id_survives_a_restart` (1) | `crates/terminal_view/src/terminal_view.rs` |
+| Terminal moves (under an agent session, the panel's own entry, the editor area, another space, which it then belongs to) keep the same terminal and its lasting ID, which a docked terminal saves and the panel uses as its own ID; toggle zoom makes the terminals under a session large and back, and showing the session again makes them small. A file in the agent panel: shown, the same editor when opened again, saved, closed; autosaved after the delay; closing the window asks about it with autosave off (Cancel keeps the window), saves it with autosave on | `test_terminal_moves_keep_the_terminal`, `test_files_open_in_the_panel`, `test_panel_files_save_on_close…` (3) | `crates/agent_ui/src/agent_panel.rs` |
 | Agent order in the pickers: moved, dragged, unmoved after, a missing agent keeps its place | `agent_order::tests` (1) | `crates/agent_ui/src/agent_order.rs` |
 | F7 past the last change opens the next changed file: path order, deleted and unchanged skipped, untracked last, wraps; back the other way | `test_go_to_hunk_continues_…` (1) | `crates/editor/src/editor_tests.rs` |
 | Earlier tests: images after reopening a Codex thread, agent logos, idle threads setting, links to symbols, files and paths in agent messages, shell quoting of resume commands | 9 tests | `acp_thread`, `agent_servers`, `agent_settings`, `agent_ui/conversation_view.rs`, `terminal` |
@@ -40,10 +46,14 @@ Test the tests: each of the following was checked to fail when the fix or behavi
 - Label chips.
 - Pinned agents first.
 - Finished agents wanting attention.
+- The dock badge's urgent mark.
+- A panel item dropped on its own pane staying there.
 - Esc from a space's agent picker.
 - The hidden editor area kept per space.
 - The session-to-restore mark.
 - F7 skipping deleted files.
+- Files in a space listed once, found by the search, and placed between agent sessions; folders from the project panel left out; files dropped on a loading agent session waiting for it.
+- File rows opening in the agent panel; terminals among a space's rows; toggle zoom making docked terminals large; a moved terminal taken out of where it was; a terminal moved to another space still pointing at the first; a panel's unsaved files left out of closing; no autosave after the delay; a restored terminal without its lasting ID; a terminal moved into the panel with a new ID; docked terminals not below their agent session; left drafts not saved.
 
 The busy-terminal test passes even without the re-check fix (`check_again`): the race it fixes is too narrow to reproduce in a test. Check that one by hand (below).
 
@@ -68,12 +78,24 @@ Use a copy of your data for the first run of a new build: `zed --user-data-dir <
 ### Agents and terminals in the bar
 - [ ] Agent panel threads and CLI agents (`codex`, `claude`, `opencode`) in terminals are listed under their space, with logo and profile. Hover shows the login (email, plan).
 - [ ] Status colors: working spinner; red while waiting for input; blue when it finished while you looked elsewhere, cleared after about a second of looking. `ctrl-alt-u` jumps to the next one.
+- [ ] With dock badges on (Ubuntu Dock: `gsettings set org.gnome.shell.extensions.dash-to-dock show-icons-emblems true`; KDE and Plank show them already), Zed's icon shows how many agents need you, and wiggles while one waits for input.
 - [ ] OS notification when a CLI agent finishes while you are not looking; clicking it jumps there.
 - [ ] Plain terminals: orange while a command runs, grey after. Run `sleep 3` and a few `seq 1 30000`: each ends grey.
 - [ ] Search box: words across names, folders and conversation IDs; "Other threads" from History; the gear options.
 - [ ] Drag an agent session to another space: it moves, the conversation is kept.
 - [ ] Pin an agent: it goes first; closing it asks.
 - [ ] No empty "New Agent Thread" rows from spaces loading in the background.
+- [ ] Files in a space: drop a file on a space from the project panel, a tab and the file manager (a folder does nothing); click it, it opens in that space; × removes it; it is back after a restart. Right-click it: Copy Path, Open in Default App and Reveal in File Manager work.
+- [ ] Drag a listed file to where two rows meet: a line shows (no tint), it goes there. The same for an agent session between files. The order is back after a restart.
+- [ ] Click a listed file: it shows in the agent panel, row outlined, title with a dot while edited; `ctrl-s` saves; clicking the agent session brings it back. Right-click → Open in Editor opens it in the editor area. With `autosave` off: × on an edited file asks to save, unless the file is also open in the editor area (the edits stay there); quitting asks about it too. With `after_delay`: it saves a moment after typing stops.
+- [ ] Terminal row menu: Move to Agent Panel, Move Under ▸ a session, Move to Editor, Show Large. Drag a terminal row onto an agent session and between rows. Each time the same shell, with its output (run `seq 1 5` first).
+- [ ] Put terminals of each kind (editor, bottom dock, the panel's own, under an agent session) between rows, restart: each is where it was. A terminal under an agent session is listed right below it, indented.
+- [ ] Right-click a terminal's tab (editor area, terminal dock, under a session): the moves are there (Move to Agent Panel, Move Under ▸, Move to Editor, Show Large). The agent panel's `⋯` offers them for the terminal filling it.
+- [ ] Drag a terminal tab from the editor area onto an agent session: it goes under it; onto the space: the panel's own, last. Drag a terminal row into the editor area: it moves there.
+- [ ] Drag a terminal row, or an agent running in a terminal, onto another space: it moves there, still running; clicking a file path in it opens the file in that space.
+- [ ] Codex asking a question with choices: the question shows in its reply, and the card shows only the choices.
+- [ ] F11 (or your toggle-zoom key) in a terminal under an agent session: it fills the panel; again, small. Clicking the agent session in the bar shows the conversation.
+- [ ] Drop a file from the project panel, and a listed one, on an agent panel session (the row is tinted) (an `@` mention appears, also on one not loaded yet), on a CLI agent and on a plain terminal (the path is typed in).
 
 ### Agent panel
 - [ ] Terminals under an agent session: `` ctrl-alt-` `` shows them, they survive a restart, and `exit` closes them.

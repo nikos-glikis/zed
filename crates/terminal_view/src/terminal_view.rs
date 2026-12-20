@@ -149,6 +149,12 @@ pub struct TerminalView {
     show_workspace_actions: Option<bool>,
     /// Its owner restores it, so the pane holding it does not save it.
     saved_by_owner: bool,
+    /// Stays the same across restarts and moves, unlike its entity and item
+    /// IDs: whoever saves the terminal saves it too.
+    lasting_id: uuid::Uuid,
+    /// The item ID it was restored or last saved under, whose saved
+    /// details go once it is saved under its new one.
+    saved_item_id: Option<workspace::ItemId>,
     blinking_terminal_enabled: bool,
     needs_serialize: bool,
     custom_title: Option<String>,
@@ -296,6 +302,8 @@ impl TerminalView {
             read_only: false,
             show_workspace_actions: None,
             saved_by_owner: false,
+            lasting_id: uuid::Uuid::new_v4(),
+            saved_item_id: None,
             workspace_id,
             show_breadcrumbs: TerminalSettings::get_global(cx).toolbar.breadcrumbs,
             block_below_cursor: None,
@@ -387,6 +395,56 @@ impl TerminalView {
 
     pub fn set_saved_by_owner(&mut self, saved_by_owner: bool) {
         self.saved_by_owner = saved_by_owner;
+        // Moved to a pane that saves it.
+        self.needs_serialize = !saved_by_owner;
+    }
+
+    pub fn lasting_id(&self) -> uuid::Uuid {
+        self.lasting_id
+    }
+
+    pub fn workspace(&self) -> &WeakEntity<Workspace> {
+        &self.workspace
+    }
+
+    /// Points the terminal at the space it is put in, from another one too:
+    /// its links open there, drops and splits use its project, and it is
+    /// saved with it.
+    pub fn move_to_workspace(
+        &mut self,
+        workspace: WeakEntity<Workspace>,
+        project: WeakEntity<Project>,
+        workspace_id: Option<WorkspaceId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.workspace != workspace {
+            self._terminal_subscriptions =
+                subscribe_for_terminal_events(&self.terminal, workspace.clone(), window, cx);
+            self.workspace = workspace;
+            self.project = project;
+        }
+        if self.terminal().read(cx).task().is_none() {
+            if let Some((new_id, old_id)) = workspace_id.zip(self.workspace_id)
+                && new_id != old_id
+            {
+                log::debug!(
+                    "Updating workspace id for the terminal, old: {old_id:?}, new: {new_id:?}",
+                );
+                let db = TerminalDb::global(cx);
+                let entity_id = cx.entity_id().as_u64();
+                cx.background_spawn(async move {
+                    db.update_workspace_id(new_id, old_id, entity_id).await
+                })
+                .detach();
+            }
+            self.workspace_id = workspace_id;
+        }
+    }
+
+    /// Set by whoever restores the terminal, to the ID it saved.
+    pub fn set_lasting_id(&mut self, lasting_id: uuid::Uuid) {
+        self.lasting_id = lasting_id;
     }
 
     pub fn saved_by_owner(&self) -> bool {
@@ -1989,23 +2047,16 @@ impl Item for TerminalView {
     fn added_to_workspace(
         &mut self,
         workspace: &mut Workspace,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.terminal().read(cx).task().is_none() {
-            if let Some((new_id, old_id)) = workspace.database_id().zip(self.workspace_id) {
-                log::debug!(
-                    "Updating workspace id for the terminal, old: {old_id:?}, new: {new_id:?}",
-                );
-                let db = TerminalDb::global(cx);
-                let entity_id = cx.entity_id().as_u64();
-                cx.background_spawn(async move {
-                    db.update_workspace_id(new_id, old_id, entity_id).await
-                })
-                .detach();
-            }
-            self.workspace_id = workspace.database_id();
-        }
+        self.move_to_workspace(
+            workspace.weak_handle(),
+            workspace.project().downgrade(),
+            workspace.database_id(),
+            window,
+            cx,
+        );
     }
 
     fn to_item_events(event: &Self::Event, f: &mut dyn FnMut(ItemEvent)) {
@@ -2050,6 +2101,12 @@ impl SerializableItem for TerminalView {
             .foreground_agent_resume_command()
             .or_else(|| self.restored_agent_command.clone());
         let custom_title = self.custom_title.clone();
+        let lasting_id = self.lasting_id;
+        let old_key = self
+            .saved_item_id
+            .replace(item_id)
+            .filter(|old_item_id| *old_item_id != item_id)
+            .map(|old_item_id| agent_command_key(workspace_id, old_item_id));
         self.needs_serialize = false;
 
         let db = TerminalDb::global(cx);
@@ -2064,8 +2121,14 @@ impl SerializableItem for TerminalView {
             let agent_commands = kvp.scoped(AGENT_COMMANDS_NAMESPACE);
             let key = agent_command_key(workspace_id, item_id);
             match agent_command {
-                Some(agent_command) => agent_commands.write(key, agent_command).await?,
-                None => agent_commands.delete(key).await?,
+                Some(agent_command) => agent_commands.write(key.clone(), agent_command).await?,
+                None => agent_commands.delete(key.clone()).await?,
+            }
+            let lasting_ids = kvp.scoped(LASTING_IDS_NAMESPACE);
+            lasting_ids.write(key, lasting_id.to_string()).await?;
+            if let Some(old_key) = old_key {
+                agent_commands.delete(old_key.clone()).await?;
+                lasting_ids.delete(old_key).await?;
             }
             Ok(())
         }))
@@ -2084,7 +2147,7 @@ impl SerializableItem for TerminalView {
         cx: &mut App,
     ) -> Task<anyhow::Result<Entity<Self>>> {
         window.spawn(cx, async move |cx| {
-            let (cwd, custom_title, agent_command) = cx
+            let (cwd, custom_title, agent_command, lasting_id) = cx
                 .update(|_window, cx| {
                     let db = TerminalDb::global(cx);
                     let from_db = db
@@ -2117,10 +2180,16 @@ impl SerializableItem for TerminalView {
                             !command.ends_with(" resume --last")
                                 && !command.ends_with(" --continue")
                         });
-                    (cwd, custom_title, agent_command)
+                    let lasting_id = KeyValueStore::global(cx)
+                        .scoped(LASTING_IDS_NAMESPACE)
+                        .read(&agent_command_key(workspace_id, item_id))
+                        .log_err()
+                        .flatten()
+                        .and_then(|id| id.parse::<uuid::Uuid>().ok());
+                    (cwd, custom_title, agent_command, lasting_id)
                 })
                 .ok()
-                .unwrap_or((None, None, None));
+                .unwrap_or((None, None, None, None));
 
             let terminal = project
                 .update(cx, |project, cx| project.create_terminal_shell(cwd, cx))
@@ -2167,6 +2236,10 @@ impl SerializableItem for TerminalView {
                         view.custom_title = custom_title;
                     }
                     view.restored_agent_command = agent_command;
+                    if let Some(lasting_id) = lasting_id {
+                        view.lasting_id = lasting_id;
+                    }
+                    view.saved_item_id = Some(item_id);
                     view.needs_serialize = true;
                     view
                 })
@@ -2177,6 +2250,9 @@ impl SerializableItem for TerminalView {
 
 /// Where the resume commands of agents running in terminals are kept, by workspace and item.
 const AGENT_COMMANDS_NAMESPACE: &str = "terminal_agent_commands";
+
+/// Terminals' lasting IDs, by workspace and item, as the resume commands.
+const LASTING_IDS_NAMESPACE: &str = "terminal_lasting_ids";
 
 fn agent_command_key(workspace_id: WorkspaceId, item_id: workspace::ItemId) -> String {
     format!("{}-{item_id}", i64::from(workspace_id))
@@ -3571,6 +3647,78 @@ mod tests {
             view.set_custom_title(Some("  ".to_string()), cx);
             assert!(view.custom_title().is_none());
         });
+    }
+
+    /// A terminal saved and restored keeps its lasting ID, and the ID saved
+    /// under its previous item goes once it is saved under its new one.
+    #[gpui::test]
+    async fn test_lasting_id_survives_a_restart(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (project, workspace, window) = init_test_with_window(cx).await;
+        let workspace_id = cx
+            .update(|cx| workspace::WorkspaceDb::global(cx))
+            .next_id()
+            .await
+            .unwrap();
+        let terminal = project
+            .update(cx, |project, cx| project.create_terminal_shell(None, cx))
+            .await
+            .unwrap();
+        let view = window
+            .update(cx, |_, window, cx| {
+                cx.new(|cx| {
+                    TerminalView::new(
+                        terminal,
+                        workspace.downgrade(),
+                        Some(workspace_id),
+                        project.downgrade(),
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap();
+        let save = |view: &Entity<TerminalView>, item_id, cx: &mut TestAppContext| {
+            workspace.update(cx, |workspace, cx| {
+                view.update(cx, |view, cx| {
+                    view.needs_serialize = true;
+                    view.serialize(workspace, item_id, false, cx).unwrap()
+                })
+            })
+        };
+        save(&view, 1, cx).await.unwrap();
+
+        let restored = window
+            .update(cx, |_, window, cx| {
+                TerminalView::deserialize(
+                    project.clone(),
+                    workspace.downgrade(),
+                    workspace_id,
+                    1,
+                    window,
+                    cx,
+                )
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        let lasting_id = view.read_with(cx, |view, _| view.lasting_id());
+        assert_eq!(
+            restored.read_with(cx, |view, _| view.lasting_id()),
+            lasting_id
+        );
+
+        save(&restored, 2, cx).await.unwrap();
+        let saved = |item_id, cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                KeyValueStore::global(cx)
+                    .scoped(LASTING_IDS_NAMESPACE)
+                    .read(&agent_command_key(workspace_id, item_id))
+                    .unwrap()
+            })
+        };
+        assert_eq!(saved(2, cx), Some(lasting_id.to_string()));
+        assert_eq!(saved(1, cx), None, "the old item's goes");
     }
 
     #[gpui::test]

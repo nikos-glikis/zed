@@ -1,7 +1,7 @@
 use crate::focus_follows_mouse::FocusFollowsMouse as _;
 use crate::persistence::model::DockData;
 use crate::status_bar::HideStatusItem;
-use crate::{DraggedDock, Event, ModalLayer, Pane, WorkspaceSettings};
+use crate::{DraggedDock, Event, ItemHandle, ModalLayer, Pane, WorkspaceSettings};
 use crate::{Workspace, status_bar::StatusItemView};
 use anyhow::Context as _;
 use client::proto;
@@ -98,6 +98,12 @@ pub trait Panel: Focusable + EventEmitter<PanelEvent> + Render + Sized {
     fn hide_button_setting(&self, _: &App) -> Option<HideStatusItem> {
         None
     }
+    /// Files the panel shows outside the panes that have unsaved edits.
+    /// Closing the workspace saves or asks about them like its tabs, and
+    /// Save All saves them.
+    fn dirty_items(&self, _: &App) -> Vec<Box<dyn ItemHandle>> {
+        Vec::new()
+    }
 }
 
 pub trait PanelHandle: Send + Sync {
@@ -130,6 +136,7 @@ pub trait PanelHandle: Send + Sync {
     fn activation_priority(&self, cx: &App) -> u32;
     fn enabled(&self, cx: &App) -> bool;
     fn hide_button_setting(&self, cx: &App) -> Option<HideStatusItem>;
+    fn dirty_items(&self, cx: &App) -> Vec<Box<dyn ItemHandle>>;
     fn move_to_next_position(&self, window: &mut Window, cx: &mut App) {
         let current_position = self.position(window, cx);
         let next_position = [
@@ -261,6 +268,10 @@ where
 
     fn hide_button_setting(&self, cx: &App) -> Option<HideStatusItem> {
         self.read(cx).hide_button_setting(cx)
+    }
+
+    fn dirty_items(&self, cx: &App) -> Vec<Box<dyn ItemHandle>> {
+        self.read(cx).dirty_items(cx)
     }
 }
 
@@ -913,6 +924,14 @@ impl Dock {
         } else {
             false
         }
+    }
+
+    /// Its panels' files with unsaved edits, outside the panes.
+    pub fn dirty_panel_items(&self, cx: &App) -> Vec<Box<dyn ItemHandle>> {
+        self.panel_entries
+            .iter()
+            .flat_map(|entry| entry.panel.dirty_items(cx))
+            .collect()
     }
 
     pub fn panels_len(&self) -> usize {

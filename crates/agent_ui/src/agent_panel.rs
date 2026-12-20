@@ -46,6 +46,7 @@ use crate::terminal_thread_metadata_store::{
 };
 use crate::thread_metadata_store::{ThreadId, ThreadMetadataStore, ThreadMetadataStoreEvent};
 
+mod panel_files;
 mod session_terminals;
 use crate::{
     Agent, AgentInitialContent, AgentThreadSource, ExternalSourcePrompt, NewExternalAgentThread,
@@ -75,10 +76,11 @@ use editor::{Editor, MultiBuffer};
 use extension_host::ExtensionStore;
 use feature_flags::{CreateThreadToolFeatureFlag, FeatureFlagAppExt as _};
 use gpui::{DragMoveEvent, EntityId, MouseButton, NavigationDirection};
-pub use session_terminals::SessionTerminalsButton;
+use panel_files::PanelFiles;
 use session_terminals::{
     DraggedSessionTerminalsDivider, SerializedSessionTerminals, SessionTerminals,
 };
+pub use session_terminals::{SessionTerminalsButton, TerminalPlace};
 
 use fs::Fs;
 use futures::FutureExt as _;
@@ -1242,6 +1244,10 @@ enum BaseView {
     Terminal {
         terminal_id: TerminalId,
     },
+    /// A file, from a space's file rows in the session bar.
+    File {
+        path: PathBuf,
+    },
 }
 
 impl From<AgentThread> for BaseView {
@@ -1256,6 +1262,7 @@ enum VisibleSurface<'a> {
     Uninitialized,
     AgentThread(&'a Entity<ConversationView>),
     Terminal(&'a Entity<TerminalView>),
+    File(&'a Entity<Editor>),
 }
 
 enum WhichFontSize {
@@ -1267,7 +1274,9 @@ impl BaseView {
     pub fn which_font_size_used(&self) -> WhichFontSize {
         match self {
             BaseView::AgentThread { .. } => WhichFontSize::AgentFont,
-            BaseView::Terminal { .. } | BaseView::Uninitialized => WhichFontSize::None,
+            BaseView::Terminal { .. } | BaseView::File { .. } | BaseView::Uninitialized => {
+                WhichFontSize::None
+            }
         }
     }
 }
@@ -1321,6 +1330,10 @@ pub struct AgentPanel {
     retained_thread_subscriptions: HashMap<ThreadId, Subscription>,
     last_context_source: Option<AgentContextSource>,
     session_terminals: SessionTerminals,
+    files: PanelFiles,
+    /// The agent session shown last, to go back to when a terminal or file
+    /// shown in its place goes.
+    last_thread: Option<ThreadId>,
 
     is_active: bool,
 }
@@ -1392,16 +1405,22 @@ impl AgentPanel {
             .map(|draft| draft.read(cx).thread_id);
 
         // Threads still loading have no thread yet: their record says what they are.
+        // A draft the user typed in and left is kept too, by its ID, as stock
+        // Zed keeps it in its threads list; an empty one is not.
         let open_threads = self
             .retained_threads
             .values()
-            .filter_map(|view| {
-                let view = view.read(cx);
+            .filter_map(|conversation_view| {
+                let view = conversation_view.read(cx);
                 let agent_type = view.agent_key().clone();
                 if let Some(thread) = view.root_thread(cx) {
                     let thread = thread.read(cx);
-                    return (!thread.is_draft_thread()).then(|| SerializedActiveThread {
-                        session_id: Some(thread.session_id().0.to_string()),
+                    let is_draft = thread.is_draft_thread();
+                    if is_draft && !self.draft_has_content(conversation_view, cx) {
+                        return None;
+                    }
+                    return Some(SerializedActiveThread {
+                        session_id: (!is_draft).then(|| thread.session_id().0.to_string()),
                         thread_id: Some(view.thread_id),
                         agent_type,
                         title: thread.title().map(|title| title.to_string()),
@@ -1853,6 +1872,8 @@ impl AgentPanel {
             retained_thread_subscriptions: HashMap::default(),
             last_context_source: None,
             session_terminals: SessionTerminals::default(),
+            files: PanelFiles::default(),
+            last_thread: None,
             is_active: false,
         };
 
@@ -2603,6 +2624,10 @@ impl AgentPanel {
                 terminal_view.set_custom_title(Some(custom_title.to_string()), cx);
             });
         }
+        // Its ID here, which the panel saves, is its lasting one.
+        terminal_view.update(cx, |terminal_view, _| {
+            terminal_view.set_lasting_id(terminal_id.0)
+        });
         let terminal_entity = terminal_view.read(cx).terminal().clone();
         let view_subscription = cx.subscribe(
             &terminal_view,
@@ -2728,7 +2753,21 @@ impl AgentPanel {
                 view.set_show_workspace_actions(true, cx);
             });
         }
-        self.close_terminal(terminal_id, window, cx);
+        self.close_terminal_internal(terminal_id, false, window, cx);
+        // It moved elsewhere: show the session from before it, not a new one.
+        if matches!(self.base_view, BaseView::Uninitialized) {
+            self.show_last_session(window, cx);
+        }
+    }
+
+    /// Shows the agent session shown last, or a new one when it is gone.
+    fn show_last_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(thread_id) = self.last_thread
+            && self.show_thread_in_memory(thread_id, false, window, cx)
+        {
+            return;
+        }
+        self.activate_draft(false, AgentThreadSource::AgentPanel, window, cx);
     }
 
     fn close_terminal_internal(
@@ -4788,6 +4827,7 @@ impl AgentPanel {
 
         if let BaseView::AgentThread { conversation_view } = &self.base_view {
             let conversation_view = conversation_view.read(cx);
+            self.last_thread = Some(conversation_view.thread_id);
             let thread_agent = conversation_view.agent_key().clone();
             if self.selected_agent != thread_agent {
                 self.selected_agent = thread_agent;
@@ -4849,6 +4889,17 @@ impl AgentPanel {
                 }
                 None
             }
+            BaseView::File { path } => {
+                self._thread_view_subscription = None;
+                self._active_thread_focus_subscription =
+                    self.file_focus_handle(path, cx).map(|focus_handle| {
+                        cx.on_focus_in(&focus_handle, window, |_this, _window, cx| {
+                            cx.emit(AgentPanelEvent::ActiveViewFocused);
+                            cx.notify();
+                        })
+                    });
+                None
+            }
             BaseView::Uninitialized => {
                 self._thread_view_subscription = None;
                 self._active_thread_focus_subscription = None;
@@ -4872,6 +4923,10 @@ impl AgentPanel {
                 .terminals
                 .get(terminal_id)
                 .map(|terminal| VisibleSurface::Terminal(&terminal.view))
+                .unwrap_or(VisibleSurface::Uninitialized),
+            BaseView::File { path } => self
+                .file_editor(path)
+                .map(VisibleSurface::File)
                 .unwrap_or(VisibleSurface::Uninitialized),
         }
     }
@@ -4992,6 +5047,9 @@ impl AgentPanel {
                 store.unarchive(thread_id, cx);
             });
         }
+
+        // Showing a session shows it, not its terminals filling the panel.
+        self.show_session_small(thread_id, cx);
 
         // Check if the active view already holds this thread.
         if let BaseView::AgentThread { conversation_view } = &self.base_view {
@@ -5558,6 +5616,10 @@ impl Panel for AgentPanel {
         "AgentPanel"
     }
 
+    fn dirty_items(&self, cx: &App) -> Vec<Box<dyn workspace::ItemHandle>> {
+        self.dirty_files(cx)
+    }
+
     fn panel_key() -> &'static str {
         AGENT_PANEL_KEY
     }
@@ -5569,6 +5631,7 @@ impl Panel for AgentPanel {
                 conversation_view.read(cx).activation_focus_handle(cx)
             }
             VisibleSurface::Terminal(terminal_view) => terminal_view.focus_handle(cx),
+            VisibleSurface::File(editor) => editor.focus_handle(cx),
         }
     }
 
@@ -5835,7 +5898,7 @@ impl AgentPanel {
 
         match &self.base_view {
             BaseView::Uninitialized => false,
-            BaseView::Terminal { .. } => true,
+            BaseView::Terminal { .. } | BaseView::File { .. } => true,
             BaseView::AgentThread { conversation_view } => {
                 let has_entries = conversation_view
                     .read(cx)
@@ -6160,6 +6223,7 @@ impl AgentPanel {
                 }
             }
 
+            VisibleSurface::File(_) => self.render_file_title(cx),
             VisibleSurface::Uninitialized => Label::new("Agent").truncate().into_any_element(),
         };
 
@@ -6253,6 +6317,17 @@ impl AgentPanel {
             _ => focus_handle.clone(),
         };
         let showing_terminal = matches!(self.visible_surface(), VisibleSurface::Terminal(_));
+        // The terminal filling the panel: the panel's own, or one under the
+        // session shown large. Its moves are offered here too.
+        let shown_terminal = match self.visible_surface() {
+            VisibleSurface::Terminal(view) => Some(view.clone()),
+            _ if self.session_terminals_large(cx) => self
+                .active_thread_id(cx)
+                .and_then(|thread_id| self.session_terminals.panes.get(&thread_id))
+                .and_then(|pane| pane.read(cx).active_item())
+                .and_then(|item| item.downcast::<TerminalView>()),
+            _ => None,
+        };
 
         let conversation_view = match &self.base_view {
             BaseView::AgentThread { conversation_view } => Some(conversation_view.clone()),
@@ -6307,7 +6382,7 @@ impl AgentPanel {
             .with_handle(self.agent_panel_menu_handle.clone())
             .menu({
                 move |window, cx| {
-                    Some(ContextMenu::build(window, cx, |mut menu, _window, cx| {
+                    Some(ContextMenu::build(window, cx, |mut menu, window, cx| {
                         menu = menu.context(menu_action_context.clone());
 
                         if has_thread_messages {
@@ -6464,6 +6539,9 @@ impl AgentPanel {
                             .action("Settings", Box::new(OpenSettings))
                             .separator()
                             .action("Toggle Threads Sidebar", Box::new(ToggleWorkspaceSidebar));
+                        if let Some(view) = &shown_terminal {
+                            menu = workspace::extend_item_menu(view, menu, window, cx);
+                        }
 
                         let auth_status = conversation_view
                             .as_ref()
@@ -6793,7 +6871,11 @@ impl AgentPanel {
             ActiveThread,
         }
 
-        let mode = if matches!(self.base_view, BaseView::Terminal { .. }) {
+        // A file shows its name, without the session buttons, as a terminal.
+        let mode = if matches!(
+            self.base_view,
+            BaseView::Terminal { .. } | BaseView::File { .. }
+        ) {
             ToolbarMode::Terminal
         } else if self.active_thread_has_messages(cx) {
             ToolbarMode::ActiveThread
@@ -6970,7 +7052,7 @@ impl AgentPanel {
                     return false;
                 }
             }
-            BaseView::Terminal { .. } | BaseView::Uninitialized => {
+            BaseView::Terminal { .. } | BaseView::File { .. } | BaseView::Uninitialized => {
                 return false;
             }
         }
@@ -7022,7 +7104,7 @@ impl AgentPanel {
             });
 
         match &self.base_view {
-            BaseView::Uninitialized | BaseView::Terminal { .. } => false,
+            BaseView::Uninitialized | BaseView::Terminal { .. } | BaseView::File { .. } => false,
             BaseView::AgentThread { conversation_view } => {
                 if conversation_view.read(cx).as_native_thread(cx).is_some() {
                     let history_is_empty = ThreadStore::global(cx).read(cx).is_empty();
@@ -7039,7 +7121,8 @@ impl AgentPanel {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
-        if !self.should_render_new_user_onboarding(cx) {
+        // Not over the session's terminals while they fill the panel.
+        if !self.should_render_new_user_onboarding(cx) || self.session_terminals_large(cx) {
             return None;
         }
 
@@ -7055,7 +7138,7 @@ impl AgentPanel {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
-        if !self.should_render_trial_end_upsell(cx) {
+        if !self.should_render_trial_end_upsell(cx) || self.session_terminals_large(cx) {
             return None;
         }
 
@@ -7118,6 +7201,20 @@ impl AgentPanel {
             .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
                 this.handle_external_paths_drop(paths, window, cx);
             }))
+    }
+
+    /// Files dropped somewhere else for this panel's session, such as on its
+    /// row in the session bar: as if dropped on the panel.
+    pub fn add_dropped_paths(
+        &mut self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.project.read(cx).is_local() {
+            let paths = ExternalPaths(paths.iter().cloned().collect());
+            self.handle_external_paths_drop(&paths, window, cx);
+        }
     }
 
     fn handle_external_paths_drop(
@@ -7217,6 +7314,22 @@ impl AgentPanel {
             return true;
         }
 
+        let item_id = terminal_view.item_id();
+        tab.pane.update(cx, |pane, cx| {
+            pane.remove_item(item_id, false, true, window, cx);
+        });
+        self.adopt_terminal(terminal_view, window, cx);
+        true
+    }
+
+    /// Makes a terminal taken from a pane the panel's own entry, shown in
+    /// place of the session. Its shell and what runs in it keep running.
+    fn adopt_terminal(
+        &mut self,
+        terminal_view: Entity<TerminalView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (working_directory, custom_title, initial_title) = {
             let terminal_view = terminal_view.read(cx);
             let working_directory = terminal_view.terminal().read(cx).working_directory();
@@ -7227,16 +7340,19 @@ impl AgentPanel {
             (working_directory, custom_title, initial_title)
         };
 
-        let item_id = terminal_view.item_id();
-        tab.pane.update(cx, |pane, cx| {
-            pane.remove_item(item_id, false, true, window, cx);
-        });
-
+        // From another space too: it becomes this space's.
+        let (workspace, project, workspace_id) = (
+            self.workspace.clone(),
+            self.project.downgrade(),
+            self.workspace_id,
+        );
         terminal_view.update(cx, |terminal_view, cx| {
+            terminal_view.move_to_workspace(workspace, project, workspace_id, window, cx);
             terminal_view.set_show_workspace_actions(false, cx);
         });
 
-        let terminal_id = TerminalId::new();
+        // It keeps its lasting ID, as the panel's ID for it.
+        let terminal_id = TerminalId(terminal_view.read(cx).lasting_id());
         self.set_last_created_entry_kind_from_user_action(AgentPanelEntryKind::Terminal, cx);
         self.insert_terminal(
             terminal_id,
@@ -7251,7 +7367,6 @@ impl AgentPanel {
             window,
             cx,
         );
-        true
     }
 
     fn handle_drop(
@@ -7290,7 +7405,7 @@ impl AgentPanel {
                     });
                 }
             }
-            BaseView::Uninitialized => {}
+            BaseView::File { .. } | BaseView::Uninitialized => {}
         }
     }
 
@@ -7356,6 +7471,31 @@ impl AgentPanel {
                             panel.update(cx, |panel, cx| {
                                 panel.activate_terminal(terminal_id, true, window, cx)
                             });
+                            workspace.update(cx, |workspace, cx| {
+                                workspace.focus_panel::<AgentPanel>(window, cx);
+                            });
+                        });
+                        true
+                    }),
+                })
+            }
+            BaseView::File { path } => {
+                let path = path.clone();
+                Some(PanelPlace {
+                    id: format!("agent-file-{}", path.display()).into(),
+                    restore: Rc::new(move |workspace, window, cx| {
+                        let Some(panel) = workspace.panel::<AgentPanel>(cx) else {
+                            return false;
+                        };
+                        if !panel.read(cx).files.contains_key(&path) {
+                            return false;
+                        }
+                        let workspace = cx.entity();
+                        let path = path.clone();
+                        window.defer(cx, move |window, cx| {
+                            panel
+                                .update(cx, |panel, cx| panel.open_file(path, true, window, cx))
+                                .detach_and_log_err(cx);
                             workspace.update(cx, |workspace, cx| {
                                 workspace.focus_panel::<AgentPanel>(window, cx);
                             });
@@ -7495,18 +7635,26 @@ impl Render for AgentPanel {
                 VisibleSurface::Uninitialized => parent,
                 VisibleSurface::AgentThread(conversation_view) => {
                     match self.render_session_terminals(cx) {
+                        // Zoomed, they fill the panel in place of the session.
+                        Some(terminals) if self.session_terminals_large(cx) => {
+                            parent.child(terminals)
+                        }
+                        // A drop on the session is for it; on its terminals, for them.
                         Some(terminals) => parent
                             .child(
                                 v_flex()
+                                    .relative()
                                     .flex_1()
                                     .min_h_0()
                                     .w_full()
-                                    .child(conversation_view.clone()),
+                                    .child(conversation_view.clone())
+                                    .child(self.render_drag_target(cx)),
                             )
                             .child(terminals),
-                        None => parent.child(conversation_view.clone()),
+                        None => parent
+                            .child(conversation_view.clone())
+                            .child(self.render_drag_target(cx)),
                     }
-                    .child(self.render_drag_target(cx))
                 }
                 VisibleSurface::Terminal(terminal_view) => {
                     let search_bar = self
@@ -7536,6 +7684,16 @@ impl Render for AgentPanel {
                         .child(terminal_content)
                         .child(self.render_drag_target(cx))
                 }
+                VisibleSurface::File(editor) => parent.child(
+                    v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .on_action(cx.listener(|this, _: &workspace::Save, window, cx| {
+                            this.save_shown_file(window, cx)
+                        }))
+                        .child(editor.clone()),
+                ),
             })
             .children(self.render_trial_end_upsell(window, cx));
 
@@ -10819,6 +10977,284 @@ mod tests {
         );
     }
 
+    /// A terminal with no shell, as a tab of the editor area.
+    fn terminal_in_editor(
+        workspace: &mut Workspace,
+        title: &str,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Entity<TerminalView> {
+        let project = workspace.project().clone();
+        let settings = TerminalSettings::get_global(cx).clone();
+        let path_style = project.read(cx).path_style(cx);
+        let terminal = cx.new(|cx| {
+            terminal::TerminalBuilder::new_display_only(
+                settings.cursor_shape,
+                settings.alternate_scroll,
+                settings.max_scroll_history_lines,
+                0,
+                cx.background_executor(),
+                path_style,
+            )
+            .subscribe(cx)
+        });
+        let terminal_view = cx.new(|cx| {
+            let mut view = TerminalView::new(
+                terminal,
+                workspace.weak_handle(),
+                workspace.database_id(),
+                project.downgrade(),
+                window,
+                cx,
+            );
+            view.set_custom_title(Some(title.to_string()), cx);
+            view
+        });
+        workspace.active_pane().update(cx, |pane, cx| {
+            pane.add_item(
+                Box::new(terminal_view.clone()),
+                true,
+                false,
+                None,
+                window,
+                cx,
+            );
+        });
+        terminal_view
+    }
+
+    #[gpui::test]
+    async fn test_terminal_moves_keep_the_terminal(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        cx.update(|_, cx| {
+            cx.update_flags(true, vec!["agent-panel-terminal".to_string()]);
+        });
+        open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
+        let thread_id = panel
+            .read_with(&cx, |panel, cx| panel.active_thread_id(cx))
+            .expect("a session is shown");
+        let workspace = panel
+            .read_with(&cx, |panel, _| panel.workspace.upgrade())
+            .expect("workspace should still be open");
+        let (center, view) = workspace.update_in(&mut cx, |workspace, window, cx| {
+            let view = terminal_in_editor(workspace, "Shell", window, cx);
+            (workspace.active_pane().clone(), view)
+        });
+        let terminal = view.read_with(&cx, |view, _| view.terminal().clone());
+        let lasting_id = view.read_with(&cx, |view, _| view.lasting_id());
+        let place = |cx: &mut VisualTestContext| {
+            panel.read_with(cx, |panel, cx| panel.terminal_place(&view, cx))
+        };
+        let in_center = |cx: &mut VisualTestContext| {
+            center.read_with(cx, |pane, _| pane.index_for_item(&view).is_some())
+        };
+        assert_eq!(place(&mut cx), TerminalPlace::Elsewhere);
+
+        // Under the session, small below it.
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.move_terminal_under(view.clone(), thread_id, window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(place(&mut cx), TerminalPlace::Under(thread_id));
+        assert!(!in_center(&mut cx));
+        panel.read_with(&cx, |panel, cx| {
+            assert_eq!(panel.session_terminal_views(cx), vec![view.clone()]);
+            assert!(!panel.session_terminals_large(cx));
+            let saved = panel.serialized_session_terminals(cx);
+            assert_eq!(saved[0].lasting_ids, vec![lasting_id], "saved with its ID");
+        });
+
+        // Zoomed, it fills the panel; zoomed again, or the session shown
+        // again, it is small.
+        let pane = panel.read_with(&cx, |panel, _| {
+            panel.session_terminals.panes[&thread_id].clone()
+        });
+        let toggle_zoom = |cx: &mut VisualTestContext| {
+            pane.update_in(cx, |pane, window, cx| {
+                pane.toggle_zoom(&ToggleZoom, window, cx)
+            });
+            cx.run_until_parked();
+            panel.read_with(cx, |panel, cx| panel.session_terminals_large(cx))
+        };
+        assert!(toggle_zoom(&mut cx));
+        assert!(!toggle_zoom(&mut cx));
+        assert!(toggle_zoom(&mut cx));
+        panel.update(&mut cx, |panel, cx| panel.show_session_small(thread_id, cx));
+        panel.read_with(&cx, |panel, cx| assert!(!panel.session_terminals_large(cx)));
+        pane.read_with(&cx, |pane, _| assert!(!pane.is_zoomed()));
+
+        // The panel's own entry, shown in place of the session.
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.move_terminal_to_panel(view.clone(), window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(place(&mut cx), TerminalPlace::Panel);
+        panel.read_with(&cx, |panel, cx| {
+            assert!(
+                panel.terminals.contains_key(&TerminalId(lasting_id)),
+                "its ID is the panel's ID for it, which the panel saves"
+            );
+            assert!(panel.session_terminal_views(cx).is_empty());
+            assert_eq!(panel.visible_terminal_view(), Some(&view));
+        });
+
+        // Back to the editor area.
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.move_terminal_to_editor(view.clone(), window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(place(&mut cx), TerminalPlace::Elsewhere);
+        assert!(workspace.read_with(&cx, |workspace, cx| {
+            workspace
+                .items_of_type::<TerminalView>(cx)
+                .any(|item| item == view)
+        }));
+        panel.read_with(&cx, |panel, cx| {
+            assert!(panel.terminals.is_empty());
+            assert_eq!(
+                panel.active_thread_id(cx),
+                Some(thread_id),
+                "the session from before it shows again"
+            );
+        });
+
+        // The same terminal throughout: its shell never restarted.
+        view.read_with(&cx, |view, _| {
+            assert_eq!(view.terminal(), &terminal);
+            assert_eq!(view.lasting_id(), lasting_id);
+        });
+    }
+
+    /// A file open only in the panel is not restored after a restart:
+    /// closing the workspace asks about its unsaved edits with autosave off,
+    /// and saves them with it on; typing autosaves after the delay.
+    #[gpui::test]
+    async fn test_panel_files_save_on_close_and_autosave(cx: &mut TestAppContext) {
+        use workspace::{AutosaveSetting, CloseIntent, item::Item as _};
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        let workspace = panel
+            .read_with(&cx, |panel, _| panel.workspace.upgrade())
+            .expect("workspace should still be open");
+        let fs = cx.update(|_, cx| <dyn fs::Fs>::global(cx));
+        let path = PathBuf::from("/project/file.txt");
+        let set_autosave = |autosave: AutosaveSetting, cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                SettingsStore::update_global(cx, |store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.workspace.autosave = Some(autosave);
+                    })
+                })
+            });
+        };
+        let editor = |cx: &mut VisualTestContext| {
+            panel.read_with(cx, |panel, _| panel.file_editor(&path).unwrap().clone())
+        };
+        let type_text = |text: &str, cx: &mut VisualTestContext| {
+            editor(cx).update_in(cx, |editor, window, cx| editor.insert(text, window, cx));
+        };
+        let close = |cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.prepare_to_close(CloseIntent::CloseWindow, window, cx)
+            })
+        };
+
+        set_autosave(AutosaveSetting::Off, &mut cx);
+        panel
+            .update_in(&mut cx, |panel, window, cx| {
+                panel.open_file(path.clone(), true, window, cx)
+            })
+            .await
+            .unwrap();
+        type_text("one\n", &mut cx);
+        let closing = close(&mut cx);
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt(), "asks about the panel's file");
+        cx.simulate_prompt_answer("Cancel");
+        assert!(!closing.await.unwrap(), "cancelled");
+        let closing = close(&mut cx);
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Save");
+        assert!(closing.await.unwrap());
+        assert_eq!(fs.load(&path).await.unwrap().trim_end(), "one");
+
+        // Typing saves after the delay.
+        set_autosave(
+            AutosaveSetting::AfterDelay {
+                milliseconds: 500.into(),
+            },
+            &mut cx,
+        );
+        type_text("two\n", &mut cx);
+        cx.run_until_parked();
+        assert!(editor(&mut cx).read_with(&cx, |editor, cx| editor.is_dirty(cx)));
+        cx.executor().advance_clock(Duration::from_millis(600));
+        cx.run_until_parked();
+        assert!(!editor(&mut cx).read_with(&cx, |editor, cx| editor.is_dirty(cx)));
+        assert_eq!(fs.load(&path).await.unwrap().trim_end(), "one\ntwo");
+
+        // With autosave on, closing saves without asking.
+        type_text("three\n", &mut cx);
+        let closing = close(&mut cx);
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
+        assert!(closing.await.unwrap());
+        assert_eq!(fs.load(&path).await.unwrap().trim_end(), "one\ntwo\nthree");
+    }
+
+    #[gpui::test]
+    async fn test_files_open_in_the_panel(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        let path = PathBuf::from("/project/file.txt");
+        panel
+            .update_in(&mut cx, |panel, window, cx| {
+                panel.open_file(path.clone(), true, window, cx)
+            })
+            .await
+            .expect("the file opens");
+        let editor = panel.read_with(&cx, |panel, _| {
+            assert_eq!(panel.shown_file(), Some(path.as_path()));
+            match panel.visible_surface() {
+                VisibleSurface::File(editor) => editor.clone(),
+                _ => panic!("the panel shows the file"),
+            }
+        });
+
+        // Opened again, it is the same editor, edits and all.
+        editor.update_in(&mut cx, |editor, window, cx| {
+            editor.insert("hello", window, cx)
+        });
+        panel
+            .update_in(&mut cx, |panel, window, cx| {
+                panel.open_file(path.clone(), true, window, cx)
+            })
+            .await
+            .unwrap();
+        panel.read_with(&cx, |panel, _| {
+            assert_eq!(panel.file_editor(&path), Some(&editor));
+        });
+
+        // Saved from the panel.
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.save_shown_file(window, cx)
+        });
+        cx.run_until_parked();
+        let fs = cx.update(|_, cx| <dyn fs::Fs>::global(cx));
+        assert_eq!(fs.load(&path).await.unwrap().trim_end(), "hello");
+
+        // Closed, the panel shows a session again.
+        let closed = panel
+            .update_in(&mut cx, |panel, window, cx| {
+                panel.close_file(path.clone(), window, cx)
+            })
+            .await
+            .unwrap();
+        assert!(closed);
+        panel.read_with(&cx, |panel, _| {
+            assert_eq!(panel.shown_file(), None);
+            assert!(panel.files.is_empty());
+        });
+    }
+
     #[gpui::test]
     async fn test_dragged_terminal_tab_moves_into_agent_panel(cx: &mut TestAppContext) {
         let (panel, mut cx) = setup_panel(cx).await;
@@ -10832,42 +11268,7 @@ mod tests {
         let (source_pane, terminal_view, dragged_tab) =
             workspace.update_in(&mut cx, |workspace, window, cx| {
                 let source_pane = workspace.active_pane().clone();
-                let project = workspace.project().clone();
-                let settings = TerminalSettings::get_global(cx).clone();
-                let path_style = project.read(cx).path_style(cx);
-                let terminal = cx.new(|cx| {
-                    terminal::TerminalBuilder::new_display_only(
-                        settings.cursor_shape,
-                        settings.alternate_scroll,
-                        settings.max_scroll_history_lines,
-                        0,
-                        cx.background_executor(),
-                        path_style,
-                    )
-                    .subscribe(cx)
-                });
-                let terminal_view = cx.new(|cx| {
-                    let mut view = TerminalView::new(
-                        terminal,
-                        workspace.weak_handle(),
-                        workspace.database_id(),
-                        project.downgrade(),
-                        window,
-                        cx,
-                    );
-                    view.set_custom_title(Some("Moved Terminal".to_string()), cx);
-                    view
-                });
-                source_pane.update(cx, |pane, cx| {
-                    pane.add_item(
-                        Box::new(terminal_view.clone()),
-                        true,
-                        false,
-                        None,
-                        window,
-                        cx,
-                    );
-                });
+                let terminal_view = terminal_in_editor(workspace, "Moved Terminal", window, cx);
 
                 let dragged_tab = DraggedTab {
                     pane: source_pane.clone(),
@@ -13639,6 +14040,80 @@ mod tests {
         assert!(
             persisted_prompt.is_some_and(|blocks| !blocks.is_empty()),
             "a restored draft should keep the text the user had typed"
+        );
+    }
+
+    /// A draft the user typed in and then left for something else is still
+    /// open after a restart, with its text; an empty one is not kept.
+    #[gpui::test]
+    async fn test_left_draft_with_text_survives_a_restart(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| {
+            agent::ThreadStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+            <dyn fs::Fs>::set_global(fs.clone(), cx);
+        });
+
+        fs.insert_tree("/project", json!({ "file.txt": "" })).await;
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+        let multi_workspace =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace
+            .read_with(cx, |multi_workspace, _cx| {
+                multi_workspace.workspace().clone()
+            })
+            .unwrap();
+        workspace.update(cx, |workspace, _cx| {
+            workspace.set_random_database_id();
+        });
+        let cx = &mut VisualTestContext::from_window(multi_workspace.into(), cx);
+
+        let external_agent_id = StubAgentServer::default_response().agent_id();
+        cx.update(|_window, cx| install_custom_agent(external_agent_id.0.as_ref(), cx));
+
+        let panel = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
+        });
+
+        crate::test_support::open_draft_with_connection(&panel, StubAgentConnection::new(), cx);
+        crate::test_support::type_draft_prompt(&panel, "Unsent draft", cx);
+        let typed_draft = active_thread_id(&panel, cx);
+        // Left for a new draft, which stays empty.
+        panel.update_in(cx, |panel, window, cx| {
+            panel.activate_new_thread(true, AgentThreadSource::AgentPanel, window, cx);
+        });
+        cx.run_until_parked();
+        let empty_draft = active_thread_id(&panel, cx);
+        assert_ne!(typed_draft, empty_draft);
+        panel.read_with(cx, |panel, _| {
+            assert!(panel.retained_threads.contains_key(&typed_draft));
+        });
+        panel.update(cx, |panel, cx| panel.serialize(cx));
+        cx.run_until_parked();
+
+        let async_cx = cx.update(|window, cx| window.to_async(cx));
+        let reloaded_panel = AgentPanel::load(workspace.downgrade(), async_cx)
+            .await
+            .expect("panel load should succeed");
+        cx.run_until_parked();
+
+        reloaded_panel.read_with(cx, |panel, _| {
+            assert!(
+                panel.retained_threads.contains_key(&typed_draft),
+                "the draft with text is open again"
+            );
+            assert!(
+                !panel.retained_threads.contains_key(&empty_draft),
+                "the empty one is not kept as an open session"
+            );
+        });
+        let prompt = cx.update(|_window, cx| crate::draft_prompt_store::read(typed_draft, cx));
+        assert!(
+            prompt.is_some_and(|blocks| !blocks.is_empty()),
+            "with its text"
         );
     }
 

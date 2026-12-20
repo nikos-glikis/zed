@@ -413,6 +413,23 @@ mod tests {
     use gpui::{KeyUpEvent, Keystroke, PlatformInput, TestAppContext, VisualTestContext};
     use std::cell::RefCell;
 
+    /// Codex asks in its reply, then in the card, whose field is titled with
+    /// the question too: the card leaves out what the reply says, and a field
+    /// titled with the question.
+    #[test]
+    fn the_question_shows_once() {
+        let question = "Yes, the launcher is ready. Should I start live upgrades now?";
+        let reply = "## Assistant\n\nYes, the launcher is ready.\nShould I start live upgrades now?\n\n- Check first\n";
+        assert!(reply_asks(reply, question), "the same words, wrapped");
+        assert!(!reply_asks("## Assistant\n\nDone.", question));
+        assert!(
+            !reply_asks(reply, "  "),
+            "an empty question is not repeated"
+        );
+        assert!(same_text("Should I  start\nnow?", "Should I start now?"));
+        assert!(!same_text("Should I start?", "Should I start now?"));
+    }
+
     struct TestElicitationView {
         elicitation: Elicitation,
         form_state: ElicitationFormState,
@@ -1866,6 +1883,18 @@ fn string_format_label(format: &acp::StringFormat) -> Option<&'static str> {
     }
 }
 
+/// The same words, however they are spaced or wrapped.
+fn same_text(a: &str, b: &str) -> bool {
+    a.split_whitespace().eq(b.split_whitespace())
+}
+
+/// Whether `reply` asks `question`, however either is spaced or wrapped.
+pub(crate) fn reply_asks(reply: &str, question: &str) -> bool {
+    let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let question = words(question);
+    !question.is_empty() && words(reply).contains(&question)
+}
+
 fn property_title(name: &str, property: &acp::ElicitationPropertySchema) -> SharedString {
     let title = match property {
         acp::ElicitationPropertySchema::String(schema) => schema.title.as_deref(),
@@ -2012,6 +2041,7 @@ pub(crate) struct ElicitationCard<'a> {
     requester_name: SharedString,
     form_state: Option<&'a ElicitationFormState>,
     handlers: ElicitationCardHandlers,
+    said_in_reply: bool,
 }
 
 impl<'a> ElicitationCard<'a> {
@@ -2028,7 +2058,15 @@ impl<'a> ElicitationCard<'a> {
             requester_name,
             form_state,
             handlers,
+            said_in_reply: false,
         }
+    }
+
+    /// The agent's reply just above already asks the question, as Codex's
+    /// does: the card leaves its message out.
+    pub(crate) fn said_in_reply(mut self, said_in_reply: bool) -> Self {
+        self.said_in_reply = said_in_reply;
+        self
     }
 
     pub(crate) fn render(self, cx: &App) -> Div {
@@ -2055,10 +2093,9 @@ impl<'a> ElicitationCard<'a> {
             ElicitationStatus::Completed => ("Completed", IconName::Check, Color::Success),
         };
 
-        let body = v_flex()
-            .gap_2()
-            .p_3()
-            .child(Label::new(self.elicitation.request.message.clone()).size(LabelSize::Small));
+        let body = v_flex().gap_2().p_3().when(!self.said_in_reply, |body| {
+            body.child(Label::new(self.elicitation.request.message.clone()).size(LabelSize::Small))
+        });
         let body = match &self.elicitation.request.mode {
             acp::ElicitationMode::Form(mode) if is_pending => {
                 body.child(self.render_form(mode, cx))
@@ -2227,6 +2264,9 @@ impl<'a> ElicitationCard<'a> {
         }
 
         let group_label = label.clone();
+        // A field titled with the question itself, as Codex's are, shows it once.
+        let repeats_question =
+            error.is_none() && same_text(&label, &self.elicitation.request.message);
         let label = if error.is_some() {
             Label::new(label).size(LabelSize::Small).color(Color::Error)
         } else {
@@ -2235,7 +2275,7 @@ impl<'a> ElicitationCard<'a> {
 
         v_flex()
             .gap_1()
-            .child(label)
+            .when(!repeats_question, |this| this.child(label))
             .when_some(description, |this, description| {
                 this.child(
                     Label::new(description)

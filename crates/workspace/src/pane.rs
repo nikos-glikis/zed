@@ -3165,6 +3165,7 @@ impl Pane {
                 let pane = pane.clone();
                 let menu_context = menu_context.clone();
                 let extra_actions = item_handle.tab_extra_context_menu_actions(window, cx);
+                let item_handle = item_handle.boxed_clone();
                 ContextMenu::build(window, cx, move |mut menu, window, cx| {
                     let close_active_item_action = CloseActiveItem {
                         save_intent: None,
@@ -3516,6 +3517,12 @@ impl Pane {
                             menu = menu.action(label, action);
                         }
                     }
+                    menu = crate::multi_workspace::extend_item_menu(
+                        item_handle.as_ref(),
+                        menu,
+                        window,
+                        cx,
+                    );
 
                     menu.context(menu_context)
                 })
@@ -3929,7 +3936,7 @@ impl Pane {
 
     /// Moves an item dragged from a panel into this pane, or a new split of
     /// it.
-    pub(crate) fn handle_panel_item_drop(
+    pub fn handle_panel_item_drop(
         &mut self,
         dragged: &DraggedPanelItem,
         window: &mut Window,
@@ -3937,11 +3944,26 @@ impl Pane {
     ) {
         let mut to_pane = cx.entity();
         let split_direction = self.drag_split_direction;
+        // Already here (a terminal in the editor area, dragged from the bar):
+        // it shows. Splitting off the only item of a pane does nothing, as for
+        // a tab: taking it out would close the pane.
+        if let Some(ix) = self.index_for_item_id(dragged.item.item_id()) {
+            if split_direction.is_none() {
+                self.activate_item(ix, true, true, window, cx);
+                return;
+            }
+            if self.items_len() == 1 {
+                return;
+            }
+        }
         let dragged = dragged.clone();
-        self.workspace
-            .update(cx, |_, cx| {
-                cx.defer_in(window, move |workspace, window, cx| {
-                    (dragged.take)(window, cx);
+        let workspace = self.workspace.clone();
+        // Taken once nothing is being updated: taking it may read the
+        // workspace, or update this pane.
+        window.defer(cx, move |window, cx| {
+            (dragged.take)(window, cx);
+            workspace
+                .update(cx, |workspace, cx| {
                     if let Some(split_direction) = split_direction {
                         to_pane = workspace.split_pane(to_pane, split_direction, window, cx);
                     }
@@ -3949,8 +3971,8 @@ impl Pane {
                         pane.add_item(dragged.item, true, true, None, window, cx)
                     });
                 })
-            })
-            .log_err();
+                .log_err();
+        });
     }
 
     pub fn handle_tab_drop(

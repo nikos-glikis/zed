@@ -5,23 +5,27 @@
 //! and agents when its folder changes. Requirements:
 //! `fork/2026-12-13-session-bar-requirements.md`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Context as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Duration;
 
 use agent_settings::{AgentSettings, THREADS_LIST_MAX_WIDTH, THREADS_LIST_MIN_WIDTH};
 use agent_ui::thread_metadata_store::{ThreadMetadata, ThreadMetadataStore};
 use agent_ui::threads_archive_view::{ThreadsArchiveView, ThreadsArchiveViewEvent};
-use agent_ui::{AgentPanel, AgentThreadSource, TerminalId, ThreadId, ThreadImportModal};
+use agent_ui::{
+    AgentPanel, AgentThreadSource, TerminalId, TerminalPlace, ThreadId, ThreadImportModal,
+};
 use editor::Editor;
 use gpui::{
-    App, Context, Decorations, DismissEvent, Div, Entity, EntityId, FocusHandle, Focusable, Pixels,
-    PromptLevel, Render, SharedString, Stateful, Subscription, Task, WeakEntity, Window, px,
+    App, ClipboardItem, Context, Decorations, DismissEvent, Div, Entity, EntityId, ExternalPaths,
+    FocusHandle, Focusable, Global, Pixels, PromptLevel, Render, SharedString, Stateful,
+    Subscription, Task, WeakEntity, Window, px,
 };
 use platform_title_bar::{SidebarWindowControls, TitleBarSettings, apply_title_bar_insets};
-use project::AgentRegistryStore;
+use project::{AgentRegistryStore, Project, ProjectPath};
 use serde::{Deserialize, Serialize};
 use settings::Settings as _;
 use terminal_view::{TerminalView, terminal_panel::TerminalPanel};
@@ -33,9 +37,10 @@ use ui::{
 };
 use util::{ResultExt as _, paths::PathExt as _};
 use workspace::{
-    CloseWindow, FocusWorkspaceSidebar, MultiWorkspace, MultiWorkspaceEvent, RemovalIntent,
-    SaveIntent, Sidebar as WorkspaceSidebar, SidebarEvent, SidebarSide, ToggleWorkspaceSidebar,
-    Workspace, WorkspaceId, notifications::DetachAndPromptErr as _, sidebar_side_context_menu,
+    CloseWindow, DraggedPanelItem, DraggedSelection, DraggedTab, FocusWorkspaceSidebar,
+    MultiWorkspace, MultiWorkspaceEvent, OpenOptions, OpenVisible, RemovalIntent, SaveIntent,
+    Sidebar as WorkspaceSidebar, SidebarEvent, SidebarSide, ToggleWorkspaceSidebar, Workspace,
+    WorkspaceId, notifications::DetachAndPromptErr as _, sidebar_side_context_menu,
 };
 
 use crate::{Sidebar, all_thread_infos_for_workspace};
@@ -82,6 +87,81 @@ impl Render for DraggedAgent {
     }
 }
 
+/// A space's file row being dragged: between rows to put it there, onto an
+/// agent session or terminal to give it the file, onto a space to list it
+/// there too.
+#[derive(Clone)]
+struct DraggedFile {
+    path: PathBuf,
+    name: SharedString,
+}
+
+impl Render for DraggedFile {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .bg(cx.theme().colors().element_selected)
+            .child(Label::new(self.name.clone()).size(LabelSize::Small))
+    }
+}
+
+/// The app's dock badge: what each window's session bar counts, added up.
+#[derive(Default)]
+struct AppBadge {
+    bars: HashMap<EntityId, (usize, bool)>,
+    shown: (usize, bool),
+}
+
+impl Global for AppBadge {}
+
+impl AppBadge {
+    /// Records a bar's count (`None` when it closes) and updates the badge
+    /// when the total changed.
+    fn set(bar: EntityId, badge: Option<(usize, bool)>, cx: &mut App) {
+        let state = cx.default_global::<Self>();
+        match badge {
+            Some(badge) => state.bars.insert(bar, badge),
+            None => state.bars.remove(&bar),
+        };
+        let total = state
+            .bars
+            .values()
+            .fold((0, false), |(count, urgent), (bar_count, bar_urgent)| {
+                (count + bar_count, urgent || *bar_urgent)
+            });
+        if total != state.shown {
+            state.shown = total;
+            cx.set_app_badge(total.0, total.1);
+        }
+    }
+}
+
+/// What a terminal dropped on the bar does: a terminal row, a tab from the
+/// editor area or the terminal dock, or the agent panel's own terminal.
+#[derive(Clone)]
+enum TerminalDrop {
+    /// Onto an agent session: under it.
+    Under(ThreadId),
+    /// Between rows, or onto the space (`None`: last): the agent panel's
+    /// own entry, in that place.
+    Place(Option<AgentPin>),
+}
+
+/// Where a terminal moves from its row's menu.
+#[derive(Clone, Copy)]
+enum TerminalMove {
+    /// The agent panel's own entry, shown in place of a session.
+    Panel,
+    /// Under an agent session, small below it.
+    Under(ThreadId),
+    /// A tab in the editor area.
+    Editor,
+    /// Under its session, filling the agent panel.
+    Large,
+}
+
 /// An agent being dragged in the "Which agent?" list, to put it before another.
 #[derive(Clone)]
 struct DraggedAgentProfile(project::AgentId);
@@ -120,6 +200,9 @@ struct Session {
     /// Before labels a space had one group: read once, into `labels`.
     #[serde(default, skip_serializing)]
     group: Option<u64>,
+    /// Files dropped on it, listed under it: a click opens one in it.
+    #[serde(default)]
+    files: Vec<PathBuf>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -196,7 +279,21 @@ struct NewRow {
 enum AgentPin {
     Thread(ThreadId),
     Conversation(String),
-    Terminal(u64),
+    /// A terminal of a space, by its lasting ID.
+    Terminal(WorkspaceId, uuid::Uuid),
+    /// A file listed under a space, which takes its place among the space's
+    /// agent sessions.
+    File(WorkspaceId, PathBuf),
+}
+
+/// A row under a space: an agent session, by its index in `agents`, a file,
+/// by its index in the space's `files`, or a terminal, by its index in
+/// `terminals`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum SpaceRow {
+    Agent(usize),
+    File(usize),
+    Terminal(usize),
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -298,7 +395,9 @@ impl AgentEntry {
             (AgentKey::Terminal(_), Some(conversation)) => {
                 AgentPin::Conversation(conversation.to_string())
             }
-            (AgentKey::Terminal(entity), None) => AgentPin::Terminal(entity.as_u64()),
+            (AgentKey::Terminal(_), None) => {
+                AgentPin::Terminal(self.workspace_id, self.lasting_id.unwrap_or_default())
+            }
         }
     }
 }
@@ -307,6 +406,9 @@ impl AgentEntry {
 #[derive(Clone)]
 struct TerminalEntry {
     view: Entity<TerminalView>,
+    lasting_id: uuid::Uuid,
+    /// The agent session it is docked under, in the agent panel.
+    under: Option<ThreadId>,
     workspace: WeakEntity<Workspace>,
     workspace_id: WorkspaceId,
     title: SharedString,
@@ -344,6 +446,8 @@ struct AgentEntry {
     agent_dirs: Vec<(String, String)>,
     status: AgentThreadStatus,
     target: AgentTarget,
+    /// A terminal agent's terminal's lasting ID.
+    lasting_id: Option<uuid::Uuid>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -430,7 +534,9 @@ impl SessionBar {
             editor.set_placeholder_text("Search spaces and agent sessions…", window, cx);
             editor
         });
+        let bar = cx.entity_id();
         let subscriptions = vec![
+            cx.on_release(move |_, cx| AppBadge::set(bar, None, cx)),
             cx.subscribe(
                 &filter_editor,
                 |this, editor, event: &editor::EditorEvent, cx| {
@@ -470,6 +576,7 @@ impl SessionBar {
                     this.refresh(cx);
                     this.mark_seen(window, cx);
                     this.notify_finished_agents(window, cx);
+                    AppBadge::set(cx.entity_id(), Some(this.badge()), cx);
                 });
                 if refreshed.is_err() {
                     break;
@@ -685,6 +792,7 @@ impl SessionBar {
                         folder,
                         labels: Vec::new(),
                         group: None,
+                        files: Vec::new(),
                     });
                     changed = true;
                 }
@@ -747,12 +855,12 @@ impl SessionBar {
         }
         // A pinned agent CLI that now has a conversation keeps its pin by it.
         for agent in agents {
-            if let (AgentKey::Terminal(entity), Some(conversation)) =
-                (agent.key, &agent.conversation)
+            if let (AgentKey::Terminal(_), Some(conversation), Some(lasting_id)) =
+                (agent.key, &agent.conversation, agent.lasting_id)
                 && let Some(pin) = self
                     .pinned_agents
                     .iter_mut()
-                    .find(|pin| **pin == AgentPin::Terminal(entity.as_u64()))
+                    .find(|pin| **pin == AgentPin::Terminal(agent.workspace_id, lasting_id))
             {
                 *pin = AgentPin::Conversation(conversation.to_string());
                 changed = true;
@@ -1267,8 +1375,15 @@ impl SessionBar {
                     && self.row_matches(terminal.workspace_id, &[&terminal.title], "", None))
     }
 
+    fn shows_file(&self, workspace_id: WorkspaceId, path: &Path) -> bool {
+        !self.pinned_only
+            && (!self.searching()
+                || self.search.sessions
+                    && self.row_matches(workspace_id, &[&path.to_string_lossy()], "", None))
+    }
+
     /// Every session shows, unless searching: then those that, or one of whose
-    /// agents or terminals, match.
+    /// agents, terminals or files, match.
     fn shows_session(&self, workspace_id: WorkspaceId) -> bool {
         if !self.searching() {
             return true;
@@ -1281,6 +1396,12 @@ impl SessionBar {
                     .any(|agent| agent.workspace_id == workspace_id && self.shows_agent(agent))
                 || self.terminals.iter().any(|terminal| {
                     terminal.workspace_id == workspace_id && self.shows_terminal(terminal)
+                })
+                || self.session(workspace_id).is_some_and(|session| {
+                    session
+                        .files
+                        .iter()
+                        .any(|path| self.shows_file(workspace_id, path))
                 }))
     }
 
@@ -2818,12 +2939,26 @@ impl SessionBar {
         let pinned = self.agent(key).is_some_and(|agent| self.is_pinned(agent));
         let workspace_id = self.agent(key).map(|agent| agent.workspace_id);
         let labels = workspace_id.map_or_else(Vec::new, |id| self.label_choices(id));
+        // An agent running in a terminal moves like a terminal.
+        let terminal = self
+            .agent(key)
+            .and_then(|agent| self.agent_terminal_view(agent, cx));
         let this = cx.weak_entity();
         right_click_menu(id)
             .trigger(move |_, _, _| row)
             .menu(move |window, cx| {
                 let this = this.clone();
                 let labels = labels.clone();
+                let moves = terminal
+                    .clone()
+                    .zip(workspace_id)
+                    .map(|(view, workspace_id)| {
+                        let moves = this
+                            .upgrade()
+                            .map(|bar| bar.read(cx).terminal_moves(workspace_id, &view, cx))
+                            .unwrap_or_default();
+                        (view, workspace_id, moves)
+                    });
                 track_menu(this.clone(), window, cx, move |menu, _, _| {
                     let pin_this = this.clone();
                     let mut menu =
@@ -2858,6 +2993,9 @@ impl SessionBar {
                                     .update(cx, |this, cx| this.exit_agent(key, window, cx))
                                     .ok();
                             });
+                    }
+                    if let Some((view, workspace_id, moves)) = moves {
+                        menu = with_terminal_moves(menu, &this, workspace_id, &view, moves);
                     }
                     match workspace_id {
                         Some(workspace_id) => {
@@ -3255,6 +3393,16 @@ impl SessionBar {
         wanting
     }
 
+    /// For the app's dock icon: how many agents need the user, and whether one
+    /// waits for input.
+    fn badge(&self) -> (usize, bool) {
+        let wanting = self.agents_wanting_attention();
+        let waiting = wanting
+            .iter()
+            .any(|(_, agent)| agent.status == AgentThreadStatus::WaitingForConfirmation);
+        (wanting.len(), waiting)
+    }
+
     /// Goes to the next agent that needs the user, cycling.
     fn activate_next_attention(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let wanting = self.agents_wanting_attention();
@@ -3286,7 +3434,9 @@ impl SessionBar {
         agents
     }
 
-    /// Makes an agent row draggable, and a place to drop another before it.
+    /// Makes an agent row draggable, a place to drop another before it, one
+    /// to drop files on for the agent, and for a panel session, one to drop a
+    /// terminal on to put it under the session.
     fn agent_drag_and_drop(
         &self,
         row: Stateful<Div>,
@@ -3298,8 +3448,20 @@ impl SessionBar {
             workspace_id: agent.workspace_id,
             title: agent.title.clone(),
         };
-        let (target, workspace_id) = (agent.key, agent.workspace_id);
+        let (key, workspace_id) = (agent.key, agent.workspace_id);
+        let target = agent.pin();
         let border_focused = cx.theme().colors().border_focused;
+        let terminal_drop = match key {
+            AgentKey::Thread(thread_id) => Some((workspace_id, TerminalDrop::Under(thread_id))),
+            AgentKey::Terminal(_) => None,
+        };
+        let row = self.file_drops(
+            row,
+            false,
+            terminal_drop,
+            move |this, paths, window, cx| this.give_files_to_agent(key, paths, window, cx),
+            cx,
+        );
         row.on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
             .drag_over::<DraggedAgent>(move |style, _, _, _| {
                 style.border_t_2().border_color(border_focused)
@@ -3308,49 +3470,163 @@ impl SessionBar {
                 cx.listener(move |this, dragged: &DraggedAgent, window, cx| {
                     // Not also onto the space around it.
                     cx.stop_propagation();
-                    this.drop_agent(dragged, workspace_id, Some(target), window, cx)
+                    this.drop_agent(dragged, workspace_id, Some(target.clone()), window, cx)
                 }),
             )
     }
 
-    /// Drops a dragged agent session before `before`, or at the end of the
-    /// space's sessions; into another space it moves there.
+    /// An agent session dropped on a space's row: into another space it moves
+    /// there; on its own nothing changes.
+    fn drop_agent_on_space(
+        &mut self,
+        dragged: &DraggedAgent,
+        workspace_id: WorkspaceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if dragged.workspace_id != workspace_id {
+            self.drop_agent(dragged, workspace_id, None, window, cx);
+        }
+    }
+
+    /// Drops a dragged agent session before `before`, an agent session or file
+    /// of the space, or after its other rows; into another space it moves there.
     fn drop_agent(
         &mut self,
         dragged: &DraggedAgent,
         workspace_id: WorkspaceId,
-        before: Option<AgentKey>,
+        before: Option<AgentPin>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if dragged.key == before.unwrap_or(dragged.key) && dragged.workspace_id == workspace_id {
-            return;
-        }
-        if dragged.workspace_id != workspace_id {
-            // An agent in a terminal stays in its space.
-            if !matches!(dragged.key, AgentKey::Thread(_)) {
-                return;
-            }
-            self.move_agent_to_space(dragged.key, workspace_id, window, cx);
-        }
-        // Every agent of the space gets its place, the dragged one before `before`.
-        let mut order = self
-            .sorted_agents()
-            .into_iter()
-            .filter(|(_, agent)| agent.workspace_id == workspace_id && agent.key != dragged.key)
-            .map(|(_, agent)| agent.pin())
-            .collect::<Vec<_>>();
         let Some(dragged_pin) = self.agent(dragged.key).map(AgentEntry::pin) else {
             return;
         };
+        if dragged.workspace_id == workspace_id {
+            if before.as_ref() == Some(&dragged_pin) {
+                return;
+            }
+        } else if matches!(dragged.key, AgentKey::Thread(_)) {
+            self.move_agent_to_space(dragged.key, workspace_id, window, cx);
+        } else {
+            // An agent in a terminal moves with its terminal.
+            let view = self
+                .agent(dragged.key)
+                .and_then(|agent| self.agent_terminal_view(agent, cx));
+            if let Some(view) = view {
+                self.drop_terminal(view, workspace_id, TerminalDrop::Place(before), window, cx);
+            }
+            return;
+        }
+        self.arrange(workspace_id, dragged_pin, before, cx);
+    }
+
+    /// A space's agent sessions, files and terminals in the order they show:
+    /// the agents as `sorted_agents` has them, each file and terminal before
+    /// the first row arranged after it, those never arranged last.
+    fn space_rows(&self, session: &Session) -> Vec<SpaceRow> {
+        let arranged = |pin: &AgentPin| self.agent_order.iter().position(|other| other == pin);
+        let mut rows = self
+            .sorted_agents()
+            .into_iter()
+            .filter(|(_, agent)| agent.workspace_id == session.workspace_id)
+            .map(|(index, _)| SpaceRow::Agent(index))
+            .collect::<Vec<_>>();
+        let owner_row = |rows: &[SpaceRow], index: usize| {
+            let owner = self.terminals[index].under?;
+            rows.iter().position(|row| {
+                matches!(row, SpaceRow::Agent(agent) if self.agents[*agent].key == AgentKey::Thread(owner))
+            })
+        };
+        // Terminals under a listed agent session go below it, the rest take
+        // their places.
+        let (docked, placed): (Vec<_>, Vec<_>) = self
+            .terminals
+            .iter()
+            .enumerate()
+            .filter(|(_, terminal)| terminal.workspace_id == session.workspace_id)
+            .map(|(index, _)| index)
+            .partition(|index| owner_row(&rows, *index).is_some());
+        let others = (0..session.files.len())
+            .map(SpaceRow::File)
+            .chain(placed.into_iter().map(SpaceRow::Terminal));
+        for other in others.collect::<Vec<_>>() {
+            let at = arranged(&self.row_pin(session, other)).and_then(|other_at| {
+                rows.iter().position(|row| {
+                    arranged(&self.row_pin(session, *row)).is_none_or(|row_at| row_at > other_at)
+                })
+            });
+            rows.insert(at.unwrap_or(rows.len()), other);
+        }
+        for index in docked {
+            let Some(mut at) = owner_row(&rows, index) else {
+                continue;
+            };
+            at += 1;
+            // After the ones already under it.
+            while matches!(rows.get(at), Some(SpaceRow::Terminal(other)) if self.terminals[*other].under == self.terminals[index].under)
+            {
+                at += 1;
+            }
+            rows.insert(at, SpaceRow::Terminal(index));
+        }
+        rows
+    }
+
+    fn row_pin(&self, session: &Session, row: SpaceRow) -> AgentPin {
+        match row {
+            SpaceRow::Agent(index) => self.agents[index].pin(),
+            SpaceRow::File(index) => {
+                AgentPin::File(session.workspace_id, session.files[index].clone())
+            }
+            SpaceRow::Terminal(index) => {
+                AgentPin::Terminal(session.workspace_id, self.terminals[index].lasting_id)
+            }
+        }
+    }
+
+    /// Puts `pin`, an agent session or file, before `before` among the
+    /// space's rows, or after them; every row of the space gets its place.
+    fn arrange(
+        &mut self,
+        workspace_id: WorkspaceId,
+        pin: AgentPin,
+        before: Option<AgentPin>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session(workspace_id) else {
+            return;
+        };
+        let mut order = self
+            .space_rows(session)
+            .into_iter()
+            .map(|row| self.row_pin(session, row))
+            .filter(|row| *row != pin)
+            .collect::<Vec<_>>();
         let at = before
-            .and_then(|key| self.agent(key))
-            .and_then(|agent| order.iter().position(|pin| *pin == agent.pin()))
+            .and_then(|before| order.iter().position(|row| *row == before))
             .unwrap_or(order.len());
-        order.insert(at, dragged_pin);
-        self.agent_order.retain(|pin| !order.contains(pin));
+        order.insert(at, pin);
+        // The places of the space's closed terminals go too.
+        self.agent_order.retain(|pin| {
+            !order.contains(pin)
+                && !matches!(pin, AgentPin::Terminal(space, _) if *space == workspace_id)
+        });
         self.agent_order.extend(order);
         self.serialize(cx);
+    }
+
+    /// Puts a listed file before `before` in a space, listing it there first
+    /// if it is from another space.
+    fn place_file(
+        &mut self,
+        path: PathBuf,
+        workspace_id: WorkspaceId,
+        before: Option<AgentPin>,
+        cx: &mut Context<Self>,
+    ) {
+        self.add_files(workspace_id, vec![path.clone()], cx);
+        self.arrange(workspace_id, AgentPin::File(workspace_id, path), before, cx);
     }
 
     /// Moves an agent panel session to another space: it closes in its own
@@ -3407,6 +3683,482 @@ impl SessionBar {
         .detach();
     }
 
+    /// Lets files be dropped on `row` from the project panel, a tab, the
+    /// system's file manager or a space's file row; `dropped` gets them in
+    /// full, without folders. With `terminal`, a terminal of that space
+    /// dropped there (its row, its tab, or the agent panel's own) moves as it
+    /// says. While one is dragged over, `row` is tinted, or with `as_line`
+    /// shows a line at its bottom.
+    fn file_drops(
+        &self,
+        row: Stateful<Div>,
+        as_line: bool,
+        terminal: Option<(WorkspaceId, TerminalDrop)>,
+        dropped: impl Fn(&mut Self, Vec<PathBuf>, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let tab_terminal = terminal.clone();
+        let dropped = Rc::new(dropped);
+        let (on_tab, on_selection, on_file) = (dropped.clone(), dropped.clone(), dropped.clone());
+        let colors = cx.theme().colors();
+        let (line, tint) = (colors.border_focused, colors.drop_target_background);
+        let over = move |style: gpui::StyleRefinement| {
+            if as_line {
+                style.border_b_2().border_color(line)
+            } else {
+                style.bg(tint)
+            }
+        };
+        row.drag_over::<ExternalPaths>(move |style, _, _, _| over(style))
+            .drag_over::<DraggedTab>(move |style, _, _, _| over(style))
+            .drag_over::<DraggedSelection>(move |style, _, _, _| over(style))
+            .drag_over::<DraggedFile>(move |style, _, _, _| over(style))
+            .on_drop(cx.listener(move |this, file: &DraggedFile, window, cx| {
+                cx.stop_propagation();
+                on_file(this, vec![file.path.clone()], window, cx);
+            }))
+            .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+                cx.stop_propagation();
+                dropped(this, files_only(paths.paths().to_vec()), window, cx);
+            }))
+            .on_drop(cx.listener(move |this, tab: &DraggedTab, window, cx| {
+                cx.stop_propagation();
+                if let Some(view) = tab.item.act_as::<TerminalView>(cx) {
+                    if let Some((workspace_id, drop)) = tab_terminal.clone() {
+                        this.drop_terminal(view, workspace_id, drop, window, cx);
+                    }
+                    return;
+                }
+                let paths =
+                    this.dragged_files(|_, cx| tab.item.project_path(cx).into_iter().collect(), cx);
+                on_tab(this, paths, window, cx);
+            }))
+            .on_drop(
+                cx.listener(move |this, selection: &DraggedSelection, window, cx| {
+                    cx.stop_propagation();
+                    let paths = this.dragged_files(
+                        |project, cx| {
+                            selection
+                                .items()
+                                .filter_map(|item| project.path_for_entry(item.entry_id, cx))
+                                .collect()
+                        },
+                        cx,
+                    );
+                    on_selection(this, paths, window, cx);
+                }),
+            )
+            .when_some(terminal, |row, (workspace_id, drop)| {
+                row.drag_over::<DraggedPanelItem>(move |style, _, _, _| over(style))
+                    .on_drop(
+                        cx.listener(move |this, dragged: &DraggedPanelItem, window, cx| {
+                            cx.stop_propagation();
+                            if let Some(view) = dragged.item.act_as::<TerminalView>(cx) {
+                                this.drop_terminal(view, workspace_id, drop.clone(), window, cx);
+                            }
+                        }),
+                    )
+            })
+    }
+
+    /// Files dragged from the active space, its project panel or a tab, in
+    /// full and without folders; `paths` picks them in its project.
+    fn dragged_files(
+        &self,
+        paths: impl FnOnce(&Project, &App) -> Vec<ProjectPath>,
+        cx: &App,
+    ) -> Vec<PathBuf> {
+        let Some(multi_workspace) = self.multi_workspace.upgrade() else {
+            return Vec::new();
+        };
+        let project = multi_workspace
+            .read(cx)
+            .workspace()
+            .read(cx)
+            .project()
+            .read(cx);
+        paths(project, cx)
+            .iter()
+            .filter(|path| {
+                project
+                    .entry_for_path(path, cx)
+                    .is_some_and(|entry| entry.is_file())
+            })
+            .filter_map(|path| project.absolute_path(path, cx))
+            .collect()
+    }
+
+    /// Lists dropped files under a space, each once.
+    fn add_files(
+        &mut self,
+        workspace_id: WorkspaceId,
+        paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session_mut(workspace_id) else {
+            return;
+        };
+        for path in paths {
+            if !session.files.contains(&path) {
+                session.files.push(path);
+            }
+        }
+        self.serialize(cx);
+    }
+
+    /// Takes a file off a space's list; the file itself stays.
+    fn remove_file(&mut self, workspace_id: WorkspaceId, path: &Path, cx: &mut Context<Self>) {
+        if let Some(session) = self.session_mut(workspace_id) {
+            session.files.retain(|file| file != path);
+        }
+        let pin = AgentPin::File(workspace_id, path.to_path_buf());
+        self.agent_order.retain(|arranged| *arranged != pin);
+        self.serialize(cx);
+    }
+
+    fn agent_panel(&self, workspace_id: WorkspaceId, cx: &App) -> Option<Entity<AgentPanel>> {
+        self.loaded_workspace(workspace_id, cx)?
+            .read(cx)
+            .panel::<AgentPanel>(cx)
+    }
+
+    /// A terminal agent's terminal.
+    fn agent_terminal_view(&self, agent: &AgentEntry, cx: &App) -> Option<Entity<TerminalView>> {
+        match &agent.target {
+            AgentTarget::Terminal(view) => Some(view.clone()),
+            AgentTarget::AgentPanelTerminal(terminal_id) => self
+                .agent_panel(agent.workspace_id, cx)?
+                .read(cx)
+                .terminal_views()
+                .find(|(id, _)| id == terminal_id)
+                .map(|(_, view)| view.clone()),
+            AgentTarget::Thread(_) => None,
+        }
+    }
+
+    /// The moves a terminal's menu offers, from where it is now.
+    fn terminal_moves(
+        &self,
+        workspace_id: WorkspaceId,
+        view: &Entity<TerminalView>,
+        cx: &App,
+    ) -> Vec<(SharedString, TerminalMove)> {
+        let Some(panel) = self.agent_panel(workspace_id, cx) else {
+            return Vec::new();
+        };
+        let place = panel.read(cx).terminal_place(view, cx);
+        let mut moves = Vec::new();
+        if matches!(place, TerminalPlace::Under(_)) {
+            moves.push(("Show Large".into(), TerminalMove::Large));
+        }
+        if place != TerminalPlace::Panel {
+            moves.push(("Move to Agent Panel".into(), TerminalMove::Panel));
+        }
+        for agent in &self.agents {
+            if let AgentKey::Thread(thread_id) = agent.key
+                && agent.workspace_id == workspace_id
+                && place != TerminalPlace::Under(thread_id)
+            {
+                moves.push((agent.title.clone(), TerminalMove::Under(thread_id)));
+            }
+        }
+        if place != TerminalPlace::Elsewhere {
+            moves.push(("Move to Editor".into(), TerminalMove::Editor));
+        }
+        moves
+    }
+
+    /// Moves a terminal within its space; the space and the terminal show,
+    /// except after a move to the editor.
+    fn move_terminal(
+        &mut self,
+        workspace_id: WorkspaceId,
+        view: Entity<TerminalView>,
+        to: TerminalMove,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(multi_workspace), Some(workspace)) = (
+            self.multi_workspace.upgrade(),
+            self.loaded_workspace(workspace_id, cx),
+        ) else {
+            return;
+        };
+        let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx) else {
+            return;
+        };
+        match to {
+            TerminalMove::Panel => {
+                multi_workspace.update(cx, |multi_workspace, cx| {
+                    multi_workspace.activate(workspace.clone(), None, window, cx);
+                });
+                workspace.update(cx, |workspace, cx| {
+                    workspace.open_panel::<AgentPanel>(window, cx)
+                });
+                panel.update(cx, |panel, cx| {
+                    panel.move_terminal_to_panel(view, window, cx)
+                });
+            }
+            TerminalMove::Editor => {
+                panel.update(cx, |panel, cx| {
+                    panel.move_terminal_to_editor(view, window, cx)
+                });
+            }
+            TerminalMove::Under(thread_id) => {
+                panel.update(cx, |panel, cx| {
+                    panel.move_terminal_under(view.clone(), thread_id, window, cx)
+                });
+                self.focus_target(
+                    &multi_workspace,
+                    workspace,
+                    AgentTarget::Terminal(view),
+                    window,
+                    cx,
+                );
+            }
+            TerminalMove::Large => {
+                self.focus_target(
+                    &multi_workspace,
+                    workspace,
+                    AgentTarget::Terminal(view.clone()),
+                    window,
+                    cx,
+                );
+                // After the switch to it, which `focus_target` defers.
+                cx.defer_in(window, move |_, window, cx| {
+                    panel.update(cx, |panel, cx| {
+                        panel.show_session_terminal_large(&view, window, cx)
+                    });
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    /// A terminal row dragged like the agent panel's own terminal: to the
+    /// editor area or the terminal dock, which take it from where it is, or
+    /// within the bar.
+    fn terminal_drag(terminal: &TerminalEntry) -> DraggedPanelItem {
+        let (view, workspace) = (terminal.view.clone(), terminal.workspace.clone());
+        DraggedPanelItem {
+            item: Box::new(view.clone()),
+            take: Rc::new(move |window, cx| {
+                let panel = workspace
+                    .upgrade()
+                    .and_then(|workspace| workspace.read(cx).panel::<AgentPanel>(cx));
+                if let Some(panel) = panel {
+                    panel.update(cx, |panel, cx| {
+                        panel.release_terminal_view(view.clone(), window, cx)
+                    });
+                }
+            }),
+        }
+    }
+
+    /// The space a terminal is in, plain or running an agent.
+    fn terminal_space(&self, view: &Entity<TerminalView>) -> Option<WorkspaceId> {
+        let entity = view.entity_id();
+        self.terminals
+            .iter()
+            .find(|terminal| terminal.view.entity_id() == entity)
+            .map(|terminal| terminal.workspace_id)
+            .or_else(|| {
+                self.agents.iter().find_map(|agent| {
+                    (agent.key == AgentKey::Terminal(entity)).then_some(agent.workspace_id)
+                })
+            })
+    }
+
+    /// A terminal dropped on the bar: under an agent session, or the agent
+    /// panel's own entry in a place, in its space or another one.
+    fn drop_terminal(
+        &mut self,
+        view: Entity<TerminalView>,
+        workspace_id: WorkspaceId,
+        drop: TerminalDrop,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(from) = self.terminal_space(&view) else {
+            return;
+        };
+        // Only into a space that is open, to take it.
+        if self.agent_panel(workspace_id, cx).is_none() {
+            return;
+        }
+        if from != workspace_id {
+            // Taken out of its space first, from wherever it is there.
+            let Some(panel) = self.agent_panel(from, cx) else {
+                return;
+            };
+            panel.update(cx, |panel, cx| {
+                panel.release_terminal_view(view.clone(), window, cx)
+            });
+        }
+        match drop {
+            TerminalDrop::Under(thread_id) => self.move_terminal(
+                workspace_id,
+                view,
+                TerminalMove::Under(thread_id),
+                window,
+                cx,
+            ),
+            TerminalDrop::Place(before) => {
+                let pin = AgentPin::Terminal(workspace_id, view.read(cx).lasting_id());
+                self.move_terminal(workspace_id, view, TerminalMove::Panel, window, cx);
+                self.arrange(workspace_id, pin, before, cx);
+            }
+        }
+    }
+
+    /// Switches to a space and shows one of its files in its agent panel.
+    fn open_file_in_panel(
+        &mut self,
+        workspace_id: WorkspaceId,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(multi_workspace) = self.multi_workspace.upgrade() else {
+            return;
+        };
+        self.selected_agent = None;
+        let open_session = multi_workspace.update(cx, |multi_workspace, cx| {
+            multi_workspace.open_session(workspace_id, window, cx)
+        });
+        cx.spawn_in(window, async move |_, cx| {
+            let workspace = open_session.await?;
+            let panel = workspace.update_in(cx, |workspace, window, cx| {
+                workspace.open_panel::<AgentPanel>(window, cx);
+                workspace.panel::<AgentPanel>(cx)
+            })?;
+            let panel = panel.context("The space has no agent panel")?;
+            panel
+                .update_in(cx, |panel, window, cx| {
+                    panel.open_file(path, true, window, cx)
+                })?
+                .await
+        })
+        .detach_and_prompt_err("Failed to open the file", window, cx, |_, _, _| None);
+        cx.notify();
+    }
+
+    /// Takes a file off a space's list, closing it in the agent panel first,
+    /// which asks to save unsaved edits.
+    fn remove_file_asking(
+        &mut self,
+        workspace_id: WorkspaceId,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = self.agent_panel(workspace_id, cx) else {
+            self.remove_file(workspace_id, &path, cx);
+            return;
+        };
+        let close = panel.update(cx, |panel, cx| panel.close_file(path.clone(), window, cx));
+        cx.spawn_in(window, async move |this, cx| {
+            if close.await? {
+                this.update(cx, |this, cx| this.remove_file(workspace_id, &path, cx))?;
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// Switches to a space and opens one of its files in its editor.
+    fn open_file(
+        &mut self,
+        workspace_id: WorkspaceId,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(multi_workspace) = self.multi_workspace.upgrade() else {
+            return;
+        };
+        let open_session = multi_workspace.update(cx, |multi_workspace, cx| {
+            multi_workspace.open_session(workspace_id, window, cx)
+        });
+        cx.spawn_in(window, async move |_, cx| {
+            let workspace = open_session.await?;
+            let options = OpenOptions {
+                visible: Some(OpenVisible::None),
+                focus: Some(true),
+                ..OpenOptions::default()
+            };
+            workspace
+                .update_in(cx, |workspace, window, cx| {
+                    workspace.open_abs_path(path, options, window, cx)
+                })?
+                .await?;
+            anyhow::Ok(())
+        })
+        .detach_and_prompt_err("Failed to open the file", window, cx, |_, _, _| None);
+    }
+
+    /// Switches to an agent session and hands it dropped files.
+    fn give_files_to_agent(
+        &mut self,
+        key: AgentKey,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.agents.iter().position(|agent| agent.key == key) else {
+            return;
+        };
+        if paths.is_empty() {
+            return;
+        }
+        let agent = self.agents[index].clone();
+        self.activate_agent(index, window, cx);
+        Self::hand_over_files(agent.workspace, agent.target, paths, window, cx);
+    }
+
+    /// Switches to a terminal and types in the paths of dropped files.
+    fn give_files_to_terminal(
+        &mut self,
+        index: usize,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(terminal) = self.terminals.get(index).cloned() else {
+            return;
+        };
+        if paths.is_empty() {
+            return;
+        }
+        self.activate_terminal(index, window, cx);
+        Self::hand_over_files(terminal.workspace, terminal.target, paths, window, cx);
+    }
+
+    /// After the switch to it, which `focus_target` defers: a terminal gets the
+    /// paths typed in, an agent panel session the files in its message.
+    fn hand_over_files(
+        workspace: WeakEntity<Workspace>,
+        target: AgentTarget,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.defer_in(window, move |_, window, cx| match target {
+            AgentTarget::Terminal(terminal_view) => terminal_view
+                .update(cx, |terminal_view, cx| {
+                    terminal_view.add_paths_to_terminal(&paths, window, cx)
+                }),
+            AgentTarget::AgentPanelTerminal(_) | AgentTarget::Thread(_) => {
+                if let Some(panel) = workspace
+                    .upgrade()
+                    .and_then(|workspace| workspace.read(cx).panel::<AgentPanel>(cx))
+                {
+                    panel.update(cx, |panel, cx| panel.add_dropped_paths(&paths, window, cx));
+                }
+            }
+        });
+    }
+
     /// The selected agent or terminal is outlined and tinted in the accent color (its
     /// text stays normal), so it does not look like the active session's grey block.
     /// Others get a clear outline, to keep rows the same size.
@@ -3446,151 +4198,357 @@ impl SessionBar {
     }
 
     /// One compact row per agent of this session, shown under the session.
-    fn render_session_agents(
-        &self,
-        workspace_id: WorkspaceId,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        self.sorted_agents()
+    /// A space's agent sessions, files and terminals, in their order, with a
+    /// gap where two meet.
+    fn render_session_rows(&self, session: &Session, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let workspace_id = session.workspace_id;
+        let rows = self
+            .space_rows(session)
             .into_iter()
-            .filter(|(_, agent)| agent.workspace_id == workspace_id && self.shows_agent(agent))
-            .map(|(index, agent)| {
-                let row = h_flex()
-                    .id(("session-agent", index))
-                    .group("session-agent")
-                    .gap_1p5()
-                    .pl_6()
-                    .pr_2()
-                    .py_0p5()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .map(|row| Self::selection_style(row, self.is_agent_selected(agent, cx), cx))
-                    .hover(|style| style.bg(cx.theme().colors().element_hover))
-                    .when(!self.menu_open, |row| {
-                        let (title, profile) = (agent.title.clone(), agent.agent.clone());
-                        let (dirs, dir) = (agent.agent_dirs.clone(), agent.dir.clone());
-                        row.tooltip(move |_, cx| {
-                            let meta = with_dir(profile_meta(&profile, &dirs, cx), &dir);
-                            Tooltip::with_meta(title.clone(), None, meta, cx)
-                        })
-                    })
-                    .child(self.agent_icon(agent, cx))
-                    .children(self.pin_icon(agent))
-                    .child(self.agent_label(agent, "session-agent-menu", agent.title.clone()))
-                    .child(div().flex_1())
-                    .children(self.exit_agent_button(index, "session-agent", cx))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.activate_agent(index, window, cx)
-                    }));
-                let row = self.agent_drag_and_drop(row, agent, cx);
-                self.agent_menu(("session-agent-menu", index), agent.key, row, cx)
+            .filter(|row| match *row {
+                SpaceRow::Agent(index) => self.shows_agent(&self.agents[index]),
+                SpaceRow::File(index) => self.shows_file(workspace_id, &session.files[index]),
+                SpaceRow::Terminal(index) => self.shows_terminal(&self.terminals[index]),
             })
-            .collect()
+            .collect::<Vec<_>>();
+        let pin_at = |position: usize| rows.get(position).map(|row| self.row_pin(session, *row));
+        let mut elements = vec![self.render_row_gap(workspace_id, 0, pin_at(0), cx)];
+        for (position, row) in rows.iter().enumerate() {
+            elements.push(match *row {
+                SpaceRow::Agent(index) => self.render_session_agent(index, &self.agents[index], cx),
+                SpaceRow::File(index) => {
+                    self.render_session_file(workspace_id, index, &session.files[index], cx)
+                }
+                SpaceRow::Terminal(index) => self.render_session_terminal(index, cx),
+            });
+            let next = position + 1;
+            elements.push(self.render_row_gap(workspace_id, next, pin_at(next), cx));
+        }
+        elements
     }
 
-    /// One row per terminal of this session that runs no agent, after its agents.
-    fn render_session_terminals(
+    /// Where two rows of a space meet, over the bottom of the upper one:
+    /// an agent session or file dropped there goes `before` the lower one
+    /// (`None`: after the last), shown by a line while dragged over it.
+    fn render_row_gap(
         &self,
         workspace_id: WorkspaceId,
+        position: usize,
+        before: Option<AgentPin>,
         cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        self.terminals
-            .iter()
-            .enumerate()
-            .filter(|(_, terminal)| {
-                terminal.workspace_id == workspace_id && self.shows_terminal(terminal)
+    ) -> AnyElement {
+        let line = cx.theme().colors().border_focused;
+        let gap_height = px(8.);
+        let (agent_before, terminal_before) = (before.clone(), before.clone());
+        let gap = div()
+            .id((
+                SharedString::from(format!("session-gap-{}", i64::from(workspace_id))),
+                position,
+            ))
+            .h(gap_height)
+            .mt(-gap_height)
+            // The row under it is not also a drop target there.
+            .occlude()
+            .drag_over::<DraggedAgent>(move |style, _, _, _| style.border_b_2().border_color(line))
+            .on_drop(
+                cx.listener(move |this, dragged: &DraggedAgent, window, cx| {
+                    cx.stop_propagation();
+                    this.drop_agent(dragged, workspace_id, agent_before.clone(), window, cx)
+                }),
+            );
+        self.file_drops(
+            gap,
+            true,
+            Some((workspace_id, TerminalDrop::Place(terminal_before))),
+            move |this, paths, _, cx| {
+                for path in paths {
+                    this.place_file(path, workspace_id, before.clone(), cx);
+                }
+            },
+            cx,
+        )
+        .into_any_element()
+    }
+
+    fn render_session_agent(
+        &self,
+        index: usize,
+        agent: &AgentEntry,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let row = h_flex()
+            .id(("session-agent", index))
+            .group("session-agent")
+            .gap_1p5()
+            .pl_6()
+            .pr_2()
+            .py_0p5()
+            .rounded_sm()
+            .cursor_pointer()
+            .map(|row| Self::selection_style(row, self.is_agent_selected(agent, cx), cx))
+            .hover(|style| style.bg(cx.theme().colors().element_hover))
+            .when(!self.menu_open, |row| {
+                let (title, profile) = (agent.title.clone(), agent.agent.clone());
+                let (dirs, dir) = (agent.agent_dirs.clone(), agent.dir.clone());
+                row.tooltip(move |_, cx| {
+                    let meta = with_dir(profile_meta(&profile, &dirs, cx), &dir);
+                    Tooltip::with_meta(title.clone(), None, meta, cx)
+                })
             })
-            .map(|(index, terminal)| {
-                let entity = terminal.view.entity_id();
-                let is_renaming = self.rename_target == Some(RenameTarget::Terminal(entity));
-                let color = if terminal.busy {
-                    Color::Warning
+            .child(self.agent_icon(agent, cx))
+            .children(self.pin_icon(agent))
+            .child(self.agent_label(agent, "session-agent-menu", agent.title.clone()))
+            .child(div().flex_1())
+            .children(self.exit_agent_button(index, "session-agent", cx))
+            .on_click(
+                cx.listener(move |this, _, window, cx| this.activate_agent(index, window, cx)),
+            );
+        let row = self.agent_drag_and_drop(row, agent, cx);
+        self.agent_menu(("session-agent-menu", index), agent.key, row, cx)
+    }
+
+    /// A terminal that runs no agent, among its space's rows. It can be
+    /// dragged between rows or onto an agent session; its menu moves it.
+    fn render_session_terminal(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let terminal = &self.terminals[index];
+        let workspace_id = terminal.workspace_id;
+        let entity = terminal.view.entity_id();
+        let is_renaming = self.rename_target == Some(RenameTarget::Terminal(entity));
+        let color = if terminal.busy {
+            Color::Warning
+        } else {
+            Color::Muted
+        };
+        let selected = self.is_selected(AgentKey::Terminal(entity), workspace_id, cx);
+        let nested = terminal.under.is_some_and(|owner| {
+            self.agents
+                .iter()
+                .any(|agent| agent.key == AgentKey::Thread(owner))
+        });
+        let dragged = Self::terminal_drag(terminal);
+        let row = h_flex()
+            .id(("session-terminal", index))
+            .group("session-terminal")
+            .gap_1p5()
+            // Under its agent session: one step further in.
+            .map(|row| if nested { row.pl_10() } else { row.pl_6() })
+            .pr_2()
+            .py_0p5()
+            .rounded_sm()
+            .cursor_pointer()
+            .map(|row| Self::selection_style(row, selected, cx))
+            .hover(|style| style.bg(cx.theme().colors().element_hover))
+            .when(!is_renaming, |row| {
+                row.on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+            })
+            .child(
+                Icon::new(IconName::Terminal)
+                    .size(IconSize::XSmall)
+                    .color(color),
+            )
+            .map(|row| {
+                if is_renaming {
+                    row.child(div().flex_1().child(self.rename_editor.clone()))
                 } else {
-                    Color::Muted
-                };
-                let selected =
-                    self.is_selected(AgentKey::Terminal(entity), terminal.workspace_id, cx);
-                let row = h_flex()
-                    .id(("session-terminal", index))
-                    .group("session-terminal")
-                    .gap_1p5()
-                    .pl_6()
-                    .pr_2()
-                    .py_0p5()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .map(|row| Self::selection_style(row, selected, cx))
-                    .hover(|style| style.bg(cx.theme().colors().element_hover))
-                    .child(
-                        Icon::new(IconName::Terminal)
-                            .size(IconSize::XSmall)
-                            .color(color),
+                    row.child(
+                        Label::new(terminal.title.clone())
+                            .size(LabelSize::Small)
+                            .truncate(),
                     )
-                    .map(|row| {
-                        if is_renaming {
-                            row.child(div().flex_1().child(self.rename_editor.clone()))
-                        } else {
-                            row.child(
-                                Label::new(terminal.title.clone())
-                                    .size(LabelSize::Small)
-                                    .when(!terminal.busy, |label| label.color(Color::Muted))
-                                    .truncate(),
-                            )
-                            .child(div().flex_1())
-                            .child(
-                                div().visible_on_hover("session-terminal").child(
-                                    IconButton::new(
-                                        ("session-terminal-close", index),
-                                        IconName::Close,
-                                    )
-                                    .icon_size(IconSize::XSmall)
-                                    .tooltip(Tooltip::text("Close Terminal"))
-                                    .on_click(cx.listener(
-                                        move |this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            this.close_terminal(entity, window, cx);
-                                        },
-                                    )),
-                                ),
-                            )
-                        }
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.activate_terminal(index, window, cx)
-                    }));
-                let this = cx.weak_entity();
-                right_click_menu(("session-terminal-menu", index))
-                    .trigger(move |_, _, _| row)
-                    .menu(move |window, cx| {
-                        let this = this.clone();
-                        track_menu(this.clone(), window, cx, move |menu, _, _| {
-                            let rename_this = this.clone();
-                            menu.entry("Rename", None, move |window, cx| {
-                                rename_this
-                                    .update(cx, |this, cx| {
-                                        this.start_rename(
-                                            RenameTarget::Terminal(entity),
-                                            window,
-                                            cx,
-                                        )
-                                    })
-                                    .ok();
-                            })
-                            .entry(
-                                "Close Terminal",
-                                None,
-                                move |window, cx| {
-                                    this.update(cx, |this, cx| {
-                                        this.close_terminal(entity, window, cx)
-                                    })
-                                    .ok();
-                                },
-                            )
-                        })
-                    })
-                    .into_any_element()
+                    .child(div().flex_1())
+                    .child(
+                        div().visible_on_hover("session-terminal").child(
+                            IconButton::new(("session-terminal-close", index), IconName::Close)
+                                .icon_size(IconSize::XSmall)
+                                .tooltip(Tooltip::text("Close Terminal"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.close_terminal(entity, window, cx);
+                                })),
+                        ),
+                    )
+                }
             })
-            .collect()
+            .on_click(
+                cx.listener(move |this, _, window, cx| this.activate_terminal(index, window, cx)),
+            );
+        let row = self.file_drops(
+            row,
+            false,
+            None,
+            move |this, paths, window, cx| this.give_files_to_terminal(index, paths, window, cx),
+            cx,
+        );
+        let (this, view) = (cx.weak_entity(), terminal.view.clone());
+        right_click_menu(("session-terminal-menu", index))
+            .trigger(move |_, _, _| row)
+            .menu(move |window, cx| {
+                let (this, view) = (this.clone(), view.clone());
+                let moves = this
+                    .upgrade()
+                    .map(|bar| bar.read(cx).terminal_moves(workspace_id, &view, cx))
+                    .unwrap_or_default();
+                track_menu(this.clone(), window, cx, move |menu, _, _| {
+                    let (rename_this, close_this) = (this.clone(), this.clone());
+                    let menu = menu
+                        .entry("Rename", None, move |window, cx| {
+                            rename_this
+                                .update(cx, |this, cx| {
+                                    this.start_rename(RenameTarget::Terminal(entity), window, cx)
+                                })
+                                .ok();
+                        })
+                        .entry("Close Terminal", None, move |window, cx| {
+                            close_this
+                                .update(cx, |this, cx| this.close_terminal(entity, window, cx))
+                                .ok();
+                        });
+                    with_terminal_moves(menu, &this, workspace_id, &view, moves)
+                })
+            })
+            .into_any_element()
+    }
+
+    /// A file dropped on the space: a click opens it there. A place to drop
+    /// an agent session or another listed file before it.
+    fn render_session_file(
+        &self,
+        workspace_id: WorkspaceId,
+        index: usize,
+        path: &PathBuf,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let row_id = SharedString::from(format!("session-file-{}", i64::from(workspace_id)));
+        let name = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        let full_path = path.to_string_lossy().into_owned();
+        let (open, remove) = (path.clone(), path.clone());
+        let dragged = DraggedFile {
+            path: path.clone(),
+            name: name.clone().into(),
+        };
+        let (target, file_target) = (
+            AgentPin::File(workspace_id, path.clone()),
+            AgentPin::File(workspace_id, path.clone()),
+        );
+        let border_focused = cx.theme().colors().border_focused;
+        // Outlined while shown and nothing else was focused since.
+        let selected = self.selected_agent.is_none()
+            && self.active_workspace_id(cx) == Some(workspace_id)
+            && self
+                .agent_panel(workspace_id, cx)
+                .is_some_and(|panel| panel.read(cx).shown_file() == Some(path.as_path()));
+        let row = h_flex()
+            .id((row_id.clone(), index))
+            .map(|row| Self::selection_style(row, selected, cx))
+            .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+            .drag_over::<DraggedAgent>(move |style, _, _, _| {
+                style.border_t_2().border_color(border_focused)
+            })
+            .on_drop(
+                cx.listener(move |this, dragged: &DraggedAgent, window, cx| {
+                    cx.stop_propagation();
+                    this.drop_agent(dragged, workspace_id, Some(target.clone()), window, cx)
+                }),
+            )
+            .drag_over::<DraggedFile>(move |style, _, _, _| {
+                style.border_t_2().border_color(border_focused)
+            })
+            .on_drop(cx.listener(move |this, file: &DraggedFile, _, cx| {
+                cx.stop_propagation();
+                this.place_file(
+                    file.path.clone(),
+                    workspace_id,
+                    Some(file_target.clone()),
+                    cx,
+                )
+            }))
+            .group("session-file")
+            .gap_1p5()
+            .pl_6()
+            .pr_2()
+            .py_0p5()
+            .rounded_sm()
+            .cursor_pointer()
+            .hover(|style| style.bg(cx.theme().colors().element_hover))
+            .when(!self.menu_open, |row| row.tooltip(Tooltip::text(full_path)))
+            .child(
+                Icon::new(IconName::File)
+                    .size(IconSize::XSmall)
+                    .color(Color::Muted),
+            )
+            .child(Label::new(name).size(LabelSize::Small).truncate())
+            .child(div().flex_1())
+            .child(
+                div().visible_on_hover("session-file").child(
+                    IconButton::new((row_id.clone(), index), IconName::Close)
+                        .icon_size(IconSize::XSmall)
+                        .tooltip(Tooltip::text("Remove from the space (the file stays)"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.remove_file_asking(workspace_id, remove.clone(), window, cx);
+                        })),
+                ),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_file_in_panel(workspace_id, open.clone(), window, cx)
+            }));
+        let (this, path) = (cx.weak_entity(), path.clone());
+        right_click_menu((row_id.clone(), index))
+            .trigger(move |_, _, _| row)
+            .menu(move |window, cx| {
+                let (this, path) = (this.clone(), path.clone());
+                track_menu(this.clone(), window, cx, move |menu, _, _| {
+                    let (open, open_in_editor, copy, external, reveal) = (
+                        path.clone(),
+                        path.clone(),
+                        path.clone(),
+                        path.clone(),
+                        path.clone(),
+                    );
+                    let (open_this, editor_this, remove_this) =
+                        (this.clone(), this.clone(), this.clone());
+                    menu.entry("Open", None, move |window, cx| {
+                        open_this
+                            .update(cx, |this, cx| {
+                                this.open_file_in_panel(workspace_id, open.clone(), window, cx)
+                            })
+                            .ok();
+                    })
+                    .entry("Open in Editor", None, move |window, cx| {
+                        editor_this
+                            .update(cx, |this, cx| {
+                                this.open_file(workspace_id, open_in_editor.clone(), window, cx)
+                            })
+                            .ok();
+                    })
+                    .entry("Copy Path", None, move |_, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(
+                            copy.to_string_lossy().into_owned(),
+                        ))
+                    })
+                    .entry("Open in Default App", None, move |_, cx| {
+                        cx.open_with_system(&external)
+                    })
+                    .entry(
+                        ui::utils::reveal_in_file_manager_label(false),
+                        None,
+                        move |_, cx| cx.reveal_path(&reveal),
+                    )
+                    .separator()
+                    .entry("Remove from Space", None, move |window, cx| {
+                        remove_this
+                            .update(cx, |this, cx| {
+                                this.remove_file_asking(workspace_id, path.clone(), window, cx)
+                            })
+                            .ok();
+                    })
+                })
+            })
+            .into_any_element()
     }
 
     fn render_agents(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4287,7 +5245,7 @@ impl SessionBar {
         let tooltip_workspace = loaded_workspace
             .as_ref()
             .map(|workspace| workspace.downgrade());
-        div()
+        let row = div()
             .id(("session-row", number))
             .when(!is_renaming && !self.menu_open, |row| {
                 row.tooltip(move |_, cx| {
@@ -4315,11 +5273,18 @@ impl SessionBar {
             .drag_over::<DraggedAgent>(move |style, _, _, _| style.border_color(border_focused))
             .on_drop(
                 cx.listener(move |this, dragged: &DraggedAgent, window, cx| {
-                    this.drop_agent(dragged, workspace_id, None, window, cx)
+                    this.drop_agent_on_space(dragged, workspace_id, window, cx)
                 }),
-            )
-            .child(menu)
-            .into_any_element()
+            );
+        self.file_drops(
+            row,
+            false,
+            Some((workspace_id, TerminalDrop::Place(None))),
+            move |this, paths, _, cx| this.add_files(workspace_id, paths, cx),
+            cx,
+        )
+        .child(menu)
+        .into_any_element()
     }
 
     /// Under a space's other labels: a line that opens it, and can be dragged
@@ -4384,30 +5349,17 @@ impl SessionBar {
     /// The all-spaces view's chips: Pinned shows only pinned agents; labels
     /// show only the spaces with any of them.
     fn render_label_filter(&self, cx: &mut Context<Self>) -> AnyElement {
-        let pinned_only = self.pinned_only;
-        let pinned_chip = h_flex()
-            .id("pinned-filter")
-            .flex_none()
-            .gap_0p5()
-            .px_1()
-            .rounded_sm()
-            .border_1()
-            .border_color(cx.theme().colors().border)
-            .when(pinned_only, |chip| {
-                chip.bg(cx.theme().colors().element_selected)
-            })
-            .when(!pinned_only, |chip| chip.opacity(0.6))
-            .cursor_pointer()
-            .child(
-                Icon::new(IconName::Pin)
-                    .size(IconSize::XSmall)
-                    .color(Color::Muted),
-            )
-            .child(Label::new("Pinned").size(LabelSize::XSmall))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.pinned_only = !this.pinned_only;
-                cx.notify();
-            }));
+        let pinned_chip = Self::filter_chip(
+            "pinned-filter".into(),
+            Some(IconName::Pin),
+            "Pinned".into(),
+            cx.theme().colors().text_muted,
+            self.pinned_only,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.pinned_only = !this.pinned_only;
+            cx.notify();
+        }));
         h_flex()
             .px_2()
             .pb_1()
@@ -4417,22 +5369,51 @@ impl SessionBar {
             .children(self.groups.iter().map(|group| {
                 let group_id = group.id;
                 let picked = self.label_filter.contains(&group_id);
-                Self::label_chip(group, picked, cx)
-                    .id(("label-filter", group_id as usize))
-                    .cursor_pointer()
-                    .when(!self.label_filter.is_empty() && !picked, |chip| {
-                        chip.opacity(0.5)
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if picked {
-                            this.label_filter.retain(|label| *label != group_id);
-                        } else {
-                            this.label_filter.push(group_id);
-                        }
-                        cx.notify();
-                    }))
+                Self::filter_chip(
+                    ("label-filter", group_id as usize).into(),
+                    None,
+                    group.name.clone().into(),
+                    Self::label_color(group, cx),
+                    picked,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if picked {
+                        this.label_filter.retain(|label| *label != group_id);
+                    } else {
+                        this.label_filter.push(group_id);
+                    }
+                    cx.notify();
+                }))
             }))
             .into_any_element()
+    }
+
+    /// A chip of the all-spaces view: outlined when off, filled and checked
+    /// when on, never dimmed. None on lists everything.
+    fn filter_chip(
+        id: ElementId,
+        icon: Option<IconName>,
+        name: SharedString,
+        color: gpui::Hsla,
+        picked: bool,
+    ) -> Stateful<Div> {
+        h_flex()
+            .id(id)
+            .flex_none()
+            .gap_0p5()
+            .px_1()
+            .rounded_sm()
+            .border_1()
+            .cursor_pointer()
+            .border_color(color.opacity(if picked { 1. } else { 0.5 }))
+            .when(picked, |chip| {
+                chip.bg(color.opacity(0.35))
+                    .child(Icon::new(IconName::Check).size(IconSize::XSmall))
+            })
+            .when_some(icon, |chip, icon| {
+                chip.child(Icon::new(icon).size(IconSize::XSmall).color(Color::Muted))
+            })
+            .child(Label::new(name).size(LabelSize::XSmall))
     }
 
     fn render_group_header(&self, group: &SessionGroup, cx: &mut Context<Self>) -> AnyElement {
@@ -4711,6 +5692,7 @@ fn session_shells(
     workspace_id: WorkspaceId,
     cx: &App,
 ) -> Vec<TerminalEntry> {
+    let panel = workspace.read(cx).panel::<AgentPanel>(cx);
     session_terminals(workspace.read(cx), cx)
         .into_iter()
         .filter(|(view, _)| terminal_agent(view, cx).is_none())
@@ -4726,6 +5708,14 @@ fn session_shells(
                 target: match agent_panel_id {
                     Some(id) => AgentTarget::AgentPanelTerminal(id),
                     None => AgentTarget::Terminal(view.clone()),
+                },
+                lasting_id: view.read(cx).lasting_id(),
+                under: match panel
+                    .as_ref()
+                    .map(|panel| panel.read(cx).terminal_place(&view, cx))
+                {
+                    Some(TerminalPlace::Under(thread_id)) => Some(thread_id),
+                    _ => None,
                 },
                 view,
                 workspace: workspace.downgrade(),
@@ -4815,6 +5805,54 @@ fn with_space_labels(
                 .ok();
             },
         );
+    }
+    menu
+}
+
+/// A terminal's moves at the end of its menu, the agent sessions to put it
+/// under in a submenu.
+fn with_terminal_moves(
+    mut menu: ContextMenu,
+    this: &WeakEntity<SessionBar>,
+    workspace_id: WorkspaceId,
+    view: &Entity<TerminalView>,
+    moves: Vec<(SharedString, TerminalMove)>,
+) -> ContextMenu {
+    if moves.is_empty() {
+        return menu;
+    }
+    let entry = move |menu: ContextMenu,
+                      this: WeakEntity<SessionBar>,
+                      view: Entity<TerminalView>,
+                      (label, to): (SharedString, TerminalMove)| {
+        menu.entry(label, None, move |window, cx| {
+            this.update(cx, |this, cx| {
+                this.move_terminal(workspace_id, view.clone(), to, window, cx)
+            })
+            .ok();
+        })
+    };
+    let (under, others): (Vec<_>, Vec<_>) = moves
+        .into_iter()
+        .partition(|(_, to)| matches!(to, TerminalMove::Under(_)));
+    let (editor, others): (Vec<_>, Vec<_>) = others
+        .into_iter()
+        .partition(|(_, to)| matches!(to, TerminalMove::Editor));
+    menu = menu.separator();
+    for item in others {
+        menu = entry(menu, this.clone(), view.clone(), item);
+    }
+    if !under.is_empty() {
+        let (this, view) = (this.clone(), view.clone());
+        menu = menu.submenu("Move Under", move |mut menu, _, _| {
+            for item in under.iter().cloned() {
+                menu = entry(menu, this.clone(), view.clone(), item);
+            }
+            menu
+        });
+    }
+    for item in editor {
+        menu = entry(menu, this.clone(), view.clone(), item);
     }
     menu
 }
@@ -5053,6 +6091,7 @@ fn session_agents(
                 Some(id) => AgentTarget::AgentPanelTerminal(id),
                 None => AgentTarget::Terminal(terminal_view.clone()),
             },
+            lasting_id: Some(view.lasting_id()),
         });
     }
 
@@ -5114,6 +6153,7 @@ fn session_agents(
             agent_dirs: Vec::new(),
             status: info.status,
             target: AgentTarget::Thread(info.thread_id),
+            lasting_id: None,
         });
     }
 
@@ -5154,6 +6194,7 @@ fn session_agents(
                 AgentThreadStatus::Error
             },
             target: AgentTarget::Thread(metadata.thread_id),
+            lasting_id: None,
         });
     }
     agents
@@ -5244,6 +6285,25 @@ impl WorkspaceSidebar for SessionBar {
         }
     }
 
+    /// A terminal's tab or the agent panel's menu offers its moves, as its
+    /// row does.
+    fn extend_item_menu(
+        &self,
+        this: WeakEntity<Self>,
+        item: &dyn workspace::ItemHandle,
+        menu: ContextMenu,
+        cx: &App,
+    ) -> ContextMenu {
+        let Some(view) = item.act_as::<TerminalView>(cx) else {
+            return menu;
+        };
+        let Some(workspace_id) = self.terminal_space(&view) else {
+            return menu;
+        };
+        let moves = self.terminal_moves(workspace_id, &view, cx);
+        with_terminal_moves(menu, &this, workspace_id, &view, moves)
+    }
+
     fn activate_next_attention(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         SessionBar::activate_next_attention(self, window, cx);
     }
@@ -5292,7 +6352,7 @@ impl WorkspaceSidebar for SessionBar {
             pinned_agents: self
                 .pinned_agents
                 .iter()
-                .filter(|pin| !matches!(pin, AgentPin::Terminal(_)))
+                .filter(|pin| !matches!(pin, AgentPin::Terminal(..)))
                 .cloned()
                 .collect(),
             view: self.view.clone(),
@@ -5300,12 +6360,7 @@ impl WorkspaceSidebar for SessionBar {
             label_view: self.label_view,
             new_what: self.new_what,
             new_agent: self.new_agent.clone(),
-            agent_order: self
-                .agent_order
-                .iter()
-                .filter(|pin| !matches!(pin, AgentPin::Terminal(_)))
-                .cloned()
-                .collect(),
+            agent_order: self.agent_order.clone(),
         })
         .log_err()
     }
@@ -5406,8 +6461,7 @@ impl Render for SessionBar {
                     gpui::transparent_black()
                 })
                 .child(this.render_session(session, number, active_id, section, !by_label, cx))
-                .children(this.render_session_agents(session.workspace_id, cx))
-                .children(this.render_session_terminals(session.workspace_id, cx))
+                .children(this.render_session_rows(session, cx))
         };
         if by_label {
             let ungrouped = self
@@ -5587,6 +6641,11 @@ fn placement_section(label: &'static str) -> Div {
 }
 
 /// Whether `text` contains every word of `filter` (lowercased words).
+/// Leaves folders out of dropped paths.
+fn files_only(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    paths.into_iter().filter(|path| !path.is_dir()).collect()
+}
+
 fn matches_filter(filter: &str, text: &str) -> bool {
     let text = text.to_lowercase();
     filter.split_whitespace().all(|word| text.contains(word))

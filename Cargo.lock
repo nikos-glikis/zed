@@ -16899,12 +16899,14 @@ dependencies = [
  "serde_json",
  "settings",
  "telemetry",
+ "terminal",
  "terminal_view",
  "theme",
  "theme_settings",
  "ui",
  "unicode-segmentation",
  "util",
+ "uuid",
  "workspace",
  "zed_actions",
 ]
@@ -18355,6 +18357,7 @@ dependencies = [
  "theme_settings",
  "ui",
  "util",
+ "uuid",
  "workspace",
  "zed_actions",
 ]

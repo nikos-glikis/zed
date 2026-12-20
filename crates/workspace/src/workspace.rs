@@ -39,7 +39,7 @@ pub use multi_workspace::{
     MoveProjectToNewWindow, MoveProjectUp, MultiWorkspace, MultiWorkspaceEvent, NewInSessionBar,
     NewThread, NextProject, NextThread, PreviousProject, PreviousThread, ProjectGroup,
     ProjectGroupKey, RemovalIntent, SerializedProjectGroupState, Sidebar, SidebarEvent,
-    SidebarHandle, SidebarRenderState, SidebarSide, ToggleWorkspaceSidebar,
+    SidebarHandle, SidebarRenderState, SidebarSide, ToggleWorkspaceSidebar, extend_item_menu,
     sidebar_side_context_menu,
 };
 pub use path_list::{PathList, SerializedPathList};
@@ -4306,9 +4306,67 @@ impl Workspace {
                 })
             })
             .collect::<Vec<_>>();
+        // Files panels show outside the panes, unless a tab of the same file
+        // is handled below. They are not restored after a restart, so closing
+        // saves them with autosave on, and asks otherwise.
+        let pane_paths = dirty_items
+            .iter()
+            .filter_map(|(_, item)| item.project_path(cx))
+            .collect::<HashSet<_>>();
+        let panel_items = self
+            .all_docks()
+            .iter()
+            .flat_map(|dock| dock.read(cx).dirty_panel_items(cx))
+            .filter(|item| {
+                item.project_path(cx)
+                    .is_none_or(|path| !pane_paths.contains(&path))
+            })
+            .collect::<Vec<_>>();
 
         let project = self.project.clone();
         cx.spawn_in(window, async move |workspace, cx| {
+            if !panel_items.is_empty() && save_intent != SaveIntent::Skip {
+                let (mut save, ask): (Vec<_>, Vec<_>) = cx.update(|_, cx| {
+                    panel_items.into_iter().partition(|item| {
+                        save_intent != SaveIntent::Close
+                            || item.workspace_settings(cx).autosave.should_save_on_close()
+                    })
+                })?;
+                if !ask.is_empty() {
+                    let answer = workspace.update_in(cx, |_, window, cx| {
+                        cx.emit(Event::Activate);
+                        let detail = Pane::file_names_for_prompt(&mut ask.iter(), cx);
+                        window.prompt(
+                            PromptLevel::Warning,
+                            "Do you want to save the changes to these files open in a panel?",
+                            Some(&detail),
+                            &["Save", "Don't Save", "Cancel"],
+                            cx,
+                        )
+                    })?;
+                    match answer.await.log_err() {
+                        Some(0) => save.extend(ask),
+                        Some(1) => {}
+                        _ => return Ok(false),
+                    }
+                }
+                for item in save {
+                    cx.update(|window, cx| {
+                        item.save(
+                            item::SaveOptions {
+                                format: true,
+                                force_format: false,
+                                autosave: false,
+                            },
+                            project.clone(),
+                            window,
+                            cx,
+                        )
+                    })?
+                    .await?;
+                }
+            }
+
             let dirty_items = if save_intent == SaveIntent::Close && !dirty_items.is_empty() {
                 let mut serialize_tasks = Vec::new();
                 let mut remaining_dirty_items = Vec::new();

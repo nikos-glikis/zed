@@ -187,6 +187,53 @@ async fn test_dropping_a_panel_item_on_a_pane_moves_it_there(cx: &mut TestAppCon
     pane.read_with(cx, |pane, _| assert_eq!(pane.items_len(), 3));
 }
 
+/// Dropped on the pane it is already in, it shows there, without being
+/// taken; split off a pane it is the only item of, nothing changes, as for a
+/// tab: taking it out would close the pane, and lose it.
+#[gpui::test]
+async fn test_a_panel_item_dropped_on_its_own_pane_stays(cx: &mut TestAppContext) {
+    let (workspace, file_a, _file_b, cx) = workspace_with_two_files(cx).await;
+    let dragged = test_item(3, "terminal", cx);
+    let taken = Rc::new(Cell::new(0));
+    let drop_on =
+        |pane: &Entity<Pane>, split: Option<SplitDirection>, cx: &mut VisualTestContext| {
+            let taken = taken.clone();
+            let dragged = DraggedPanelItem {
+                item: Box::new(dragged.clone()),
+                take: Rc::new(move |_, _| taken.set(taken.get() + 1)),
+            };
+            pane.update_in(cx, |pane, window, cx| {
+                pane.drag_split_direction = split;
+                pane.handle_panel_item_drop(&dragged, window, cx)
+            });
+            cx.run_until_parked();
+        };
+    let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+    pane.update_in(cx, |pane, window, cx| {
+        pane.add_item(Box::new(dragged.clone()), true, true, None, window, cx);
+        pane.activate_item(0, true, true, window, cx);
+    });
+    assert_eq!(active_item_id(&workspace, cx), Some(file_a.entity_id()));
+    drop_on(&pane, None, cx);
+    assert_eq!(taken.get(), 0);
+    assert_eq!(active_item_id(&workspace, cx), Some(dragged.entity_id()));
+
+    let alone = workspace.update_in(cx, |workspace, window, cx| {
+        let alone = workspace.split_pane(pane.clone(), SplitDirection::Right, window, cx);
+        let item = pane.update(cx, |pane, cx| {
+            pane.remove_item(dragged.item_id(), false, false, window, cx);
+            Box::new(dragged.clone())
+        });
+        alone.update(cx, |alone, cx| {
+            alone.add_item(item, true, true, None, window, cx)
+        });
+        alone
+    });
+    drop_on(&alone, Some(SplitDirection::Right), cx);
+    assert_eq!(taken.get(), 0);
+    alone.read_with(cx, |alone, _| assert_eq!(alone.items_len(), 1));
+}
+
 async fn multi_workspace_on(
     folder: &str,
     cx: &mut TestAppContext,

@@ -1,9 +1,11 @@
 //! Terminals under an agent session. Each agent session in the panel keeps
 //! its own tabs of terminals, shown below it. While the bottom dock is wide,
 //! the shown session's terminals move into it, before its own tabs, and
-//! move back when it narrows or another session is shown.
+//! move back when it narrows or another session is shown. Zoomed
+//! (`workspace::ToggleZoom` in them), they fill the panel in place of the
+//! session until zoomed out or the session is shown again.
 
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use collections::{HashMap, HashSet};
 use gpui::{
@@ -15,8 +17,8 @@ use terminal_view::{TerminalView, terminal_panel::TerminalPanel};
 use ui::{IconButton, IconName, IconSize, Tooltip, prelude::*};
 use util::ResultExt as _;
 use workspace::{
-    HideStatusItem, ItemHandle, Pane, Panel, StatusItemView, ToggleWideBottomDock, Workspace,
-    move_item, pane,
+    DraggedTab, HideStatusItem, ItemHandle, Pane, Panel, StatusItemView, ToggleWideBottomDock,
+    Workspace, move_item, pane,
 };
 
 use super::AgentPanel;
@@ -25,8 +27,10 @@ use crate::thread_metadata_store::{ThreadId, ThreadMetadataStore};
 
 #[derive(Default)]
 pub(super) struct SessionTerminals {
-    panes: HashMap<ThreadId, Entity<Pane>>,
+    pub(super) panes: HashMap<ThreadId, Entity<Pane>>,
     hidden: HashSet<ThreadId>,
+    /// Sessions whose terminals fill the panel.
+    large: HashSet<ThreadId>,
     height: Option<Pixels>,
     /// The terminals moved into the wide bottom dock, with their session.
     merged: Vec<(ThreadId, WeakEntity<TerminalView>)>,
@@ -39,12 +43,26 @@ pub(super) struct SessionTerminals {
 pub(super) struct SerializedSessionTerminals {
     thread_id: ThreadId,
     working_directories: Vec<Option<PathBuf>>,
+    /// The terminals' lasting IDs, in the same order.
+    #[serde(default)]
+    pub(super) lasting_ids: Vec<uuid::Uuid>,
     #[serde(default)]
     hidden: bool,
 }
 
 #[derive(Clone)]
 pub(super) struct DraggedSessionTerminalsDivider;
+
+/// Where a terminal of the workspace is, to move it elsewhere.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TerminalPlace {
+    /// The panel's own entry, shown in place of a session.
+    Panel,
+    /// Under an agent session (also while merged into the wide bottom dock).
+    Under(ThreadId),
+    /// In the editor area or the terminal dock.
+    Elsewhere,
+}
 
 impl Render for DraggedSessionTerminalsDivider {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -188,7 +206,12 @@ impl AgentPanel {
                 self.workspace.clone(),
                 self.project.clone(),
                 Default::default(),
-                None,
+                // Only terminal tabs: a file dropped there is not for a terminal.
+                Some(Arc::new(|dragged, _, cx| {
+                    dragged
+                        .downcast_ref::<DraggedTab>()
+                        .is_some_and(|tab| tab.item.act_as::<TerminalView>(cx).is_some())
+                })),
                 workspace::NewTerminal::default().boxed_clone(),
                 false,
                 window,
@@ -250,10 +273,11 @@ impl AgentPanel {
             move |this, pane, event: &pane::Event, window, cx| match event {
                 pane::Event::Remove { .. } => {
                     // The last terminal closed: give focus back to the session.
-                    if this.active_thread_id(cx) == Some(thread_id)
-                        && pane.read(cx).items_len() == 0
-                    {
-                        this.activation_focus_handle(cx).focus(window, cx);
+                    if pane.read(cx).items_len() == 0 {
+                        this.set_session_terminals_large(thread_id, false, cx);
+                        if this.active_thread_id(cx) == Some(thread_id) {
+                            this.activation_focus_handle(cx).focus(window, cx);
+                        }
                     }
                     this.serialize(cx);
                     cx.notify();
@@ -270,9 +294,14 @@ impl AgentPanel {
                     cx.notify();
                 }
                 pane::Event::RemovedItem { .. } | pane::Event::ActivateItem { .. } => {
+                    if pane.read(cx).items_len() == 0 {
+                        this.set_session_terminals_large(thread_id, false, cx);
+                    }
                     this.serialize(cx);
                     cx.notify();
                 }
+                pane::Event::ZoomIn => this.set_session_terminals_large(thread_id, true, cx),
+                pane::Event::ZoomOut => this.set_session_terminals_large(thread_id, false, cx),
                 _ => {}
             },
         );
@@ -288,13 +317,14 @@ impl AgentPanel {
             return;
         };
         let working_directory = self.default_terminal_working_directory(cx);
-        self.spawn_session_terminal(thread_id, working_directory, true, window, cx);
+        self.spawn_session_terminal(thread_id, working_directory, None, true, window, cx);
     }
 
     fn spawn_session_terminal(
         &mut self,
         thread_id: ThreadId,
         working_directory: Option<PathBuf>,
+        lasting_id: Option<uuid::Uuid>,
         focus: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -320,6 +350,9 @@ impl AgentPanel {
                     let mut view =
                         TerminalView::new(terminal, workspace, workspace_id, project, window, cx);
                     view.set_saved_by_owner(true);
+                    if let Some(lasting_id) = lasting_id {
+                        view.set_lasting_id(lasting_id);
+                    }
                     view
                 });
                 let pane = this.session_terminal_pane(thread_id, window, cx);
@@ -390,6 +423,54 @@ impl AgentPanel {
         })
     }
 
+    /// Whether the shown session's terminals fill the panel.
+    pub(super) fn session_terminals_large(&self, cx: &App) -> bool {
+        self.active_thread_id(cx)
+            .is_some_and(|thread_id| self.session_terminals.large.contains(&thread_id))
+    }
+
+    fn set_session_terminals_large(
+        &mut self,
+        thread_id: ThreadId,
+        large: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = if large {
+            self.session_terminals.large.insert(thread_id)
+        } else {
+            self.session_terminals.large.remove(&thread_id)
+        };
+        if let Some(pane) = self.session_terminals.panes.get(&thread_id) {
+            pane.update(cx, |pane, cx| pane.set_zoomed(large, cx));
+        }
+        if changed {
+            cx.emit(super::AgentPanelEvent::ActiveViewChanged);
+            cx.notify();
+        }
+    }
+
+    /// Shows a session's own view again, its terminals small below it.
+    pub(super) fn show_session_small(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        self.set_session_terminals_large(thread_id, false, cx);
+    }
+
+    /// Shows a terminal under its session, filling the panel.
+    pub fn show_session_terminal_large(
+        &mut self,
+        view: &Entity<TerminalView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(thread_id) = self.session_terminal_owner(view, cx) else {
+            return false;
+        };
+        if !self.reveal_session_terminal(view, window, cx) {
+            return false;
+        }
+        self.set_session_terminals_large(thread_id, true, cx);
+        true
+    }
+
     pub(super) fn session_terminal_height(&self) -> Option<Pixels> {
         self.session_terminals.height
     }
@@ -408,12 +489,13 @@ impl AgentPanel {
             if saved.hidden {
                 self.session_terminals.hidden.insert(saved.thread_id);
             }
-            for working_directory in &saved.working_directories {
+            for (index, working_directory) in saved.working_directories.iter().enumerate() {
                 self.spawn_session_terminal(
                     saved.thread_id,
                     working_directory
                         .clone()
                         .or_else(|| default_directory.clone()),
+                    saved.lasting_ids.get(index).copied(),
                     false,
                     window,
                     cx,
@@ -617,6 +699,7 @@ impl AgentPanel {
         self.session_terminals.panes.remove(&thread_id);
         self.session_terminals.subscriptions.remove(&thread_id);
         self.session_terminals.hidden.remove(&thread_id);
+        self.session_terminals.large.remove(&thread_id);
         self.session_terminals
             .merged
             .retain(|(merged_thread, view)| {
@@ -638,6 +721,19 @@ impl AgentPanel {
         let pane = self.session_terminals.panes.get(&thread_id)?;
         if pane.read(cx).items_len() == 0 {
             return None;
+        }
+        if self.session_terminals.large.contains(&thread_id) {
+            return Some(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .on_action(cx.listener(|this, _: &workspace::NewTerminal, window, cx| {
+                        this.new_session_terminal(window, cx);
+                    }))
+                    .child(pane.clone())
+                    .into_any_element(),
+            );
         }
         let height = self.session_terminals.height.unwrap_or(px(240.));
         Some(
@@ -705,6 +801,154 @@ impl AgentPanel {
             .and_then(|thread_id| self.session_terminals.panes.get(&thread_id).cloned())
     }
 
+    pub fn terminal_place(&self, view: &Entity<TerminalView>, cx: &App) -> TerminalPlace {
+        if self
+            .terminals
+            .values()
+            .any(|terminal| terminal.view == *view)
+        {
+            return TerminalPlace::Panel;
+        }
+        let merged = self
+            .session_terminals
+            .merged
+            .iter()
+            .find(|(_, merged)| merged == &view.downgrade())
+            .map(|(thread_id, _)| *thread_id);
+        match merged.or_else(|| self.session_terminal_owner(view, cx)) {
+            Some(thread_id) => TerminalPlace::Under(thread_id),
+            None => TerminalPlace::Elsewhere,
+        }
+    }
+
+    /// Takes a terminal out of where it is in the workspace, still running.
+    fn take_terminal(
+        &mut self,
+        view: &Entity<TerminalView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(terminal_id) = self
+            .terminals
+            .iter()
+            .find(|(_, terminal)| terminal.view == *view)
+            .map(|(terminal_id, _)| *terminal_id)
+        {
+            self.release_terminal(terminal_id, window, cx);
+            return;
+        }
+        self.session_terminals
+            .merged
+            .retain(|(_, merged)| merged != &view.downgrade());
+        let mut panes = self
+            .session_terminals
+            .panes
+            .values()
+            .map(|pane| (pane.clone(), false))
+            .collect::<Vec<_>>();
+        if let Some(workspace) = self.workspace.upgrade() {
+            let workspace = workspace.read(cx);
+            panes.extend(workspace.panes().iter().map(|pane| (pane.clone(), true)));
+            if let Some(bottom) = workspace.panel::<TerminalPanel>(cx) {
+                panes.extend(
+                    bottom
+                        .read(cx)
+                        .panes()
+                        .into_iter()
+                        .map(|pane| (pane.clone(), true)),
+                );
+            }
+        }
+        let item_id = view.item_id();
+        for (pane, close_if_empty) in panes {
+            if pane.read(cx).index_for_item(view).is_some() {
+                pane.update(cx, |pane, cx| {
+                    pane.remove_item(item_id, false, close_if_empty, window, cx)
+                });
+            }
+        }
+    }
+
+    /// Makes a terminal the panel's own entry, shown in place of the session.
+    pub fn move_terminal_to_panel(
+        &mut self,
+        view: Entity<TerminalView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.terminal_place(&view, cx) == TerminalPlace::Panel {
+            return;
+        }
+        self.take_terminal(&view, window, cx);
+        view.update(cx, |view, _| view.set_saved_by_owner(false));
+        self.adopt_terminal(view, window, cx);
+    }
+
+    /// Puts a terminal under an agent session, small below it.
+    pub fn move_terminal_under(
+        &mut self,
+        view: Entity<TerminalView>,
+        thread_id: ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.terminal_place(&view, cx) == TerminalPlace::Under(thread_id) {
+            return;
+        }
+        self.take_terminal(&view, window, cx);
+        view.update(cx, |view, cx| {
+            view.set_saved_by_owner(true);
+            view.set_show_workspace_actions(true, cx);
+        });
+        let pane = self.session_terminal_pane(thread_id, window, cx);
+        self.session_terminals.hidden.remove(&thread_id);
+        pane.update(cx, |pane, cx| {
+            pane.add_item(Box::new(view), true, true, None, window, cx)
+        });
+        self.sync_wide_terminals(window, cx);
+        self.serialize(cx);
+        cx.notify();
+    }
+
+    /// Moves a terminal of the panel to the editor area, as a tab.
+    pub fn move_terminal_to_editor(
+        &mut self,
+        view: Entity<TerminalView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.terminal_place(&view, cx) == TerminalPlace::Elsewhere {
+            return;
+        }
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        self.release_terminal_view(view.clone(), window, cx);
+        // The workspace may be updating this panel: add it after.
+        cx.defer_in(window, move |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.add_item_to_active_pane(Box::new(view), None, true, window, cx)
+            });
+        });
+    }
+
+    /// Takes a terminal from wherever it is, the panel or a pane, for the
+    /// workspace to put somewhere else.
+    pub fn release_terminal_view(
+        &mut self,
+        view: Entity<TerminalView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.take_terminal(&view, window, cx);
+        view.update(cx, |view, cx| {
+            view.set_saved_by_owner(false);
+            view.set_show_workspace_actions(true, cx);
+        });
+        self.serialize(cx);
+        cx.notify();
+    }
+
     /// The session a terminal sits under.
     pub fn session_terminal_owner(
         &self,
@@ -762,9 +1006,14 @@ impl AgentPanel {
     }
 
     pub(super) fn serialized_session_terminals(&self, cx: &App) -> Vec<SerializedSessionTerminals> {
-        let mut threads = HashMap::<ThreadId, Vec<Option<PathBuf>>>::default();
-        let working_directory =
-            |view: &Entity<TerminalView>| view.read(cx).terminal().read(cx).working_directory();
+        let mut threads = HashMap::<ThreadId, Vec<(Option<PathBuf>, uuid::Uuid)>>::default();
+        let working_directory = |view: &Entity<TerminalView>| {
+            let view = view.read(cx);
+            (
+                view.terminal().read(cx).working_directory(),
+                view.lasting_id(),
+            )
+        };
         for (thread_id, view) in &self.session_terminals.merged {
             if let Some(view) = view.upgrade() {
                 threads
@@ -783,13 +1032,12 @@ impl AgentPanel {
         }
         threads
             .into_iter()
-            .map(
-                |(thread_id, working_directories)| SerializedSessionTerminals {
-                    thread_id,
-                    hidden: self.session_terminals.hidden.contains(&thread_id),
-                    working_directories,
-                },
-            )
+            .map(|(thread_id, terminals)| SerializedSessionTerminals {
+                thread_id,
+                hidden: self.session_terminals.hidden.contains(&thread_id),
+                lasting_ids: terminals.iter().map(|(_, id)| *id).collect(),
+                working_directories: terminals.into_iter().map(|(dir, _)| dir).collect(),
+            })
             .collect()
     }
 }
