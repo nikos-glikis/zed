@@ -5298,6 +5298,28 @@ mod tests {
             "Editor buffer font-size should have decreased from scroll-zoom"
         );
 
+        // Once the wheel stops, the size is saved as the setting.
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_event(gpui::ScrollEvent {
+            position: mouse_position,
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(1.))),
+            modifiers: event_modifiers,
+            ..Default::default()
+        });
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        let saved = app_state
+            .fs
+            .load(paths::settings_file())
+            .await
+            .unwrap_or_default();
+        assert!(
+            saved.contains(&format!("\"buffer_font_size\": {increased_font_size}")),
+            "saved: {saved}"
+        );
+
         // Disable mouse_wheel_zoom again and verify zoom stops working.
         cx.update(|_, cx| {
             SettingsStore::update_global(cx, |store, cx| {

@@ -6153,21 +6153,28 @@ fn session_agents(
         });
     }
 
-    // Threads still loading, or that failed to, have only their record.
-    let unloaded = workspace
-        .read(cx)
-        .panel::<AgentPanel>(cx)
-        .map(|panel| panel.read(cx).conversation_views())
+    // Threads still loading, or that failed to, have only their record; so
+    // do those not opened since the start, which open when clicked.
+    let panel = workspace.read(cx).panel::<AgentPanel>(cx);
+    let panel = panel.as_ref().map(|panel| panel.read(cx));
+    let unloaded = panel
+        .map(|panel| {
+            let views = panel.conversation_views().into_iter().filter_map(|view| {
+                let view = view.read(cx);
+                view.root_thread_view()
+                    .is_none()
+                    .then(|| (view.parent_id(), Some(view.is_loading())))
+            });
+            views
+                .chain(panel.unopened_thread_ids(cx).map(|id| (id, None)))
+                .collect::<Vec<_>>()
+        })
         .unwrap_or_default();
-    for view in unloaded {
-        let view = view.read(cx);
-        if view.root_thread_view().is_some() {
-            continue;
-        }
+    for (thread_id, loading) in unloaded {
         let Some(metadata) = store
             .as_ref()
-            .and_then(|store| store.read(cx).entry(view.parent_id()))
-            .filter(|metadata| !metadata.is_draft())
+            .and_then(|store| store.read(cx).entry(thread_id))
+            .filter(|metadata| !metadata.is_draft() && !metadata.archived)
         else {
             continue;
         };
@@ -6184,10 +6191,10 @@ fn session_agents(
                 .as_ref()
                 .map(|id| id.0.to_string().into()),
             agent_dirs: Vec::new(),
-            status: if view.is_loading() {
-                AgentThreadStatus::Completed
-            } else {
+            status: if loading == Some(false) {
                 AgentThreadStatus::Error
+            } else {
+                AgentThreadStatus::Completed
             },
             target: AgentTarget::Thread(metadata.thread_id),
             lasting_id: None,

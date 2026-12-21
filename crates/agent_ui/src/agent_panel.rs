@@ -492,8 +492,8 @@ struct SerializedAgentPanel {
     last_active_terminal_id: Option<String>,
     #[serde(default)]
     new_draft_thread_id: Option<ThreadId>,
-    /// The other open threads, kept running in the background. This fork
-    /// restores all of them, not only the active one.
+    /// The other open threads. This fork lists all of them, not only the
+    /// active one; they connect when first shown.
     #[serde(default)]
     open_threads: Vec<SerializedActiveThread>,
     /// The user picked an agent for this session, or it had a thread or terminal.
@@ -1297,6 +1297,9 @@ pub struct AgentPanel {
     last_created_entry_kind: AgentPanelEntryKind,
     draft_thread: Option<Entity<ConversationView>>,
     retained_threads: HashMap<ThreadId, Entity<ConversationView>>,
+    /// Agent sessions that were open, not opened again since the start: they
+    /// are listed and saved, and connect when first shown.
+    unopened_threads: Vec<ThreadId>,
     terminals: HashMap<TerminalId, AgentTerminal>,
     pending_terminal_spawn: Option<TerminalId>,
     #[cfg(test)]
@@ -1439,6 +1442,19 @@ impl AgentPanel {
                     work_dirs: Some(metadata.folder_paths().serialize()),
                 })
             })
+            .chain(self.unopened_thread_ids(cx).filter_map(|thread_id| {
+                let metadata = ThreadMetadataStore::try_global(cx)?
+                    .read(cx)
+                    .entry(thread_id)
+                    .cloned()?;
+                Some(SerializedActiveThread {
+                    session_id: Some(metadata.session_id.as_ref()?.0.to_string()),
+                    thread_id: Some(thread_id),
+                    agent_type: Agent::from(metadata.agent_id.clone()),
+                    title: metadata.title.as_ref().map(|title| title.to_string()),
+                    work_dirs: Some(metadata.folder_paths().serialize()),
+                })
+            }))
             .collect::<Vec<_>>();
 
         let agent_chosen = self.agent_chosen;
@@ -1623,6 +1639,7 @@ impl AgentPanel {
                                 entry.thread_id,
                                 info.work_dirs.as_ref().map(PathList::deserialize),
                                 info.title.clone(),
+                                entry.is_draft(),
                             ));
                         }
                     }
@@ -1694,8 +1711,14 @@ impl AgentPanel {
                         panel.selected_agent = agent;
                     }
 
-                    // Loaded first, so showing the active entry keeps them in the background.
-                    for (agent, thread_id, work_dirs, title) in background_threads {
+                    // Listed, to connect when first shown; a draft is loaded, for its
+                    // text. Loaded first, so showing the active entry keeps them in the
+                    // background.
+                    for (agent, thread_id, work_dirs, title, is_draft) in background_threads {
+                        if !is_draft {
+                            panel.unopened_threads.push(thread_id);
+                            continue;
+                        }
                         panel.load_agent_thread(
                             clamp(agent),
                             thread_id,
@@ -1844,6 +1867,7 @@ impl AgentPanel {
             draft_thread: None,
             persist_selected_agent_task: Task::ready(()),
             retained_threads: HashMap::default(),
+            unopened_threads: Vec::new(),
             terminals: HashMap::default(),
             pending_terminal_spawn: None,
             #[cfg(test)]
@@ -3754,6 +3778,7 @@ impl AgentPanel {
     /// Empty new-thread drafts do not count as open. Stops the agent servers
     /// no open thread uses any more.
     pub fn exit_thread(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        self.unopened_threads.retain(|thread_id| *thread_id != id);
         self.cancel_thread(&id, cx);
         self.forget_session_terminals(id, cx);
         self.remove_retained_thread(&id);
@@ -4612,6 +4637,19 @@ impl AgentPanel {
                 ThreadTitleRegenerationResult::AlreadyGenerating
             }
         })
+    }
+
+    /// Agent sessions listed but not connected since the start.
+    pub fn unopened_thread_ids<'a>(&'a self, cx: &'a App) -> impl Iterator<Item = ThreadId> + 'a {
+        let active = self
+            .active_conversation_view()
+            .map(|view| view.read(cx).thread_id);
+        self.unopened_threads
+            .iter()
+            .copied()
+            .filter(move |thread_id| {
+                Some(*thread_id) != active && !self.retained_threads.contains_key(thread_id)
+            })
     }
 
     pub fn conversation_views(&self) -> Vec<Entity<ConversationView>> {
@@ -13961,6 +13999,75 @@ mod tests {
                 },
                 "a restored thread should keep its original agent"
             );
+        });
+    }
+
+    /// After a restart only the shown agent session connects; the others are
+    /// listed and saved, and connect when first shown.
+    #[gpui::test]
+    async fn test_other_agent_sessions_open_when_first_shown(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            agent::ThreadStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/project", json!({ "file.txt": "" })).await;
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+        let multi_workspace =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace
+            .read_with(cx, |multi_workspace, _cx| {
+                multi_workspace.workspace().clone()
+            })
+            .unwrap();
+        workspace.update(cx, |workspace, _cx| workspace.set_random_database_id());
+        let cx = &mut VisualTestContext::from_window(multi_workspace.into(), cx);
+        let external_agent_id = StubAgentServer::default_response().agent_id();
+        cx.update(|_window, cx| install_custom_agent(external_agent_id.0.as_ref(), cx));
+        let panel = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
+        });
+
+        open_thread_with_connection(&panel, StubAgentConnection::new(), cx);
+        send_message(&panel, cx);
+        let other = active_thread_id(&panel, cx);
+        open_thread_with_connection(&panel, StubAgentConnection::new(), cx);
+        send_message(&panel, cx);
+        let shown = active_thread_id(&panel, cx);
+        panel.update(cx, |panel, cx| panel.serialize(cx));
+        cx.run_until_parked();
+
+        let load = |cx: &mut VisualTestContext| {
+            let async_cx = cx.update(|window, cx| window.to_async(cx));
+            AgentPanel::load(workspace.downgrade(), async_cx)
+        };
+        let reloaded = load(cx).await.expect("panel load should succeed");
+        cx.run_until_parked();
+        reloaded.read_with(cx, |panel, cx| {
+            assert_eq!(panel.active_thread_id(cx), Some(shown));
+            assert!(
+                !panel.retained_threads.contains_key(&other),
+                "not connected"
+            );
+            assert_eq!(panel.unopened_thread_ids(cx).collect::<Vec<_>>(), [other]);
+        });
+
+        // Saved again as open, it is listed after the next restart too.
+        reloaded.update(cx, |panel, cx| panel.serialize(cx));
+        cx.run_until_parked();
+        let again = load(cx).await.expect("panel load should succeed");
+        cx.run_until_parked();
+        again.read_with(cx, |panel, cx| {
+            assert_eq!(panel.unopened_thread_ids(cx).collect::<Vec<_>>(), [other]);
+        });
+
+        // Closed, it is no longer listed.
+        again.update_in(cx, |panel, window, cx| panel.exit_thread(other, window, cx));
+        again.read_with(cx, |panel, cx| {
+            assert_eq!(panel.unopened_thread_ids(cx).count(), 0);
         });
     }
 

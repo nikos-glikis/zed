@@ -36,7 +36,7 @@ pub use crate::settings::{
     buffer_line_height_from_settings, clamp_font_size, default_theme,
     observe_buffer_font_size_adjustment, reset_agent_buffer_font_size, reset_agent_ui_font_size,
     reset_buffer_font_size, reset_git_commit_buffer_font_size, reset_markdown_preview_font_size,
-    reset_ui_font_size, set_icon_theme, set_mode, set_theme, setup_ui_font,
+    reset_ui_font_size, save_zoom_soon, set_icon_theme, set_mode, set_theme, setup_ui_font,
 };
 pub use theme::UiDensity;
 
@@ -448,6 +448,7 @@ pub fn adjust_buffer_font_size_for_scroll(delta: ScrollDelta, cx: &mut App) {
     } else if delta_y < 0.0 {
         decrease_buffer_font_size(cx);
     }
+    save_zoom_soon(cx);
 }
 
 /// Increases the buffer font size by 1 pixel, without persisting the result in the settings.

@@ -631,6 +631,47 @@ pub fn reset_ui_font_size(cx: &mut App) {
     }
 }
 
+struct ZoomSave(#[allow(dead_code)] gpui::Task<()>);
+
+impl Global for ZoomSave {}
+
+/// Saves the sizes zoomed with the mouse wheel as the settings, once the
+/// wheel stops: kept after a restart, shown in Settings, and the
+/// settings change drops the temporary sizes.
+pub fn save_zoom_soon(cx: &mut App) {
+    let task = cx.spawn(async move |cx| {
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(800))
+            .await;
+        cx.update(save_zoom);
+    });
+    cx.set_global(ZoomSave(task));
+}
+
+fn save_zoom(cx: &mut App) {
+    let Some(fs) = <dyn fs::Fs>::try_global(cx) else {
+        return;
+    };
+    let size = |size: Option<Pixels>| size.map(|size| f32::from(size).into());
+    let ui = size(cx.try_global::<UiFontSize>().map(|size| size.0));
+    let buffer = size(cx.try_global::<BufferFontSize>().map(|size| size.0));
+    let agent_ui = size(cx.try_global::<AgentUiFontSize>().map(|size| size.0));
+    let agent_buffer = size(cx.try_global::<AgentBufferFontSize>().map(|size| size.0));
+    settings::update_settings_file(fs, cx, move |settings, _| {
+        let theme = &mut settings.theme;
+        for (setting, size) in [
+            (&mut theme.ui_font_size, ui),
+            (&mut theme.buffer_font_size, buffer),
+            (&mut theme.agent_ui_font_size, agent_ui),
+            (&mut theme.agent_buffer_font_size, agent_buffer),
+        ] {
+            if size.is_some() {
+                *setting = size;
+            }
+        }
+    });
+}
+
 /// Sets the adjusted font size of agent responses in the agent panel.
 pub fn adjust_agent_ui_font_size(cx: &mut App, f: impl FnOnce(Pixels) -> Pixels) {
     let agent_ui_font_size = ThemeSettings::get_global(cx).agent_ui_font_size(cx);

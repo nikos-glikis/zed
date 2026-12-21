@@ -2751,6 +2751,7 @@ fn ui_wheel_zoom() -> impl IntoElement {
                     let delta = px(delta_y.signum());
                     theme_settings::adjust_agent_ui_font_size(cx, |size| size);
                     theme_settings::adjust_ui_font_size(cx, |size| size + delta);
+                    theme_settings::save_zoom_soon(cx);
                 }
                 cx.stop_propagation();
             });
