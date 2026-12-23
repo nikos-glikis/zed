@@ -913,6 +913,12 @@ pub enum CustomAgentServerSettings {
     // Used for the ACP extension migration
     #[serde(alias = "extension")]
     Registry {
+        /// The ID of the agent in the ACP Registry, when this entry has a name
+        /// of its own. Lets several entries run the same registry agent, each
+        /// with its own settings.
+        ///
+        /// Default: the entry's name
+        agent: Option<String>,
         /// Additional environment variables to pass to the agent.
         ///
         /// Default: {}

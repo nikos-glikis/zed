@@ -625,6 +625,12 @@ pub trait AgentSessionList {
         Task::ready(Err(anyhow::anyhow!("delete_session not supported")))
     }
 
+    /// Deletes a session for good, for agents whose `delete_session` can leave
+    /// it on disk.
+    fn erase_session(&self, session_id: &acp_v2::SessionId, cx: &mut App) -> Task<Result<()>> {
+        self.delete_session(session_id, cx)
+    }
+
     fn delete_sessions(&self, _cx: &mut App) -> Task<Result<()>> {
         Task::ready(Err(anyhow::anyhow!("delete_sessions not supported")))
     }
@@ -1055,6 +1061,7 @@ mod test_support {
         receipt_prompt: Arc<Mutex<Option<Vec<acp_v2::ContentBlock>>>>,
         next_truncate: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
         close_session_calls: Arc<Mutex<Vec<acp_v2::SessionId>>>,
+        deleted_sessions: Option<Arc<Mutex<Vec<acp_v2::SessionId>>>>,
         next_close_responses: Arc<Mutex<VecDeque<oneshot::Receiver<Result<()>>>>>,
         set_title_calls: Arc<Mutex<Vec<(acp_v2::SessionId, SharedString)>>>,
         cancel_calls: Arc<Mutex<Vec<acp_v2::SessionId>>>,
@@ -1091,6 +1098,31 @@ mod test_support {
         }
     }
 
+    struct StubSessionList(Arc<Mutex<Vec<acp_v2::SessionId>>>);
+
+    impl AgentSessionList for StubSessionList {
+        fn list_sessions(
+            &self,
+            _request: AgentSessionListRequest,
+            _cx: &mut App,
+        ) -> Task<Result<AgentSessionListResponse>> {
+            Task::ready(Ok(AgentSessionListResponse::new(Vec::new())))
+        }
+
+        fn supports_delete(&self) -> bool {
+            true
+        }
+
+        fn delete_session(&self, session_id: &acp_v2::SessionId, _cx: &mut App) -> Task<Result<()>> {
+            self.0.lock().push(session_id.clone());
+            Task::ready(Ok(()))
+        }
+
+        fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
+            self
+        }
+    }
+
     impl StubAgentConnection {
         pub fn new() -> Self {
             Self {
@@ -1104,6 +1136,7 @@ mod test_support {
                 receipt_prompt: Default::default(),
                 next_truncate: Default::default(),
                 close_session_calls: Default::default(),
+                deleted_sessions: None,
                 next_close_responses: Default::default(),
                 set_title_calls: Default::default(),
                 cancel_calls: Default::default(),
@@ -1251,6 +1284,15 @@ mod test_support {
 
         pub fn with_supports_load_session(mut self, supports_load_session: bool) -> Self {
             self.supports_load_session = supports_load_session;
+            self
+        }
+
+        /// Supports deleting sessions, and records the deleted ones.
+        pub fn with_deleted_sessions(
+            mut self,
+            deleted_sessions: Arc<Mutex<Vec<acp_v2::SessionId>>>,
+        ) -> Self {
+            self.deleted_sessions = Some(deleted_sessions);
             self
         }
 
@@ -1415,6 +1457,11 @@ mod test_support {
 
         fn supports_load_session(&self) -> bool {
             self.supports_load_session
+        }
+
+        fn session_list(&self, _cx: &mut App) -> Option<Rc<dyn AgentSessionList>> {
+            let deleted_sessions = self.deleted_sessions.clone()?;
+            Some(Rc::new(StubSessionList(deleted_sessions)))
         }
 
         fn supports_close_session(&self) -> bool {

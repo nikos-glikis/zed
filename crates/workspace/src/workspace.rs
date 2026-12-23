@@ -656,7 +656,8 @@ pub struct NewTerminal {
     pub local: bool,
 }
 
-/// Increases size of a currently focused dock by a given amount of pixels.
+/// Increases size of a currently focused dock, or of the center when it is focused, by a
+/// given amount of pixels. In full screen, leaves full screen instead.
 #[derive(Clone, PartialEq, Deserialize, JsonSchema, Action)]
 #[action(namespace = workspace)]
 #[serde(deny_unknown_fields)]
@@ -666,7 +667,8 @@ pub struct IncreaseActiveDockSize {
     pub px: u32,
 }
 
-/// Decreases size of a currently focused dock by a given amount of pixels.
+/// Decreases size of a currently focused dock, or of the center when it is focused, by a
+/// given amount of pixels. In full screen, leaves full screen instead.
 #[derive(Clone, PartialEq, Deserialize, JsonSchema, Action)]
 #[action(namespace = workspace)]
 #[serde(deny_unknown_fields)]
@@ -4747,6 +4749,7 @@ impl Workspace {
             if let Some(result) = paths.await.log_err().flatten() {
                 let results = this
                     .update_in(cx, |this, window, cx| {
+                        this.remember_folders(cx);
                         this.open_paths(
                             result.paths,
                             OpenOptions {
@@ -4792,6 +4795,7 @@ impl Workspace {
             }
 
             if !folders.is_empty() {
+                workspace.update(cx, |workspace, cx| workspace.remember_folders(cx))?;
                 let (old_worktrees, create_tasks) = project.update(cx, |project, cx| {
                     let old_worktrees = project
                         .visible_worktrees(cx)
@@ -7282,9 +7286,13 @@ impl Workspace {
             }
         }
 
-        // if you're already following, find the right pane and focus it.
+        // if you're already following, find the right pane and focus it. Not for
+        // the agent: each message sent follows it again, and focus stays where
+        // the message was typed.
         if let Some(follower_state) = self.follower_states.get(&leader_id) {
-            window.focus(&follower_state.pane().focus_handle(cx), cx);
+            if leader_id != CollaboratorId::Agent {
+                window.focus(&follower_state.pane().focus_handle(cx), cx);
+            }
 
             return;
         }
@@ -8163,12 +8171,33 @@ impl Workspace {
             .create_shared_screen(peer_id, pane, window, cx)
     }
 
+    /// Moves the workspace's folders to the top of the recent projects.
+    pub(crate) fn mark_used(&self, cx: &App) {
+        if let Some(database_id) = self.database_id {
+            let db = WorkspaceDb::global(cx);
+            cx.background_spawn(async move { db.update_timestamp(database_id).await })
+                .detach_and_log_err(cx);
+        }
+    }
+
+    /// Keeps the workspace's current folders in the recent projects. Call before
+    /// changing them: the workspace itself is only saved with its new folders.
+    pub fn remember_folders(&self, cx: &App) {
+        if self.project.read(cx).is_local() {
+            let folders = PathList::new(&self.root_paths(cx));
+            let db = WorkspaceDb::global(cx);
+            cx.background_spawn(
+                async move { db.remember_folders(&folders, chrono::Utc::now()).await },
+            )
+            .detach_and_log_err(cx);
+        }
+    }
+
     pub fn on_window_activation_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if window.is_window_active() {
-            if let Some(database_id) = self.database_id {
-                let db = WorkspaceDb::global(cx);
-                cx.background_spawn(async move { db.update_timestamp(database_id).await })
-                    .detach();
+            // Every workspace in the window gets this; only the shown one is used.
+            if self.owns_window_chrome() {
+                self.mark_used(cx);
             }
         } else {
             // When window is deactivated, flush any deferred saves since focus has left the window
@@ -9550,6 +9579,24 @@ impl Workspace {
             });
     }
 
+    /// Returns whether a pane or panel was in full screen.
+    fn leave_full_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.zoomed.take().is_none() {
+            return false;
+        }
+        self.zoomed_position = None;
+        for pane in &self.panes {
+            pane.update(cx, |pane, cx| pane.set_zoomed(false, cx));
+        }
+        for dock in self.all_docks() {
+            dock.update(cx, |dock, cx| dock.zoom_out(window, cx));
+        }
+        self.serialize_workspace(window, cx);
+        cx.emit(Event::ZoomChanged);
+        cx.notify();
+        true
+    }
+
     pub fn toggle_editor_zoom(
         &mut self,
         _: &ToggleEditorZoom,
@@ -10619,18 +10666,36 @@ fn adjust_active_dock_size_by_px(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let Some(active_dock) = workspace
+    if workspace.leave_full_screen(window, cx) {
+        return;
+    }
+    let active_dock = workspace
         .all_docks()
         .into_iter()
-        .find(|dock| dock.focus_handle(cx).contains_focused(window, cx))
-    else {
-        return;
-    };
-    let dock = active_dock.read(cx);
-    let Some(panel_size) = workspace.dock_size(&dock, window, cx) else {
-        return;
-    };
-    workspace.resize_dock(dock.position(), panel_size + px, window, cx);
+        .find(|dock| dock.focus_handle(cx).contains_focused(window, cx));
+    if let Some(active_dock) = active_dock {
+        let dock = active_dock.read(cx);
+        if let Some(panel_size) = workspace.dock_size(dock, window, cx) {
+            workspace.resize_dock(dock.position(), panel_size + px, window, cx);
+        }
+    } else if workspace
+        .panes
+        .iter()
+        .any(|pane| pane.read(cx).has_focus(window, cx))
+    {
+        // The center takes the width the side docks leave: the wider one gives or gets it.
+        let widest = [&workspace.left_dock, &workspace.right_dock]
+            .into_iter()
+            .filter_map(|dock| {
+                let dock = dock.read(cx);
+                dock.visible_panel()?;
+                Some((workspace.dock_size(dock, window, cx)?, dock.position()))
+            })
+            .max_by_key(|(size, _)| *size);
+        if let Some((size, position)) = widest {
+            workspace.resize_dock(position, size - px, window, cx);
+        }
+    }
 }
 
 fn adjust_open_docks_size_by_px(
@@ -16349,6 +16414,70 @@ mod tests {
                 "Panel should not be focused after toggling with setting disabled"
             );
         });
+    }
+
+    /// The resize keys leave full screen first, and only then resize: the focused dock,
+    /// or the center, which takes its width from the side dock.
+    #[gpui::test]
+    async fn test_resize_keys_leave_full_screen(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let (pane, panel) = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.bounds.size.width = px(800.);
+            let pane = workspace.active_pane().clone();
+            let item = cx.new(TestItem::new);
+            workspace.add_item(pane.clone(), Box::new(item), None, true, true, window, cx);
+            let panel = cx.new(|cx| TestPanel::new(DockPosition::Left, 100, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.toggle_dock(DockPosition::Left, window, cx);
+            workspace.resize_left_dock(px(300.), window, cx);
+            window.focus(&pane.focus_handle(cx), cx);
+            (pane, panel)
+        });
+        cx.run_until_parked();
+        let press = |amount: Pixels, cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.bounds.size.width = px(800.);
+                adjust_active_dock_size_by_px(amount, workspace, window, cx);
+            });
+            cx.run_until_parked();
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.bounds.size.width = px(800.);
+                (
+                    workspace.zoomed.is_some(),
+                    workspace.dock_size(workspace.left_dock.read(cx), window, cx),
+                )
+            })
+        };
+
+        pane.update_in(cx, |pane, window, cx| {
+            pane.zoom_in(&crate::ZoomIn, window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(press(px(-10.), cx), (false, Some(px(300.))));
+        assert!(!pane.read_with(cx, |pane, _| pane.is_zoomed()));
+        assert_eq!(
+            press(px(-10.), cx),
+            (false, Some(px(310.))),
+            "a narrower center"
+        );
+        assert_eq!(press(px(10.), cx), (false, Some(px(300.))));
+
+        panel.update_in(cx, |panel, window, cx| {
+            window.focus(&panel.focus_handle(cx), cx);
+            cx.emit(PanelEvent::ZoomIn);
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, _| assert!(workspace.zoomed.is_some()));
+        assert_eq!(press(px(-10.), cx), (false, Some(px(300.))));
+        assert_eq!(
+            press(px(-10.), cx),
+            (false, Some(px(290.))),
+            "a narrower panel"
+        );
     }
 
     #[gpui::test]

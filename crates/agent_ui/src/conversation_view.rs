@@ -939,6 +939,11 @@ impl ConversationView {
         }
     }
 
+    /// The agent's process this conversation is open in.
+    pub(crate) fn connection(&self) -> Option<Rc<dyn AgentConnection>> {
+        Some(self.as_connected()?.connection.clone())
+    }
+
     pub fn updated_at(&self, cx: &App) -> Option<Instant> {
         self.as_connected()
             .and_then(|connected| connected.conversation.read(cx).updated_at)
@@ -7764,6 +7769,45 @@ pub(crate) mod tests {
                 );
             });
         }
+    }
+
+    #[gpui::test]
+    async fn test_sending_while_following_keeps_focus(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        add_to_workspace(conversation_view.clone(), cx);
+        let thread_view = active_thread(&conversation_view, cx);
+        let message_editor = message_editor(&conversation_view, cx);
+        let workspace = thread_view.read_with(cx, |view, _| view.workspace.upgrade().unwrap());
+
+        thread_view.update(cx, |view, _| view.should_be_following = true);
+        // The agent is followed in a pane other than the one typed in.
+        workspace.update_in(cx, |workspace, window, cx| {
+            let pane = workspace.active_pane().clone();
+            let other = workspace.split_pane(pane, workspace::SplitDirection::Right, window, cx);
+            window.focus(&other.focus_handle(cx), cx);
+        });
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.follow(CollaboratorId::Agent, window, cx);
+        });
+        message_editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("Hello", window, cx);
+            window.focus(&editor.focus_handle(cx), cx);
+        });
+        cx.run_until_parked();
+
+        thread_view.update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+
+        message_editor.update_in(cx, |editor, window, cx| {
+            assert_eq!(editor.text(cx), "", "the message was sent");
+            assert!(editor.focus_handle(cx).is_focused(window));
+        });
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.is_being_followed(CollaboratorId::Agent));
+        });
     }
 
     #[gpui::test]

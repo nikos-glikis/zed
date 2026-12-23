@@ -49,11 +49,33 @@ pub(super) struct StdioProcess {
     pub debug_log: AcpDebugLog,
 }
 
-pub(super) fn spawn_stdio(
+/// Runs a command of an agent to its end, where the project's agents run.
+pub(super) async fn run_to_end(
     project: &Entity<Project>,
     command: AgentServerCommand,
     cx: &AsyncApp,
-) -> Result<StdioProcess> {
+) -> Result<()> {
+    let (mut child, input) = spawn(project, command, cx)?;
+    let mut stdin = child.stdin.take().context("Failed to take stdin")?;
+    if let Some(input) = input {
+        stdin.write_all(&input).await?;
+    }
+    drop(stdin);
+    let output = child.output().await?;
+    anyhow::ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
+}
+
+/// Starts an agent's command, and gives what to write to it before anything else.
+fn spawn(
+    project: &Entity<Project>,
+    command: AgentServerCommand,
+    cx: &AsyncApp,
+) -> Result<(Child, Option<Vec<u8>>)> {
     let root_dir = project.read_with(cx, |project, cx| {
         project
             .default_path_list(cx)
@@ -98,16 +120,25 @@ pub(super) fn spawn_stdio(
     }) {
         child.current_dir(cwd);
     }
-    let mut child = Child::spawn(child, Stdio::piped(), Stdio::piped(), Stdio::piped())?;
-
-    let stdout = child.stdout.take().context("Failed to take stdout")?;
-    let stdin = child.stdin.take().context("Failed to take stdin")?;
-    let stderr = child.stderr.take().context("Failed to take stderr")?;
     log::debug!(
         "Spawning external agent server: {:?}, {:?}",
         path,
         arguments
     );
+    let child = Child::spawn(child, Stdio::piped(), Stdio::piped(), Stdio::piped())?;
+    Ok((child, command_input))
+}
+
+pub(super) fn spawn_stdio(
+    project: &Entity<Project>,
+    command: AgentServerCommand,
+    cx: &AsyncApp,
+) -> Result<StdioProcess> {
+    let (mut child, command_input) = spawn(project, command, cx)?;
+
+    let stdout = child.stdout.take().context("Failed to take stdout")?;
+    let stdin = child.stdin.take().context("Failed to take stdin")?;
+    let stderr = child.stderr.take().context("Failed to take stderr")?;
     log::trace!("Spawned (pid: {})", child.id());
 
     let debug_log = AcpDebugLog::default();

@@ -81,14 +81,6 @@ enum ProjectPickerEntry {
         index: usize,
         positions: Vec<usize>,
     },
-    /// A project group from the current window's "This Window" section.
-    ///
-    /// These entries come from `RecentProjectsDelegate::window_project_groups`, not from the
-    /// recent-project database. Empty queries list every project group known to the current
-    /// window; non-empty queries list matching project groups. Confirming one activates or loads
-    /// that project group in the current window, while secondary confirm can move local project
-    /// groups to a new window when multiple groups are available.
-    ProjectGroup(StringMatch),
     /// A workspace from the recent-project database's "Recent Projects" section.
     ///
     /// The match's `candidate_id` indexes into `RecentProjectsDelegate::workspaces`. Confirming
@@ -101,9 +93,7 @@ enum ProjectPickerEntry {
 fn is_selectable_entry(entry: &ProjectPickerEntry) -> bool {
     matches!(
         entry,
-        ProjectPickerEntry::OpenFolder { .. }
-            | ProjectPickerEntry::ProjectGroup(_)
-            | ProjectPickerEntry::RecentProject(_)
+        ProjectPickerEntry::OpenFolder { .. } | ProjectPickerEntry::RecentProject(_)
     )
 }
 
@@ -737,18 +727,6 @@ impl RecentProjects {
                         RecentProjectsDelegate::remove_open_folder(picker, worktree_id, window, cx);
                     }
                 }
-                Some(ProjectPickerEntry::ProjectGroup(hit)) => {
-                    if let Some(key) = picker
-                        .delegate
-                        .window_project_groups
-                        .get(hit.candidate_id)
-                        .cloned()
-                    {
-                        picker.delegate.remove_project_group(key, window, cx);
-                        let query = picker.query(cx);
-                        picker.update_matches(query, window, cx);
-                    }
-                }
                 Some(ProjectPickerEntry::RecentProject(_)) => {
                     picker.delegate.delete_recent_project(ix, window, cx);
                 }
@@ -857,12 +835,6 @@ impl RecentProjectsDelegate {
                     .is_none()
                     .then(|| vec![folder.path.clone()])
             }
-            ProjectPickerEntry::ProjectGroup(hit) => {
-                let key = self.window_project_groups.get(hit.candidate_id)?;
-                key.host()
-                    .is_none()
-                    .then(|| key.path_list().paths().to_vec())
-            }
             ProjectPickerEntry::RecentProject(hit) => {
                 let workspace = self.workspaces.get(hit.candidate_id)?;
                 matches!(workspace.location, SerializedWorkspaceLocation::Local)
@@ -888,10 +860,6 @@ impl RecentProjectsDelegate {
                 .open_folders
                 .get(*index)
                 .is_some_and(|folder| folder.connection_options.is_some()),
-            ProjectPickerEntry::ProjectGroup(hit) => self
-                .window_project_groups
-                .get(hit.candidate_id)
-                .is_some_and(|key| key.host().is_some()),
             ProjectPickerEntry::RecentProject(hit) => self
                 .workspaces
                 .get(hit.candidate_id)
@@ -933,11 +901,7 @@ impl PickerDelegate for RecentProjectsDelegate {
     fn can_select(&self, ix: usize, _window: &mut Window, _cx: &mut Context<Picker<Self>>) -> bool {
         matches!(
             self.filtered_entries.get(ix),
-            Some(
-                ProjectPickerEntry::OpenFolder { .. }
-                    | ProjectPickerEntry::ProjectGroup(_)
-                    | ProjectPickerEntry::RecentProject(_)
-            )
+            Some(ProjectPickerEntry::OpenFolder { .. } | ProjectPickerEntry::RecentProject(_))
         )
     }
 
@@ -967,24 +931,7 @@ impl PickerDelegate for RecentProjectsDelegate {
             match_strings(&candidates, query, match_options)
         };
 
-        let project_group_candidates: Vec<_> = self
-            .window_project_groups
-            .iter()
-            .enumerate()
-            .map(|(id, key)| {
-                let combined_string = key
-                    .path_list()
-                    .ordered_paths()
-                    .map(|path| path.compact().to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    .concat();
-                StringMatchCandidate::new(id, &combined_string)
-            })
-            .collect();
-
-        let project_group_matches = match_strings(&project_group_candidates, query, match_options);
-
-        // Build candidates for recent projects (not current, not sibling, not open folder)
+        // Build candidates for recent projects (not the folders open here)
         let recent_candidates: Vec<_> = self
             .workspaces
             .iter()
@@ -1021,31 +968,6 @@ impl PickerDelegate for RecentProjectsDelegate {
                 entries.push(ProjectPickerEntry::Header("Current Folders".into()));
                 for (index, positions) in matched_folders {
                     entries.push(ProjectPickerEntry::OpenFolder { index, positions });
-                }
-            }
-        }
-
-        let has_projects_to_show = if is_empty_query {
-            !project_group_candidates.is_empty()
-        } else {
-            !project_group_matches.is_empty()
-        };
-
-        if has_projects_to_show {
-            entries.push(ProjectPickerEntry::Header("This Window".into()));
-
-            if is_empty_query {
-                for id in 0..self.window_project_groups.len() {
-                    entries.push(ProjectPickerEntry::ProjectGroup(StringMatch {
-                        candidate_id: id,
-                        score: 0.0,
-                        positions: Vec::new(),
-                        string: Default::default(),
-                    }));
-                }
-            } else {
-                for m in project_group_matches {
-                    entries.push(ProjectPickerEntry::ProjectGroup(m));
                 }
             }
         }
@@ -1114,87 +1036,6 @@ impl PickerDelegate for RecentProjectsDelegate {
                         git_store.update(cx, |git_store, cx| {
                             git_store.set_active_repo_for_worktree(worktree_id, cx);
                         });
-                    });
-                }
-                cx.emit(DismissEvent);
-            }
-            Some(ProjectPickerEntry::ProjectGroup(selected_match)) => {
-                let Some(key) = self.window_project_groups.get(selected_match.candidate_id) else {
-                    return;
-                };
-
-                if secondary && key.host().is_none() && self.window_project_groups.len() >= 2 {
-                    move_project_group_to_new_window(key, window, cx);
-                    cx.emit(DismissEvent);
-                    return;
-                }
-
-                let key = key.clone();
-                // A workspace is a session: picking a local project changes the
-                // active session's folders instead of switching session.
-                if key.host().is_none()
-                    && let Some(handle) = window.window_handle().downcast::<MultiWorkspace>()
-                {
-                    let paths = key.path_list().paths().to_vec();
-                    cx.defer(move |cx| {
-                        handle
-                            .update(cx, |multi_workspace, window, cx| {
-                                multi_workspace
-                                    .open_project(paths, OpenMode::Activate, window, cx)
-                                    .detach_and_log_err(cx);
-                            })
-                            .log_err();
-                    });
-                    cx.emit(DismissEvent);
-                    return;
-                }
-                if let Some(handle) = window.window_handle().downcast::<MultiWorkspace>() {
-                    cx.defer(move |cx| {
-                        // Try to activate an existing workspace for this project group
-                        // first, so we preserve the actual worktree paths (which may
-                        // differ from the main git worktree paths stored in the key).
-                        if let Some(workspace) = handle
-                            .update(cx, |multi_workspace, _window, cx| {
-                                multi_workspace.last_active_workspace_for_group(&key, cx)
-                            })
-                            .log_err()
-                            .flatten()
-                        {
-                            handle
-                                .update(cx, |multi_workspace, window, cx| {
-                                    multi_workspace.activate(workspace, None, window, cx);
-                                })
-                                .log_err();
-                        } else {
-                            let path_list = key.path_list().clone();
-                            let host = key.host().cloned();
-                            if let Some(task) = handle
-                                .update(cx, |multi_workspace, window, cx| {
-                                    let modal_workspace = multi_workspace.workspace().clone();
-                                    multi_workspace.find_or_create_workspace(
-                                        path_list,
-                                        host,
-                                        Some(key.clone()),
-                                        move |options, window, cx| {
-                                            connect_with_modal(
-                                                &modal_workspace,
-                                                options,
-                                                window,
-                                                cx,
-                                            )
-                                        },
-                                        None,
-                                        OpenMode::Activate,
-                                        None,
-                                        window,
-                                        cx,
-                                    )
-                                })
-                                .log_err()
-                            {
-                                task.detach_and_log_err(cx);
-                            }
-                        }
                     });
                 }
                 cx.emit(DismissEvent);
@@ -1344,135 +1185,6 @@ impl PickerDelegate for RecentProjectsDelegate {
                         .into_any_element(),
                 )
             }
-            ProjectPickerEntry::ProjectGroup(hit) => {
-                let key = self.window_project_groups.get(hit.candidate_id)?;
-                let is_active = self.is_active_project_group(key, cx);
-                let paths = key.path_list();
-                let ordered_paths: Vec<_> = paths
-                    .ordered_paths()
-                    .map(|p| p.compact().to_string_lossy().to_string())
-                    .collect();
-                let tooltip_path: SharedString = ordered_paths.join("\n").into();
-                let icon = icon_for_project_group(key);
-                let show_icon = self.filtered_entries_include_remote_project();
-                let path_style = self.path_style_for_project_group(key, window, cx);
-
-                let mut path_start_offset = 0;
-                let (match_labels, path_highlights): (Vec<_>, Vec<_>) = paths
-                    .ordered_paths()
-                    .map(|p| p.compact())
-                    .map(|path| {
-                        let highlighted_text = highlights_for_path(
-                            path.as_ref(),
-                            path_style,
-                            &hit.positions,
-                            path_start_offset,
-                        );
-                        path_start_offset += highlighted_text.1.text.len();
-                        highlighted_text
-                    })
-                    .unzip();
-
-                let highlighted_match = HighlightedMatchWithPaths {
-                    prefix: None,
-                    match_label: HighlightedMatch::join(match_labels.into_iter(), ", "),
-                    paths: path_highlights,
-                    active: is_active,
-                };
-
-                let project_group_key = key.clone();
-                let is_local = key.host().is_none();
-                let has_multiple_groups = self.window_project_groups.len() >= 2;
-                let secondary_actions = h_flex()
-                    .gap_0p5()
-                    .when(is_local && has_multiple_groups, |this| {
-                        this.child(
-                            IconButton::new("move_to_new_window", IconName::ArrowUpRight)
-                                .icon_size(IconSize::Small)
-                                .tooltip({
-                                    let focus_handle = self.focus_handle.clone();
-                                    move |_, cx| {
-                                        Tooltip::for_action_in(
-                                            "Open in New Window",
-                                            &menu::SecondaryConfirm,
-                                            &focus_handle,
-                                            cx,
-                                        )
-                                    }
-                                })
-                                .on_click({
-                                    let project_group_key = project_group_key.clone();
-                                    cx.listener(move |_picker, _, window, cx| {
-                                        cx.stop_propagation();
-                                        window.prevent_default();
-                                        move_project_group_to_new_window(
-                                            &project_group_key,
-                                            window,
-                                            cx,
-                                        );
-                                        cx.emit(DismissEvent);
-                                    })
-                                }),
-                        )
-                    })
-                    .child(
-                        IconButton::new("remove_open_project", IconName::Close)
-                            .icon_size(IconSize::Small)
-                            .tooltip({
-                                let focus_handle = self.focus_handle.clone();
-                                move |_, cx| {
-                                    Tooltip::for_action_in(
-                                        "Remove Project from Window",
-                                        &RemoveSelected,
-                                        &focus_handle,
-                                        cx,
-                                    )
-                                }
-                            })
-                            .on_click({
-                                cx.listener(move |picker, _, window, cx| {
-                                    cx.stop_propagation();
-                                    window.prevent_default();
-                                    picker.delegate.remove_project_group(
-                                        project_group_key.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                    let query = picker.query(cx);
-                                    picker.update_matches(query, window, cx);
-                                })
-                            }),
-                    )
-                    .into_any_element();
-
-                Some(
-                    ListItem::new(ix)
-                        .inset(true)
-                        .toggle_state(selected)
-                        .spacing(ListItemSpacing::Sparse)
-                        .child(
-                            h_flex()
-                                .id("open_project_info_container")
-                                .w_full()
-                                .min_w_0()
-                                .gap_2p5()
-                                .when(show_icon, |this| {
-                                    this.child(Icon::new(icon).color(Color::Muted))
-                                })
-                                .child({
-                                    let mut highlighted = highlighted_match;
-                                    if !self.render_paths {
-                                        highlighted.paths.clear();
-                                    }
-                                    highlighted.render(window, cx)
-                                })
-                                .tooltip(Tooltip::text(tooltip_path)),
-                        )
-                        .when(self.pick.is_none(), |item| item.end_slot(secondary_actions))
-                        .show_end_slot_on_hover()
-                        .into_any_element(),
-                )
-            }
             ProjectPickerEntry::RecentProject(hit) => {
                 let workspace = self.workspaces.get(hit.candidate_id)?;
                 let path_style = workspace.effective_path_style();
@@ -1602,26 +1314,28 @@ impl PickerDelegate for RecentProjectsDelegate {
                                 this.delegate.confirm(true, window, cx);
                             })),
                     )
-                    .child(
-                        IconButton::new("delete", IconName::Close)
-                            .icon_size(IconSize::Small)
-                            .tooltip({
-                                let focus_handle = self.focus_handle.clone();
-                                move |_, cx| {
-                                    Tooltip::for_action_in(
-                                        "Remove from Recent Projects",
-                                        &RemoveSelected,
-                                        &focus_handle,
-                                        cx,
-                                    )
-                                }
-                            })
-                            .on_click(cx.listener(move |this, _event, window, cx| {
-                                cx.stop_propagation();
-                                window.prevent_default();
-                                this.delegate.delete_recent_project(ix, window, cx)
-                            })),
-                    )
+                    .when(self.is_removable(hit), |this| {
+                        this.child(
+                            IconButton::new("delete", IconName::Close)
+                                .icon_size(IconSize::Small)
+                                .tooltip({
+                                    let focus_handle = self.focus_handle.clone();
+                                    move |_, cx| {
+                                        Tooltip::for_action_in(
+                                            "Remove from Recent Projects",
+                                            &RemoveSelected,
+                                            &focus_handle,
+                                            cx,
+                                        )
+                                    }
+                                })
+                                .on_click(cx.listener(move |this, _event, window, cx| {
+                                    cx.stop_propagation();
+                                    window.prevent_default();
+                                    this.delegate.delete_recent_project(ix, window, cx)
+                                })),
+                        )
+                    })
                     .into_any_element();
 
                 let icon = icon_for_remote_connection(match location {
@@ -1675,19 +1389,8 @@ impl PickerDelegate for RecentProjectsDelegate {
 
         let is_already_open_entry = matches!(
             self.filtered_entries.get(self.selected_index),
-            Some(ProjectPickerEntry::OpenFolder { .. } | ProjectPickerEntry::ProjectGroup(_))
+            Some(ProjectPickerEntry::OpenFolder { .. })
         );
-
-        let show_move_to_new_window = match self.filtered_entries.get(self.selected_index) {
-            Some(ProjectPickerEntry::ProjectGroup(hit)) => {
-                self.window_project_groups.len() >= 2
-                    && self
-                        .window_project_groups
-                        .get(hit.candidate_id)
-                        .is_some_and(|key| key.host().is_none())
-            }
-            _ => false,
-        };
 
         if let Some(pick) = self.pick.clone() {
             return Some(
@@ -1796,15 +1499,6 @@ impl PickerDelegate for RecentProjectsDelegate {
 
         let selected_entry = self.filtered_entries.get(self.selected_index);
 
-        let is_current_workspace_entry =
-            if let Some(ProjectPickerEntry::ProjectGroup(hit)) = selected_entry {
-                self.window_project_groups
-                    .get(hit.candidate_id)
-                    .is_some_and(|key| self.is_active_project_group(key, cx))
-            } else {
-                false
-            };
-
         let secondary_footer_actions: Option<AnyElement> = match selected_entry {
             Some(ProjectPickerEntry::OpenFolder { .. }) => Some(
                 Button::new("remove_selected", "Remove Folder")
@@ -1818,19 +1512,7 @@ impl PickerDelegate for RecentProjectsDelegate {
                     })
                     .into_any_element(),
             ),
-            Some(ProjectPickerEntry::ProjectGroup(_)) if !is_current_workspace_entry => Some(
-                Button::new("remove_selected", "Remove from Window")
-                    .key_binding(KeyBinding::for_action_in(
-                        &RemoveSelected,
-                        &focus_handle,
-                        cx,
-                    ))
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(RemoveSelected.boxed_clone(), cx)
-                    })
-                    .into_any_element(),
-            ),
-            Some(ProjectPickerEntry::RecentProject(_)) => Some(
+            Some(ProjectPickerEntry::RecentProject(hit)) if self.is_removable(hit) => Some(
                 Button::new("delete_recent", "Remove")
                     .key_binding(KeyBinding::for_action_in(
                         &RemoveSelected,
@@ -1858,31 +1540,7 @@ impl PickerDelegate for RecentProjectsDelegate {
                 })
                 .map(|this| {
                     if is_already_open_entry {
-                        this.when(show_move_to_new_window, |this| {
-                            this.child({
-                                let window_project_groups = self.window_project_groups.clone();
-                                let selected_index = self.selected_index;
-                                let filtered_entries = self.filtered_entries.clone();
-                                Button::new("move_to_new_window", "New Window")
-                                    .key_binding(KeyBinding::for_action_in(
-                                        &menu::SecondaryConfirm,
-                                        &focus_handle,
-                                        cx,
-                                    ))
-                                    .on_click(move |_, window, cx| {
-                                        let key = match filtered_entries.get(selected_index) {
-                                            Some(ProjectPickerEntry::ProjectGroup(hit)) => {
-                                                window_project_groups.get(hit.candidate_id).cloned()
-                                            }
-                                            _ => None,
-                                        };
-                                        if let Some(key) = key {
-                                            move_project_group_to_new_window(&key, window, cx);
-                                        }
-                                    })
-                            })
-                        })
-                        .child(
+                        this.child(
                             Button::new("activate", "Activate")
                                 .key_binding(KeyBinding::for_action_in(
                                     &menu::Confirm,
@@ -2027,11 +1685,6 @@ impl PickerDelegate for RecentProjectsDelegate {
     }
 }
 
-fn icon_for_project_group(key: &ProjectGroupKey) -> IconName {
-    let host = key.host();
-    icon_for_remote_connection(host)
-}
-
 pub(crate) fn icon_for_remote_connection(options: Option<&RemoteConnectionOptions>) -> IconName {
     match options {
         None => IconName::Screen,
@@ -2098,21 +1751,6 @@ pub(crate) fn highlights_for_path(
             color: Color::Default,
         },
     )
-}
-
-fn move_project_group_to_new_window(key: &ProjectGroupKey, window: &mut Window, cx: &mut App) {
-    if let Some(handle) = window.window_handle().downcast::<MultiWorkspace>() {
-        let key = key.clone();
-        cx.defer(move |cx| {
-            handle
-                .update(cx, |multi_workspace, window, cx| {
-                    multi_workspace
-                        .open_project_group_in_new_window(&key, window, cx)
-                        .detach_and_log_err(cx);
-                })
-                .log_err();
-        });
-    }
 }
 
 fn open_local_project(
@@ -2247,6 +1885,7 @@ impl RecentProjectsDelegate {
             return;
         };
         let open_paths_task = workspace.update(cx, |workspace, cx| {
+            workspace.remember_folders(cx);
             workspace.open_paths(
                 paths,
                 OpenOptions {
@@ -2346,6 +1985,9 @@ impl RecentProjectsDelegate {
         if let Some(ProjectPickerEntry::RecentProject(selected_match)) =
             self.filtered_entries.get(ix)
         {
+            if !self.is_removable(selected_match) {
+                return;
+            }
             let Some(recent_workspace) = self.workspaces.get(selected_match.candidate_id).cloned()
             else {
                 return;
@@ -2398,6 +2040,7 @@ impl RecentProjectsDelegate {
 
         let old_key = workspace.read(cx).project_group_key(cx);
         workspace.update(cx, |workspace, cx| {
+            workspace.remember_folders(cx);
             let project = workspace.project().clone();
             project.update(cx, |project, cx| {
                 project.remove_worktree(worktree_id, cx);
@@ -2419,28 +2062,6 @@ impl RecentProjectsDelegate {
         picker.update_matches(query, window, cx);
     }
 
-    fn remove_project_group(
-        &mut self,
-        key: ProjectGroupKey,
-        window: &mut Window,
-        cx: &mut Context<Picker<Self>>,
-    ) {
-        if let Some(handle) = window.window_handle().downcast::<MultiWorkspace>() {
-            let key_for_remove = key.clone();
-            cx.defer(move |cx| {
-                handle
-                    .update(cx, |multi_workspace, window, cx| {
-                        multi_workspace
-                            .remove_project_group(&key_for_remove, window, cx)
-                            .detach_and_log_err(cx);
-                    })
-                    .log_err();
-            });
-        }
-
-        self.window_project_groups.retain(|k| k != &key);
-    }
-
     fn is_current_workspace(
         &self,
         workspace_id: WorkspaceId,
@@ -2456,78 +2077,38 @@ impl RecentProjectsDelegate {
         false
     }
 
-    fn path_style_for_project_group(
-        &self,
-        key: &ProjectGroupKey,
-        window: &Window,
-        cx: &App,
-    ) -> PathStyle {
-        if key.host().is_none() {
-            return PathStyle::local();
-        }
-
-        // Prefer a loaded workspace's live connection; fall back to the persisted value for
-        // groups that haven't connected yet (e.g. restored from a previous session).
-        let live_path_style =
-            window
-                .root::<MultiWorkspace>()
-                .flatten()
-                .and_then(|multi_workspace| {
-                    multi_workspace
-                        .read(cx)
-                        .workspaces_for_project_group(key, cx)
-                        .next()
-                        .map(|workspace| workspace.read(cx).path_style(cx))
-                });
-
-        live_path_style
-            .or_else(|| {
-                self.workspaces
+    /// Whether an entry can be taken off the list: not while one of the window's
+    /// workspaces has those folders, since its saved state would go with it.
+    fn is_removable(&self, hit: &StringMatch) -> bool {
+        self.workspaces
+            .get(hit.candidate_id)
+            .is_some_and(|workspace| {
+                let group = workspace.project_group_key();
+                !self
+                    .window_project_groups
                     .iter()
-                    .find(|workspace| key.matches_identity(&workspace.project_group_key()))
-                    .and_then(|workspace| workspace.path_style)
+                    .any(|key| key.matches_identity(&group))
             })
-            .unwrap_or_else(PathStyle::local)
     }
 
-    fn is_active_project_group(&self, key: &ProjectGroupKey, cx: &App) -> bool {
-        if let Some(workspace) = self.workspace.upgrade() {
-            return workspace.read(cx).project_group_key(cx) == *key;
-        }
-        false
-    }
-
-    fn is_in_current_window_groups(&self, workspace: &RecentWorkspace) -> bool {
-        self.window_project_groups
-            .iter()
-            .any(|key| key.matches_identity(&workspace.project_group_key()))
-    }
-
+    /// Whether all of an entry's folders are open here already.
     fn is_open_folder(&self, workspace: &RecentWorkspace) -> bool {
-        if self.open_folders.is_empty() {
-            return false;
-        }
-
         let workspace_host = match &workspace.location {
             SerializedWorkspaceLocation::Local => None,
             SerializedWorkspaceLocation::Remote(options) => Some(options),
         };
 
-        for workspace_path in workspace.paths.paths() {
-            for open_folder in &self.open_folders {
-                if workspace_path == &open_folder.path
-                    && workspace_host.map(|o| o.identity())
-                        == open_folder
-                            .connection_options
-                            .as_ref()
-                            .map(|o| o.identity())
-                {
-                    return true;
-                }
-            }
-        }
-
-        false
+        !workspace.paths.is_empty()
+            && workspace.paths.paths().iter().all(|workspace_path| {
+                self.open_folders.iter().any(|open_folder| {
+                    workspace_path == &open_folder.path
+                        && workspace_host.map(|o| o.identity())
+                            == open_folder
+                                .connection_options
+                                .as_ref()
+                                .map(|o| o.identity())
+                })
+            })
     }
 
     fn is_valid_recent_candidate(
@@ -2535,9 +2116,7 @@ impl RecentProjectsDelegate {
         workspace: &RecentWorkspace,
         cx: &mut Context<Picker<Self>>,
     ) -> bool {
-        !self.is_current_workspace(workspace.workspace_id, cx)
-            && !self.is_in_current_window_groups(workspace)
-            && !self.is_open_folder(workspace)
+        !self.is_current_workspace(workspace.workspace_id, cx) && !self.is_open_folder(workspace)
     }
 }
 
@@ -2556,11 +2135,7 @@ mod tests {
     // Test picker for the empty query:
     //
     //   [0] Header("Current Folders")
-    //   [1] OpenFolder(0)
-    //   [2] OpenFolder(1)
-    //   [3] Header("This Window")
-    //   [4] ProjectGroup(0)
-    //   [5] ProjectGroup(1)
+    //   [1..=5] OpenFolder(0..=4)
     //   [6] Header("Recent Projects")
     //   [7..=26] RecentProject(0..=19)
     //
@@ -2577,24 +2152,6 @@ mod tests {
             is_active: false,
             connection_options: None,
         }
-    }
-
-    fn project_group(index: usize) -> ProjectGroupKey {
-        ProjectGroupKey::new(
-            None,
-            PathList::new(&[PathBuf::from(format!("/this-window/project-{index}"))]),
-        )
-    }
-
-    fn remote_project_group(index: usize) -> ProjectGroupKey {
-        ProjectGroupKey::new(
-            Some(RemoteConnectionOptions::Mock(
-                remote::MockConnectionOptions { id: index as u64 },
-            )),
-            PathList::new(&[PathBuf::from(format!(
-                "/this-window/remote-project-{index}"
-            ))]),
-        )
     }
 
     fn recent_workspace(index: usize) -> RecentWorkspace {
@@ -2629,8 +2186,8 @@ mod tests {
                 WeakEntity::new_invalid(),
                 false,
                 cx.focus_handle(),
-                vec![open_folder(0), open_folder(1)],
-                vec![project_group(0), project_group(1)],
+                (0..5).map(open_folder).collect(),
+                Vec::new(),
                 ProjectPickerStyle::Modal,
             );
             delegate.set_workspaces(recent_workspaces());
@@ -2722,44 +2279,28 @@ mod tests {
         ));
     }
 
+    /// Folders of the window's other workspaces are listed with the rest, by last
+    /// use, and can't be removed: that would delete the workspace's saved state.
     #[gpui::test]
-    fn this_window_project_icons_use_each_project_group_host(cx: &mut TestAppContext) {
-        init_test(cx);
-
-        let mut delegate = RecentProjectsDelegate::new(
-            WeakEntity::new_invalid(),
-            false,
-            cx.update(|cx| cx.focus_handle()),
-            Vec::new(),
-            vec![project_group(0), remote_project_group(1)],
-            ProjectPickerStyle::Modal,
-        );
-        delegate.filtered_entries = vec![
-            ProjectPickerEntry::ProjectGroup(StringMatch {
-                candidate_id: 0,
-                score: 0.0,
-                positions: Vec::new(),
-                string: Default::default(),
-            }),
-            ProjectPickerEntry::ProjectGroup(StringMatch {
-                candidate_id: 1,
-                score: 0.0,
-                positions: Vec::new(),
-                string: Default::default(),
-            }),
-        ];
-
-        assert!(!delegate.entry_is_remote_project(&delegate.filtered_entries[0]));
-        assert!(delegate.entry_is_remote_project(&delegate.filtered_entries[1]));
-        assert!(delegate.filtered_entries_include_remote_project());
-        assert_eq!(
-            icon_for_project_group(&delegate.window_project_groups[0]),
-            IconName::Screen
-        );
-        assert_eq!(
-            icon_for_project_group(&delegate.window_project_groups[1]),
-            IconName::Server
-        );
+    fn projects_open_in_the_window_are_listed_but_not_removable(cx: &mut TestAppContext) {
+        let (picker, cx) = build_picker(cx);
+        picker.update_in(cx, |picker, window, cx| {
+            picker.delegate.window_project_groups = vec![recent_workspace(1).project_group_key()];
+            picker.update_matches(String::new(), window, cx);
+            let removable = picker
+                .delegate
+                .filtered_entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    ProjectPickerEntry::RecentProject(hit) => {
+                        Some((hit.candidate_id, picker.delegate.is_removable(hit)))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(removable.len(), RECENT_PROJECT_COUNT);
+            assert_eq!(removable[..3], [(0, true), (1, false), (2, true)]);
+        });
     }
 
     #[gpui::test]
@@ -2809,6 +2350,13 @@ mod tests {
         // project, not a remote checkout that shares the same path.
         assert!(delegate.is_open_folder(&local_workspace));
         assert!(!delegate.is_open_folder(&remote_workspace));
+
+        // Nor a project that has other folders too.
+        let with_another_folder = RecentWorkspace {
+            paths: PathList::new(&["/repo", "/other"]),
+            ..local_workspace
+        };
+        assert!(!delegate.is_open_folder(&with_another_folder));
     }
 
     #[gpui::test]
@@ -3159,119 +2707,10 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_remote_project_group_confirm_does_not_create_local_workspace(
-        cx: &mut TestAppContext,
-    ) {
-        // Regression test: confirming a ProjectGroup entry with a remote host
-        // should call find_or_create_workspace with the host, not
-        // find_or_create_local_workspace.
-        let app_state = init_test(cx);
-        app_state
-            .fs
-            .as_fake()
-            .insert_tree("/local", json!({}))
-            .await;
-
-        cx.update(|cx| {
-            open_paths(
-                &[PathBuf::from("/local")],
-                app_state,
-                workspace::OpenOptions::default(),
-                cx,
-            )
-        })
-        .await
-        .unwrap();
-
-        cx.run_until_parked();
-
-        let mw = cx.update(|cx| cx.windows()[0].downcast::<MultiWorkspace>().unwrap());
-        let remote_key = remote_project_group(1);
-
-        // Get workspace info via WindowHandle::read_with (returns Result)
-        let (workspace, groups, fh) = mw
-            .read_with(cx, |mw, _cx| {
-                let ws = mw.workspace().clone();
-                (
-                    ws.clone(),
-                    mw.project_group_keys(),
-                    ws.read(_cx).focus_handle(_cx),
-                )
-            })
-            .unwrap();
-
-        let mut augmented_groups = groups.clone();
-        augmented_groups.push(remote_key.clone());
-
-        // Create the popover (same as the title bar does)
-        let popover: Entity<RecentProjects> = cx.update(|cx| {
-            let window = cx.windows()[0];
-            window
-                .update(cx, |_, window, cx| {
-                    RecentProjects::popover(
-                        workspace.downgrade(),
-                        augmented_groups,
-                        Some(false),
-                        fh,
-                        window,
-                        cx,
-                    )
-                })
-                .unwrap()
-        });
-
-        cx.run_until_parked();
-
-        // Get the picker from the popover
-        let picker: Entity<Picker<RecentProjectsDelegate>> = cx.update(|cx| {
-            let window = cx.windows()[0];
-            window
-                .update(cx, |_, _window, cx| popover.read(cx).picker.clone())
-                .unwrap()
-        });
-
-        cx.run_until_parked();
-
-        // Find the remote project group entry index via Entity::read_with (no unwrap)
-        let filtered = picker.read_with(cx, |p, _| p.delegate.filtered_entries.clone());
-        let remote_idx = filtered
-            .iter()
-            .position(|entry| {
-                matches!(entry, ProjectPickerEntry::ProjectGroup(m) if m.candidate_id == groups.len())
-            })
-            .expect("remote project group entry should exist");
-
-        // Select and confirm the remote entry via Entity::update
-        let _ = cx.update(|cx| {
-            let window = cx.windows()[0];
-            window.update(cx, |_, window, cx| {
-                picker.update(cx, |picker, cx| {
-                    picker.delegate.set_selected_index(remote_idx, window, cx);
-                    picker.delegate.confirm(false, window, cx);
-                });
-            })
-        });
-
-        cx.run_until_parked();
-
-        // Verify no local workspace was created for the remote paths
-        let has_local = mw
-            .read_with(cx, |mw, cx| {
-                mw.workspace_for_paths(remote_key.path_list(), None, cx)
-                    .is_some()
-            })
-            .unwrap();
-        assert!(
-            !has_local,
-            "remote project group confirm should not create a local workspace"
-        );
-    }
-
-    #[gpui::test]
-    async fn test_remove_open_folder_rekeys_this_window_group(cx: &mut TestAppContext) {
+    async fn test_remove_open_folder_rekeys_window_group(cx: &mut TestAppContext) {
         // Regression test: removing a folder from the active project while the
-        // picker is open must update the "This Window" group so it no longer
-        // lists the removed folder.
+        // picker is open must update the window's groups so they no longer
+        // have the removed folder.
         let app_state = init_test(cx);
         app_state
             .fs
@@ -3377,7 +2816,7 @@ mod tests {
                 .paths()
                 .iter()
                 .any(|path| path.ends_with("a"))),
-            "the removed folder should no longer appear in any This Window group, got {groups_after:?}"
+            "the removed folder should no longer appear in any of the window's groups, got {groups_after:?}"
         );
     }
 

@@ -96,6 +96,7 @@ pub fn init(cx: &mut App) {
     let migration_task = migrate_thread_metadata(cx);
     migrate_thread_remote_connections(cx, migration_task);
     migrate_thread_ids(cx);
+    remember_thread_folders(cx).detach_and_log_err(cx);
 }
 
 /// Migrate existing thread metadata from native agent thread store to the new metadata storage.
@@ -341,6 +342,39 @@ fn migrate_thread_ids(cx: &mut App) {
     .detach_and_log_err(cx);
 }
 
+/// Once: puts the folders of existing agent sessions in the recent projects. Folders
+/// used to be forgotten when a workspace moved to other ones.
+fn remember_thread_folders(cx: &App) -> Task<anyhow::Result<()>> {
+    let db = ThreadMetadataStore::global(cx).read(cx).db.clone();
+    let kvp = KeyValueStore::global(cx);
+    let workspace_db = WorkspaceDb::global(cx);
+    let fs = <dyn Fs>::global(cx);
+
+    cx.background_spawn(async move {
+        let done_key = "recent-projects-from-threads";
+        if kvp.read_kvp(done_key)?.is_some() {
+            return Ok(());
+        }
+
+        let known = workspace_db
+            .recent_project_workspaces_ungrouped(fs.as_ref())
+            .await?
+            .into_iter()
+            .filter(|workspace| matches!(workspace.location, SerializedWorkspaceLocation::Local))
+            .map(|workspace| workspace.paths)
+            .collect::<HashSet<_>>();
+        for metadata in db.list()? {
+            if metadata.remote_connection.is_none() && !known.contains(metadata.folder_paths()) {
+                workspace_db
+                    .remember_folders(metadata.folder_paths(), metadata.updated_at)
+                    .await?;
+            }
+        }
+
+        kvp.write_kvp(done_key.to_string(), "1".to_string()).await
+    })
+}
+
 struct GlobalThreadMetadataStore(Entity<ThreadMetadataStore>);
 impl Global for GlobalThreadMetadataStore {}
 
@@ -371,6 +405,12 @@ impl ThreadMetadata {
     /// it gets an ACP `session_id`.
     pub fn is_draft(&self) -> bool {
         self.session_id.is_none()
+    }
+
+    /// Whether it stays listed when not on screen: an empty thread does once
+    /// it has a name of its own.
+    pub fn is_lasting(&self) -> bool {
+        !self.is_draft() || self.title_override.is_some()
     }
 
     pub fn display_title(&self) -> SharedString {
@@ -2522,6 +2562,57 @@ mod tests {
             list[0].session_id.as_ref().unwrap().0.as_ref(),
             "existing-session"
         );
+    }
+
+    #[gpui::test]
+    async fn test_thread_folders_are_added_to_recent_projects_once(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = cx.update(|cx| <dyn Fs>::global(cx));
+        for folder in ["/old", "/older"] {
+            fs.create_dir(Path::new(folder)).await.unwrap();
+        }
+        let save = |id: &str, folder: &str, days: i64, cx: &mut TestAppContext| {
+            let metadata = make_metadata(
+                id,
+                id,
+                Utc::now() - chrono::Duration::days(days),
+                PathList::new(&[Path::new(folder)]),
+            );
+            cx.update(|cx| {
+                ThreadMetadataStore::global(cx).update(cx, |store, cx| store.save(metadata, cx))
+            });
+            cx.run_until_parked();
+        };
+        save("older", "/older", 9, cx);
+        save("old", "/old", 5, cx);
+        save("old-again", "/old", 7, cx);
+
+        let workspace_db = cx.update(|cx| WorkspaceDb::global(cx));
+        let recent = async || {
+            workspace_db
+                .recent_project_workspaces(fs.as_ref())
+                .await
+                .unwrap()
+                .into_iter()
+                .flat_map(|workspace| workspace.paths.paths().to_vec())
+                .collect::<Vec<_>>()
+        };
+        cx.update(|cx| remember_thread_folders(cx)).await.unwrap();
+        assert_eq!(recent().await, [Path::new("/old"), Path::new("/older")]);
+
+        // Only once: an entry the user removes later stays removed.
+        for workspace in workspace_db
+            .recent_project_workspaces(fs.as_ref())
+            .await
+            .unwrap()
+        {
+            workspace_db
+                .delete_workspace_by_id(workspace.workspace_id)
+                .await
+                .unwrap();
+        }
+        cx.update(|cx| remember_thread_folders(cx)).await.unwrap();
+        assert!(recent().await.is_empty());
     }
 
     #[gpui::test]

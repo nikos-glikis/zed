@@ -1433,9 +1433,10 @@ impl AgentPanel {
                 let metadata = ThreadMetadataStore::try_global(cx)?
                     .read(cx)
                     .entry(view.thread_id)
+                    .filter(|metadata| metadata.is_lasting())
                     .cloned()?;
                 Some(SerializedActiveThread {
-                    session_id: Some(metadata.session_id.as_ref()?.0.to_string()),
+                    session_id: metadata.session_id.as_ref().map(|id| id.0.to_string()),
                     thread_id: Some(view.thread_id),
                     agent_type,
                     title: metadata.title.as_ref().map(|title| title.to_string()),
@@ -1446,9 +1447,10 @@ impl AgentPanel {
                 let metadata = ThreadMetadataStore::try_global(cx)?
                     .read(cx)
                     .entry(thread_id)
+                    .filter(|metadata| metadata.is_lasting())
                     .cloned()?;
                 Some(SerializedActiveThread {
-                    session_id: Some(metadata.session_id.as_ref()?.0.to_string()),
+                    session_id: metadata.session_id.as_ref().map(|id| id.0.to_string()),
                     thread_id: Some(thread_id),
                     agent_type: Agent::from(metadata.agent_id.clone()),
                     title: metadata.title.as_ref().map(|title| title.to_string()),
@@ -1639,7 +1641,7 @@ impl AgentPanel {
                                 entry.thread_id,
                                 info.work_dirs.as_ref().map(PathList::deserialize),
                                 info.title.clone(),
-                                entry.is_draft(),
+                                entry.is_lasting(),
                             ));
                         }
                     }
@@ -1714,8 +1716,8 @@ impl AgentPanel {
                     // Listed, to connect when first shown; a draft is loaded, for its
                     // text. Loaded first, so showing the active entry keeps them in the
                     // background.
-                    for (agent, thread_id, work_dirs, title, is_draft) in background_threads {
-                        if !is_draft {
+                    for (agent, thread_id, work_dirs, title, is_lasting) in background_threads {
+                        if is_lasting {
                             panel.unopened_threads.push(thread_id);
                             continue;
                         }
@@ -2109,6 +2111,153 @@ impl AgentPanel {
         .detach_and_log_err(cx);
     }
 
+    /// Empties a thread: an empty conversation takes its place, with its name,
+    /// agent, folders and terminals, and the old one is deleted for good. One
+    /// that can't be deleted stays in History.
+    pub fn start_fresh(
+        &mut self,
+        thread_id: ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let store = ThreadMetadataStore::global(cx);
+        let Some(old) = store.read(cx).entry(thread_id).cloned() else {
+            return;
+        };
+        let Some(session_id) = old.session_id.clone() else {
+            return;
+        };
+
+        self.cancel_thread(&thread_id, cx);
+        let old_view = self.conversation_view_for_id(&thread_id, cx);
+        let connection = old_view
+            .as_ref()
+            .and_then(|view| view.read(cx).connection());
+        let old_thread = old_view
+            .and_then(|view| view.read(cx).root_thread(cx))
+            .map(|thread| thread.downgrade());
+        // Dropped before its record changes, as it would save its conversation back.
+        self.unopened_threads.retain(|id| *id != thread_id);
+        self.remove_retained_thread(&thread_id);
+        if self
+            .draft_thread
+            .as_ref()
+            .is_some_and(|draft| draft.read(cx).thread_id == thread_id)
+        {
+            self.draft_thread = None;
+            self._draft_editor_observation = None;
+        }
+        if self.active_thread_id(cx) == Some(thread_id) {
+            self.base_view = BaseView::Uninitialized;
+        }
+
+        let now = chrono::Utc::now();
+        let old_thread_id = ThreadId::new();
+        store.update(cx, |store, cx| {
+            store.save(
+                crate::thread_metadata_store::ThreadMetadata {
+                    session_id: None,
+                    title: None,
+                    title_override: Some(old.display_title()),
+                    updated_at: now,
+                    created_at: Some(now),
+                    interacted_at: Some(now),
+                    ..old.clone()
+                },
+                cx,
+            );
+            // In History until it is deleted.
+            store.save(
+                crate::thread_metadata_store::ThreadMetadata {
+                    thread_id: old_thread_id,
+                    ..old.clone()
+                },
+                cx,
+            );
+        });
+
+        let agent = Agent::from(old.agent_id.clone());
+        let folders = old.folder_paths().clone();
+        self.load_agent_thread(
+            agent.clone(),
+            thread_id,
+            Some(folders.clone()),
+            None,
+            false,
+            AgentThreadSource::AgentPanel,
+            window,
+            cx,
+        );
+        self.serialize(cx);
+
+        let connection = match connection {
+            Some(connection) => Task::ready(Ok(connection)),
+            None => {
+                let server = agent.server(self.fs.clone(), self.thread_store.clone());
+                let folder = folders
+                    .paths()
+                    .first()
+                    .map(|path| Arc::from(path.as_path()));
+                let connected = self.connection_store.update(cx, |store, cx| {
+                    store
+                        .request_connection_in(agent, folder, server, cx)
+                        .read(cx)
+                        .wait_for_connection()
+                });
+                cx.spawn(async move |_, _| anyhow::Ok(connected.await?.connection))
+            }
+        };
+        cx.spawn(async move |this, cx| {
+            // The agent closes the conversation once nothing shows it, and the
+            // Zed Agent saves it a last time then, which would bring it back.
+            for _ in 0..50 {
+                if old_thread.as_ref().is_none_or(|thread| thread.upgrade().is_none()) {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+            }
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+
+            let deleted = async {
+                let connection = connection.await?;
+                let list = cx
+                    .update(|cx| connection.session_list(cx))
+                    .filter(|list| list.supports_delete())
+                    .context("its agent can't delete conversations")?;
+                cx.update(|cx| list.erase_session(&session_id, cx)).await
+            }
+            .await;
+            match deleted {
+                Ok(()) => store.update(cx, |store, cx| store.delete(old_thread_id, cx)),
+                Err(error) => {
+                    log::error!("failed to delete the old conversation: {error:#}");
+                    this.update(cx, |this, cx| {
+                        this.workspace.update(cx, |workspace, cx| {
+                            struct OldConversationKept;
+                            workspace.show_toast(
+                                workspace::Toast::new(
+                                    workspace::notifications::NotificationId::unique::<
+                                        OldConversationKept,
+                                    >(),
+                                    format!(
+                                        "The old conversation of \u{201c}{}\u{201d} is still on disk, and in History: {error}",
+                                        old.display_title()
+                                    ),
+                                ),
+                                cx,
+                            );
+                        })
+                    })
+                    .flatten()
+                    .log_err();
+                }
+            }
+        })
+        .detach();
+    }
+
     /// Renames a thread. An open thread also tells its agent, when the agent
     /// supports it (see [`ThreadView::rename`]).
     pub fn rename_thread(
@@ -2254,9 +2403,19 @@ impl AgentPanel {
         }
     }
 
+    fn is_lasting(thread_id: ThreadId, cx: &App) -> bool {
+        ThreadMetadataStore::try_global(cx).is_some_and(|store| {
+            store
+                .read(cx)
+                .entry(thread_id)
+                .is_some_and(|metadata| metadata.is_lasting())
+        })
+    }
+
     fn draft_has_content(&self, draft: &Entity<ConversationView>, cx: &App) -> bool {
         let cv = draft.read(cx);
-        if cv.has_pending_selections() || cv.has_saved_input() {
+        if cv.has_pending_selections() || cv.has_saved_input() || Self::is_lasting(cv.thread_id, cx)
+        {
             return true;
         }
         if let Some(thread_view) = cv.active_thread() {
@@ -3638,7 +3797,7 @@ impl AgentPanel {
             (thread_id, is_draft, is_empty)
         };
 
-        if !is_draft || !is_empty {
+        if !is_draft || !is_empty || Self::is_lasting(thread_id, cx) {
             return false;
         }
 
@@ -7612,6 +7771,16 @@ impl Render for AgentPanel {
                     this.navigate(NavigationMode::GoingForward, window, cx)
                 }),
             )
+            .on_action(
+                cx.listener(|this, _: &workspace::IncreaseActiveDockSize, _, cx| {
+                    this.shrink_session_terminals_or_propagate(cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &workspace::DecreaseActiveDockSize, _, cx| {
+                    this.shrink_session_terminals_or_propagate(cx)
+                }),
+            )
             .bg(cx.theme().colors().panel_background)
             .on_action(cx.listener(|this, action: &NewThread, window, cx| {
                 this.new_thread(action, window, cx);
@@ -11117,6 +11286,11 @@ mod tests {
         assert!(toggle_zoom(&mut cx));
         assert!(!toggle_zoom(&mut cx));
         assert!(toggle_zoom(&mut cx));
+        panel.update(&mut cx, |panel, cx| {
+            panel.shrink_session_terminals_or_propagate(cx);
+            assert!(!panel.session_terminals_large(cx), "the resize keys too");
+        });
+        assert!(toggle_zoom(&mut cx));
         panel.update(&mut cx, |panel, cx| panel.show_session_small(thread_id, cx));
         panel.read_with(&cx, |panel, cx| assert!(!panel.session_terminals_large(cx)));
         pane.read_with(&cx, |pane, _| assert!(!pane.is_zoomed()));
@@ -14068,6 +14242,103 @@ mod tests {
         again.update_in(cx, |panel, window, cx| panel.exit_thread(other, window, cx));
         again.read_with(cx, |panel, cx| {
             assert_eq!(panel.unopened_thread_ids(cx).count(), 0);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_start_fresh_deletes_the_conversation(cx: &mut TestAppContext) {
+        start_fresh(true, cx).await;
+    }
+
+    #[gpui::test]
+    async fn test_start_fresh_keeps_an_undeletable_conversation(cx: &mut TestAppContext) {
+        start_fresh(false, cx).await;
+    }
+
+    /// Starting fresh keeps the session, its name and agent, with an empty
+    /// conversation that stays listed after a restart. The old one is deleted,
+    /// or kept in History when its agent can't delete.
+    async fn start_fresh(deletes: bool, cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| {
+            agent::ThreadStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+            <dyn fs::Fs>::set_global(fs.clone(), cx);
+        });
+        fs.insert_tree("/project", json!({ "file.txt": "" })).await;
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+        let multi_workspace =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace
+            .read_with(cx, |multi_workspace, _cx| {
+                multi_workspace.workspace().clone()
+            })
+            .unwrap();
+        workspace.update(cx, |workspace, _cx| workspace.set_random_database_id());
+        let cx = &mut VisualTestContext::from_window(multi_workspace.into(), cx);
+        let agent_id = StubAgentServer::default_response().agent_id();
+        cx.update(|_window, cx| install_custom_agent(agent_id.0.as_ref(), cx));
+
+        let deleted = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let mut connection = StubAgentConnection::new();
+        if deletes {
+            connection = connection.with_deleted_sessions(deleted.clone());
+        }
+        let panel = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
+        });
+        open_thread_with_connection(&panel, connection, cx);
+        send_message(&panel, cx);
+        let thread_id = active_thread_id(&panel, cx);
+        let session_id = active_session_id(&panel, cx);
+        let store = cx.update(|_, cx| ThreadMetadataStore::global(cx));
+        let before = store.update(cx, |store, cx| {
+            store.set_title_override(thread_id, "scratch".into(), cx);
+            store.entry(thread_id).unwrap().clone()
+        });
+        assert_eq!(before.session_id.as_ref(), Some(&session_id));
+
+        panel.update_in(cx, |panel, window, cx| {
+            panel.start_fresh(thread_id, window, cx)
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(10));
+        cx.run_until_parked();
+
+        assert_eq!(active_thread_id(&panel, cx), thread_id, "shown");
+        store.read_with(cx, |store, _| {
+            let entry = store.entry(thread_id).unwrap();
+            assert_eq!(entry.display_title(), "scratch");
+            assert_eq!(entry.agent_id, before.agent_id);
+            assert_eq!(entry.folder_paths(), before.folder_paths());
+            assert_eq!(entry.session_id, None, "empty");
+            assert_eq!(
+                store.entry_by_session(&session_id).is_none(),
+                deletes,
+                "in History only while it is on disk"
+            );
+        });
+        assert_eq!(deleted.lock().contains(&session_id), deletes);
+
+        // Left for another session, it is still listed after a restart.
+        open_thread_with_connection(&panel, StubAgentConnection::new(), cx);
+        send_message(&panel, cx);
+        panel.update(cx, |panel, cx| panel.serialize(cx));
+        cx.run_until_parked();
+        let async_cx = cx.update(|window, cx| window.to_async(cx));
+        let reloaded = AgentPanel::load(workspace.downgrade(), async_cx)
+            .await
+            .expect("panel load should succeed");
+        cx.run_until_parked();
+        reloaded.read_with(cx, |panel, cx| {
+            assert!(
+                panel
+                    .unopened_thread_ids(cx)
+                    .any(|unopened| unopened == thread_id)
+            );
         });
     }
 

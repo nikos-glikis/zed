@@ -4145,6 +4145,9 @@ impl ProjectPanel {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.workspace
+            .update(cx, |workspace, cx| workspace.remember_folders(cx))
+            .ok();
         for entry in self.effective_entries().iter() {
             let worktree_id = entry.worktree_id;
             self.project

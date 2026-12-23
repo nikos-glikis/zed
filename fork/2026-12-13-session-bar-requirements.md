@@ -160,7 +160,11 @@ Built on branch `session-bar` (based on `v1.32.0`).
 - **Changing folder keeps the session.**
   - `MultiWorkspace::open_project` replaces the active session's folders, using `Workspace::replace_folders`, instead of switching to another workspace.
   - Open (`ctrl-o`) and Open Recent go through it.
-  - The title bar's project menu ("This Window" list) goes through it too, for local folders: `crates/recent_projects/src/recent_projects.rs`.
+  - The title bar's project menu goes through it too, for local folders: `crates/recent_projects/src/recent_projects.rs`.
+- **Recent projects keep every folder (2026-12-23).** The list is read from the `workspaces` table, where a session's row only has its current folders.
+  - `Workspace::remember_folders`, called before a workspace's folders change, keeps the old ones in a row of their own that belongs to no session (`WorkspaceDb::remember_folders`). Listing, removing and cleanup treat it like any other row.
+  - Ordered by last use: showing a session, activating its window or changing its folders counts (`Workspace::mark_used`); the routine save of every open session does not.
+  - The folders of existing agent sessions are added once: `remember_thread_folders` in `crates/agent_ui/src/thread_metadata_store.rs`.
 - **New and open session.** `MultiWorkspace::new_session` and `MultiWorkspace::open_session`, which loads a session from the database on first use: `crates/workspace/src/multi_workspace.rs`.
 - **Session bar.** `crates/sidebar/src/session_bar.rs` (`SessionBar`), registered in `crates/zed/src/zed.rs` in place of the threads sidebar.
   - Flat list, plus named groups.

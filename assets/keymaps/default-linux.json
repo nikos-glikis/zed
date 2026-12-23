@@ -218,10 +218,9 @@
     "context": "AgentPanel",
     "bindings": {
       // Back and forward go through agent sessions and editor places alike.
+      // Not ctrl-alt-- and ctrl-alt-_ here: they resize the panel.
       "back": "pane::GoBack",
-      "ctrl-alt--": "pane::GoBack",
       "forward": "pane::GoForward",
-      "ctrl-alt-_": "pane::GoForward",
       "ctrl-n": "agent::NewThread",
       "ctrl-alt-c": "agent::OpenSettings",
       "shift-alt-i": "agent::ToggleOptionsMenu",
@@ -514,8 +513,8 @@
       "ctrl-k u": ["pane::CloseCleanItems", { "close_pinned": false }],
       "ctrl-k w": ["pane::CloseAllItems", { "close_pinned": false }],
       "ctrl-k ctrl-w": "workspace::CloseAllItemsAndPanes",
+      // Not ctrl-alt-- here: it resizes, as in the agent panel.
       "back": "pane::GoBack",
-      "ctrl-alt--": "pane::GoBack",
       "forward": "pane::GoForward",
       "ctrl-alt-_": "pane::GoForward",
       "ctrl-alt-g": "search::SelectNextMatch",

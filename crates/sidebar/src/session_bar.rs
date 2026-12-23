@@ -2927,8 +2927,53 @@ impl SessionBar {
         }
     }
 
-    /// The menu of an agent row: pin or unpin it; rename, fork or exit a
-    /// thread; its space's labels.
+    /// Empties an agent panel thread, once confirmed, and shows it: its old
+    /// conversation is deleted.
+    fn start_agent_fresh(
+        &mut self,
+        thread_id: ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = AgentKey::Thread(thread_id);
+        let Some(agent) = self.agent(key) else {
+            return;
+        };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("Start \u{201c}{}\u{201d} fresh?", agent.title),
+            Some(
+                "Its conversation is deleted from disk, which can't be undone. \
+                 The agent session stays, empty, with its name and place.",
+            ),
+            &["Delete and Start Fresh", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await.ok() != Some(0) {
+                return;
+            }
+            this.update_in(cx, |this, window, cx| {
+                let Some(index) = this.agents.iter().position(|agent| agent.key == key) else {
+                    return;
+                };
+                let Some(panel) = this.agents[index]
+                    .workspace
+                    .upgrade()
+                    .and_then(|workspace| workspace.read(cx).panel::<AgentPanel>(cx))
+                else {
+                    return;
+                };
+                panel.update(cx, |panel, cx| panel.start_fresh(thread_id, window, cx));
+                this.activate_agent(index, window, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The menu of an agent row: pin or unpin it; rename, fork, empty or exit
+    /// a thread; its space's labels.
     fn agent_menu(
         &self,
         id: (&'static str, usize),
@@ -2937,6 +2982,9 @@ impl SessionBar {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pinned = self.agent(key).is_some_and(|agent| self.is_pinned(agent));
+        let has_conversation = self
+            .agent(key)
+            .is_some_and(|agent| agent.conversation.is_some());
         let workspace_id = self.agent(key).map(|agent| agent.workspace_id);
         let labels = workspace_id.map_or_else(Vec::new, |id| self.label_choices(id));
         // An agent running in a terminal moves like a terminal.
@@ -2970,6 +3018,7 @@ impl SessionBar {
                     if let AgentKey::Thread(thread_id) = key {
                         let rename_this = this.clone();
                         let fork_this = this.clone();
+                        let fresh_this = this.clone();
                         let exit_this = this.clone();
                         menu = menu
                             .entry("Rename", None, move |window, cx| {
@@ -2987,6 +3036,15 @@ impl SessionBar {
                                 fork_this
                                     .update(cx, |this, cx| this.fork_agent(thread_id, window, cx))
                                     .ok();
+                            })
+                            .when(has_conversation, |menu| {
+                                menu.entry("Start Fresh\u{2026}", None, move |window, cx| {
+                                    fresh_this
+                                        .update(cx, |this, cx| {
+                                            this.start_agent_fresh(thread_id, window, cx)
+                                        })
+                                        .ok();
+                                })
                             })
                             .entry("Exit Thread", None, move |window, cx| {
                                 exit_this
@@ -6091,9 +6149,9 @@ fn session_agents(
         });
     }
 
-    // An empty draft (nothing sent or typed) shows only while it is on screen
-    // in the active space. Otherwise a space loading in the background, which
-    // restores its draft, would add an empty "New Agent Thread".
+    // An empty draft (nothing sent or typed, no name given) shows only while it
+    // is on screen in the active space. Otherwise a space loading in the
+    // background, which restores its draft, would add an empty "New Agent Thread".
     let panel = workspace.read(cx).panel::<AgentPanel>(cx);
     let empty_drafts = panel
         .map(|panel| {
@@ -6119,12 +6177,14 @@ fn session_agents(
         .unwrap_or_default();
     let store = ThreadMetadataStore::try_global(cx);
     for info in all_thread_infos_for_workspace(workspace, cx) {
-        if empty_drafts.contains(&info.thread_id) {
-            continue;
-        }
         let metadata = store
             .as_ref()
             .and_then(|store| store.read(cx).entry(info.thread_id));
+        if empty_drafts.contains(&info.thread_id)
+            && !metadata.is_some_and(|metadata| metadata.is_lasting())
+        {
+            continue;
+        }
         let agent = metadata
             .map(|metadata| metadata.agent_id.0.clone())
             .unwrap_or_else(|| "agent".into());
@@ -6174,7 +6234,7 @@ fn session_agents(
         let Some(metadata) = store
             .as_ref()
             .and_then(|store| store.read(cx).entry(thread_id))
-            .filter(|metadata| !metadata.is_draft() && !metadata.archived)
+            .filter(|metadata| metadata.is_lasting() && !metadata.archived)
         else {
             continue;
         };

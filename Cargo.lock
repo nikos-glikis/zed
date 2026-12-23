@@ -18465,6 +18465,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "collections",
+ "fs",
  "gpui",
  "gpui_util",
  "log",

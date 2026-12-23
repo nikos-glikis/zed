@@ -7183,6 +7183,7 @@ A custom agent runs a command that speaks the Agent Client Protocol (ACP):
 ```
 
 Agents installed from the ACP Registry use `"type": "registry"` and accept only `env` overrides in place of `command` and `args`.
+To run the same registry agent under several names, each with its own settings, set `agent` to its registry ID.
 Both types also accept:
 
 - `default_mode`: Mode that new threads start in, for agents that support modes.

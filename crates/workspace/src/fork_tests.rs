@@ -304,6 +304,38 @@ async fn test_opening_a_folder_keeps_the_space(cx: &mut TestAppContext) {
     );
 }
 
+/// The folder a space had stays in the recent projects when it moves to another.
+#[gpui::test]
+async fn test_recent_projects_keep_the_folder_a_space_left(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_global(db::AppDatabase::test_new()));
+    let (window, app_state) = multi_workspace_on(path!("/project_a"), cx).await;
+    window
+        .update(cx, |mw, window, cx| {
+            mw.open_project(
+                vec![PathBuf::from(path!("/project_b"))],
+                OpenMode::Activate,
+                window,
+                cx,
+            )
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    cx.run_until_parked();
+
+    let recent = cx
+        .update(|cx| WorkspaceDb::global(cx))
+        .recent_project_workspaces(app_state.fs.as_ref())
+        .await
+        .unwrap();
+    assert!(
+        recent
+            .iter()
+            .any(|recent| recent.paths.paths() == [PathBuf::from(path!("/project_a"))]),
+        "{recent:?}"
+    );
+}
+
 /// A new space can use the same folder as another: two spaces, each its own.
 #[gpui::test]
 async fn test_two_spaces_on_the_same_folder(cx: &mut TestAppContext) {

@@ -90,6 +90,7 @@ pub fn agent_logo(id: &AgentId, cx: &App) -> Option<ui::IconName> {
         .and_then(|command| known_agent_logo(&command))
         .or_else(|| env.and_then(|env| env.keys().find_map(|key| known_agent_logo(key))))
         .or_else(|| known_agent_logo(&id.0))
+        .or_else(|| known_agent_logo(&custom::registry_id(id, cx).0))
 }
 
 pub trait AgentServer: Send {

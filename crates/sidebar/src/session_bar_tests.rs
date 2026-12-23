@@ -1319,6 +1319,59 @@ async fn test_terminals_among_rows_and_their_moves(cx: &mut TestAppContext) {
     });
 }
 
+/// "Start Fresh" asks first, then the row stays with its name but without its
+/// conversation, also once another session is shown.
+#[gpui::test]
+async fn test_start_agent_fresh(cx: &mut TestAppContext) {
+    use acp_thread::StubAgentConnection;
+    use agent_ui::test_support::{active_thread_id, open_thread_with_connection, send_message};
+
+    let (multi_workspace, bar, fs, cx) = setup(cx).await;
+    cx.update(|_, cx| <dyn fs::Fs>::set_global(fs, cx));
+    let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+    let panel = workspace.update_in(cx, |workspace, window, cx| {
+        let panel = cx.new(|cx| AgentPanel::test_new(workspace, window, cx));
+        workspace.add_panel(panel.clone(), window, cx);
+        panel
+    });
+    let deleted = Arc::default();
+    let connection = StubAgentConnection::new().with_deleted_sessions(Arc::clone(&deleted));
+    open_thread_with_connection(&panel, connection, cx);
+    send_message(&panel, cx);
+    let thread_id = active_thread_id(&panel, cx);
+    cx.update(|_, cx| {
+        ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+            store.set_title_override(thread_id, "scratch".into(), cx)
+        })
+    });
+    let row = |cx: &mut VisualTestContext| {
+        bar.update(cx, |bar, cx| {
+            bar.refresh(cx);
+            bar.agent(AgentKey::Thread(thread_id))
+                .map(|agent| (agent.title.to_string(), agent.conversation.is_some()))
+        })
+    };
+    assert_eq!(row(cx), Some(("scratch".into(), true)));
+
+    for (answer, has_conversation) in [("Cancel", true), ("Delete and Start Fresh", false)] {
+        bar.update_in(cx, |bar, window, cx| {
+            bar.start_agent_fresh(thread_id, window, cx)
+        });
+        cx.run_until_parked();
+        cx.simulate_prompt_answer(answer);
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(10));
+        cx.run_until_parked();
+        assert_eq!(row(cx), Some(("scratch".into(), has_conversation)));
+        assert_eq!(deleted.lock().is_empty(), has_conversation);
+    }
+
+    open_thread_with_connection(&panel, StubAgentConnection::new(), cx);
+    send_message(&panel, cx);
+    assert_eq!(row(cx), Some(("scratch".into(), false)), "still listed");
+}
+
 /// A file row opens the file in its space's agent panel.
 #[gpui::test]
 async fn test_file_rows_open_in_the_agent_panel(cx: &mut TestAppContext) {

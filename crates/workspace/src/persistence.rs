@@ -61,8 +61,11 @@ use self::model::{DockStructure, SerializedWorkspaceLocation, SessionWorkspace};
 // > which defaults to <..> 32766 for SQLite versions after 3.32.0.
 const MAX_QUERY_PLACEHOLDERS: usize = 32000;
 
+/// How SQLite's `CURRENT_TIMESTAMP` writes a time.
+const TIMESTAMP_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
+
 fn parse_timestamp(text: &str) -> DateTime<Utc> {
-    NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S")
+    NaiveDateTime::parse_from_str(text, TIMESTAMP_FORMAT)
         .map(|naive| naive.and_utc())
         .unwrap_or_else(|_| Utc::now())
 }
@@ -1673,7 +1676,8 @@ impl WorkspaceDb {
                     .context("clearing out old locations")?;
                 }
 
-                // Upsert
+                // Upsert. Every open workspace is saved now and then, so saving one only
+                // counts as using it when its folders changed.
                 let query = sql!(
                     INSERT INTO workspaces(
                         workspace_id,
@@ -1716,7 +1720,7 @@ impl WorkspaceDb {
                         session_id = ?16,
                         window_id = ?17,
                         path_style = ?18,
-                        timestamp = CURRENT_TIMESTAMP
+                        timestamp = CASE WHEN paths IS ?2 THEN timestamp ELSE CURRENT_TIMESTAMP END
                 );
                 let mut prepared_query = conn.exec_bound(query)?;
                 let args = (
@@ -1943,7 +1947,7 @@ impl WorkspaceDb {
             WHERE
                 paths IS NOT NULL OR
                 remote_connection_id IS NOT NULL
-            ORDER BY timestamp DESC
+            ORDER BY timestamp DESC, session_id IS NULL
         }
     }
 
@@ -2532,6 +2536,37 @@ impl WorkspaceDb {
             SET timestamp = CURRENT_TIMESTAMP
             WHERE workspace_id = ?
         }
+    }
+
+    /// Keeps local folders in the recent projects, last used at `last_used`, in a row
+    /// that belongs to no open workspace: a workspace's own row only has the folders it
+    /// has now.
+    pub async fn remember_folders(
+        &self,
+        folders: &PathList,
+        last_used: DateTime<Utc>,
+    ) -> Result<()> {
+        if folders.is_empty() {
+            return Ok(());
+        }
+        let folders = folders.serialize();
+        let last_used = last_used.format(TIMESTAMP_FORMAT).to_string();
+        self.write(move |conn| {
+            conn.exec_bound(sql!(
+                UPDATE workspaces
+                SET timestamp = MAX(timestamp, ?2)
+                WHERE paths IS ?1 AND remote_connection_id IS NULL AND session_id IS NULL
+            ))?((folders.paths.clone(), last_used.clone()))?;
+            conn.exec_bound(sql!(
+                INSERT INTO workspaces(paths, timestamp, paths_order)
+                SELECT ?1, ?2, ?3
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM workspaces
+                    WHERE paths IS ?1 AND remote_connection_id IS NULL AND session_id IS NULL
+                )
+            ))?((folders.paths, last_used, folders.order))
+        })
+        .await
     }
 
     #[cfg(test)]
@@ -4314,6 +4349,63 @@ mod tests {
             .unwrap();
             assert_eq!(count, Some(1), "space {id:?} is kept");
         }
+    }
+
+    /// Folders a space no longer has stay in the recent projects, and the list is
+    /// ordered by last use: saving a space again is not using it.
+    #[gpui::test]
+    async fn test_recent_projects_remember_folders_by_last_use(cx: &mut gpui::TestAppContext) {
+        let fs = fs::FakeFs::new(cx.executor());
+        for folder in ["/old", "/new", "/other"] {
+            fs.insert_tree(folder, json!({})).await;
+        }
+        let db =
+            WorkspaceDb::open_test_db("test_recent_projects_remember_folders_by_last_use").await;
+        let recent = async || {
+            db.recent_project_workspaces(fs.as_ref())
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|workspace| workspace.paths.paths()[0].to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+
+        let mut space = default_workspace(&["/old"], &Default::default());
+        space.id = WorkspaceId(10);
+        space.session_id = Some("run".to_owned());
+        let mut other = default_workspace(&["/other"], &Default::default());
+        other.id = WorkspaceId(11);
+        other.session_id = Some("run".to_owned());
+        db.save_workspace(space.clone()).await;
+        db.save_workspace(other.clone()).await;
+
+        let old = PathList::new(&["/old"]);
+        let long_ago = parse_timestamp("2001-01-01 00:00:00");
+        db.remember_folders(&old, long_ago).await.unwrap();
+        db.remember_folders(&old, long_ago).await.unwrap();
+        space.paths = PathList::new(&["/new"]);
+        db.save_workspace(space.clone()).await;
+        db.set_timestamp_for_tests(other.id, "2002-01-01 00:00:00".to_owned())
+            .await
+            .unwrap();
+        assert_eq!(recent().await, ["/new", "/other", "/old"]);
+        assert_eq!(
+            db.recent_project_workspaces_ungrouped(fs.as_ref())
+                .await
+                .unwrap()
+                .len(),
+            3,
+            "a folder is remembered once"
+        );
+
+        db.set_timestamp_for_tests(space.id, "2003-01-01 00:00:00".to_owned())
+            .await
+            .unwrap();
+        db.save_workspace(other).await;
+        assert_eq!(recent().await, ["/new", "/other", "/old"]);
+
+        db.remember_folders(&old, Utc::now()).await.unwrap();
+        assert_eq!(recent().await, ["/old", "/new", "/other"]);
     }
 
     /// Saving a workspace in a session marks that session as the one the

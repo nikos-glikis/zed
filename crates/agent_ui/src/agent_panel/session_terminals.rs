@@ -449,6 +449,17 @@ impl AgentPanel {
         }
     }
 
+    /// The resize keys leave full screen first: terminals filling the panel are small
+    /// again, else the workspace gets the key.
+    pub(super) fn shrink_session_terminals_or_propagate(&mut self, cx: &mut Context<Self>) {
+        match self.active_thread_id(cx) {
+            Some(thread_id) if self.session_terminals_large(cx) => {
+                self.set_session_terminals_large(thread_id, false, cx)
+            }
+            _ => cx.propagate(),
+        }
+    }
+
     /// Shows a session's own view again, its terminals small below it.
     pub(super) fn show_session_small(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
         self.set_session_terminals_large(thread_id, false, cx);

@@ -299,6 +299,7 @@ impl AgentServerStore {
             agent_servers.insert(
                 registry_id.to_string(),
                 settings.unwrap_or_else(|| settings::CustomAgentServerSettings::Registry {
+                    agent: None,
                     default_mode: None,
                     env: Default::default(),
                     default_config_options: HashMap::default(),
@@ -442,14 +443,20 @@ impl AgentServerStore {
                     );
                 }
                 CustomAgentServerSettings::Registry { env, .. } => {
-                    let Some(agent) = registry_agents_by_id.get(name) else {
+                    let registry_id = new_settings.registry_id(name);
+                    let Some(agent) = registry_agents_by_id.get(registry_id) else {
                         if registry_store.is_some() {
-                            log::debug!("Registry agent '{}' not found in ACP registry", name);
+                            log::debug!(
+                                "Registry agent '{}' not found in ACP registry",
+                                registry_id
+                            );
                         }
                         continue;
                     };
 
                     let agent_name = AgentId(name.clone().into());
+                    // An entry with a name of its own shows that name.
+                    let display_name = (registry_id == name).then(|| agent.metadata().name.clone());
                     match agent {
                         RegistryAgent::Binary(agent) => {
                             if !agent.supports_current_platform {
@@ -470,7 +477,7 @@ impl AgentServerStore {
                                         project_environment: project_environment.clone(),
                                         installation_dir: paths::external_agents_dir()
                                             .join("registry")
-                                            .join(sanitize_path_component(name)),
+                                            .join(sanitize_path_component(registry_id)),
                                         version: agent.metadata.version.clone(),
                                         targets: agent.targets.clone(),
                                         env: env.clone(),
@@ -480,7 +487,7 @@ impl AgentServerStore {
                                         as Box<dyn ExternalAgentServer>,
                                     ExternalAgentSource::Registry,
                                     agent.metadata.icon_path.clone(),
-                                    Some(agent.metadata.name.clone()),
+                                    display_name,
                                 ),
                             );
                         }
@@ -492,7 +499,7 @@ impl AgentServerStore {
                                         fs: fs.clone(),
                                         node_runtime: node_runtime.clone(),
                                         project_environment: project_environment.clone(),
-                                        registry_id: Arc::from(name.as_str()),
+                                        registry_id: Arc::from(registry_id),
                                         version: agent.metadata.version.clone(),
                                         package: agent.package.clone(),
                                         args: agent.args.clone(),
@@ -503,7 +510,7 @@ impl AgentServerStore {
                                         as Box<dyn ExternalAgentServer>,
                                     ExternalAgentSource::Registry,
                                     agent.metadata.icon_path.clone(),
-                                    Some(agent.metadata.name.clone()),
+                                    display_name,
                                 ),
                             );
                         }
@@ -1892,6 +1899,16 @@ impl AllAgentServersSettings {
         self.values()
             .any(|s| matches!(s, CustomAgentServerSettings::Registry { .. }))
     }
+
+    /// The ACP Registry ID of the agent the entry `name` runs.
+    pub fn registry_id<'a>(&'a self, name: &'a str) -> &'a str {
+        match self.get(name) {
+            Some(CustomAgentServerSettings::Registry {
+                agent: Some(agent), ..
+            }) => agent,
+            _ => name,
+        }
+    }
 }
 
 #[derive(Clone, JsonSchema, Debug, PartialEq)]
@@ -1918,6 +1935,8 @@ pub enum CustomAgentServerSettings {
         favorite_config_option_values: HashMap<String, Vec<String>>,
     },
     Registry {
+        /// The agent's ID in the ACP Registry, when it isn't the entry's name.
+        agent: Option<String>,
         /// Additional environment variables to pass to the agent.
         ///
         /// Default: {}
@@ -2012,11 +2031,13 @@ impl From<settings::CustomAgentServerSettings> for CustomAgentServerSettings {
                 favorite_config_option_values,
             },
             settings::CustomAgentServerSettings::Registry {
+                agent,
                 env,
                 default_mode,
                 default_config_options,
                 favorite_config_option_values,
             } => CustomAgentServerSettings::Registry {
+                agent,
                 env,
                 default_mode,
                 default_config_options,
@@ -2054,7 +2075,7 @@ mod tests {
         AgentRegistryStore, RegistryAgent, RegistryAgentMetadata, RegistryNpxAgent,
     };
     use crate::worktree_store::{WorktreeIdCounter, WorktreeStore};
-    use gpui::TestAppContext;
+    use gpui::{TestAppContext, UpdateGlobal as _};
     #[cfg(feature = "test-support")]
     use http_client::{AsyncBody, FakeHttpClient, Response};
     use node_runtime::NodeRuntime;
@@ -2167,6 +2188,7 @@ mod tests {
                             (
                                 name.to_string(),
                                 settings::CustomAgentServerSettings::Registry {
+                                    agent: None,
                                     env: HashMap::default(),
                                     default_mode: None,
                                     default_config_options: HashMap::default(),
@@ -2751,6 +2773,57 @@ mod tests {
             .await;
         names.sort();
         names
+    }
+
+    #[gpui::test]
+    fn test_entries_share_a_registry_agent(cx: &mut TestAppContext) {
+        init_test_settings(cx);
+        let registry = init_registry(cx, vec![make_npx_agent("test-agent", "1.0.0")]);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store
+                    .set_user_settings(
+                        r#"{ "agent_servers": {
+                            "test-agent": { "type": "registry" },
+                            "work": { "type": "registry", "agent": "test-agent", "env": { "HOME_DIR": "/work" } },
+                            "personal": { "type": "registry", "agent": "test-agent" }
+                        } }"#,
+                        cx,
+                    )
+                    .unwrap();
+            });
+        });
+        let store = create_agent_server_store(cx);
+
+        let check = |version: &str, cx: &mut TestAppContext| {
+            store.update(cx, |store, _| {
+                for name in ["test-agent", "work", "personal"] {
+                    let agent = store
+                        .get_external_agent(&AgentId::new(name))
+                        .unwrap()
+                        .as_any_mut()
+                        .downcast_mut::<LocalRegistryNpxAgent>()
+                        .unwrap();
+                    assert_eq!(agent.registry_id.as_ref(), "test-agent");
+                    assert_eq!(agent.version.as_ref(), version);
+                    let home = agent.settings_env.get("HOME_DIR").map(String::as_str);
+                    assert_eq!(home, (name == "work").then_some("/work"));
+                }
+                assert!(
+                    store
+                        .agent_display_name(&AgentId::new("test-agent"))
+                        .is_some()
+                );
+                assert_eq!(store.agent_display_name(&AgentId::new("work")), None);
+            });
+        };
+        check("1.0.0", cx);
+
+        registry.update(cx, |registry, cx| {
+            registry.set_agents(vec![make_npx_agent("test-agent", "2.0.0")], cx);
+        });
+        cx.run_until_parked();
+        check("2.0.0", cx);
     }
 
     #[gpui::test]

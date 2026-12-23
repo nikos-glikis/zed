@@ -31,7 +31,7 @@ use futures::channel::mpsc;
 use futures::future::Shared;
 use futures::{Future, FutureExt as _};
 use project::agent_server_store::{
-    AgentServerStore, AllAgentServersSettings, ResolvedAgentServerCommand,
+    AgentServerCommand, AgentServerStore, AllAgentServersSettings, ResolvedAgentServerCommand,
 };
 use project::{AgentId, Project};
 use serde::Deserialize;
@@ -254,6 +254,8 @@ pub struct AcpSessionList {
     connection: ConnectionTo<Agent>,
     sessions: Rc<RefCell<HashMap<acp_v2::SessionId, AcpSession>>>,
     supports_delete: bool,
+    /// Where the Codex adapter runs, and its command.
+    codex: Option<(WeakEntity<Project>, AgentServerCommand)>,
     updates_tx: async_channel::Sender<acp_thread::SessionListUpdate>,
     updates_rx: async_channel::Receiver<acp_thread::SessionListUpdate>,
 }
@@ -269,9 +271,15 @@ impl AcpSessionList {
             connection,
             sessions,
             supports_delete,
+            codex: None,
             updates_tx: tx,
             updates_rx: rx,
         }
+    }
+
+    fn with_codex(mut self, codex: Option<(WeakEntity<Project>, AgentServerCommand)>) -> Self {
+        self.codex = codex;
+        self
     }
 
     fn notify_update(&self) {
@@ -369,6 +377,23 @@ impl AgentSessionList for AcpSessionList {
                 .try_send(acp_thread::SessionListUpdate::Refresh)
                 .log_err();
             Ok(())
+        })
+    }
+
+    /// The Codex adapter only archives a session deleted over ACP v1. The Codex
+    /// it comes with deletes it, run with the same command and environment.
+    fn erase_session(&self, session_id: &acp_v2::SessionId, cx: &mut App) -> Task<Result<()>> {
+        let deleted = self.delete_session(session_id, cx);
+        let Some((project, mut command)) = self.codex.clone() else {
+            return deleted;
+        };
+        command
+            .args
+            .extend(["cli", "delete", "--force", session_id.0.as_ref()].map(ToString::to_string));
+        cx.spawn(async move |cx| {
+            deleted.await?;
+            let project = project.upgrade().context("the project was closed")?;
+            transport::run_to_end(&project, command, cx).await
         })
     }
 
@@ -607,7 +632,8 @@ impl AcpConnection {
             Rc::new(RefCell::new(None));
         let request_elicitations = cx.new(|_| ElicitationStore::default());
         let acp_beta = cx.update(|cx| cx.has_flag::<AcpBetaFeatureFlag>());
-        let client_capabilities = client_capabilities_for_agent(&agent_id);
+        let registry_id = cx.update(|cx| crate::custom::registry_id(&agent_id, cx));
+        let client_capabilities = client_capabilities_for_agent(&registry_id);
 
         let accepts_subagent_updates = client_capabilities.subagents.is_some();
         let auth_status = acp_beta.then(ConnectionAuthStatus::new);
@@ -717,11 +743,14 @@ impl AcpConnection {
             .list
             .is_some()
         {
-            let list = Rc::new(AcpSessionList::new(
-                connection.clone(),
-                sessions.clone(),
-                agent_supports_delete,
-            ));
+            // By what the adapter calls itself, so custom entries running it count.
+            let codex = telemetry_id
+                .ends_with(crate::custom::CODEX_ID)
+                .then(|| (project.downgrade(), original_command.clone()));
+            let list = Rc::new(
+                AcpSessionList::new(connection.clone(), sessions.clone(), agent_supports_delete)
+                    .with_codex(codex),
+            );
             *client_session_list.borrow_mut() = Some(list.clone());
             Some(list)
         } else {
@@ -729,7 +758,7 @@ impl AcpConnection {
         };
 
         // TODO: Remove this override once Google team releases their official auth methods
-        let auth_methods = if agent_id.0.as_ref() == GEMINI_ID {
+        let auth_methods = if registry_id.as_ref() == GEMINI_ID {
             let mut gemini_args = original_command.args.clone();
             gemini_args.retain(|a| a != "--experimental-acp" && a != "--acp");
             let value = serde_json::json!({
@@ -7384,6 +7413,50 @@ mod tests {
                 .expect("deleted sessions lock should not be poisoned")
                 .is_empty()
         );
+    }
+
+    /// Erasing a Codex session archives it over ACP, then deletes it with the
+    /// adapter's own command and environment, and says why when that fails.
+    #[cfg(not(windows))]
+    #[gpui::test]
+    async fn codex_session_erase_runs_the_adapter(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+        });
+        cx.executor().allow_parking();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let ran = temp_dir.path().join("ran");
+        let project = project::Project::example([temp_dir.path()], &mut cx.to_async()).await;
+        let deleted_sessions = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let connection = connect_session_delete_test_agent(deleted_sessions.clone(), cx).await;
+        let session_id = acp_v2::SessionId::new("session-1");
+
+        for (script, error) in [
+            (r#"echo "$@" > "$RAN""#, None),
+            ("echo 'in use' >&2; exit 1", Some("in use")),
+        ] {
+            let command = AgentServerCommand {
+                path: "/bin/sh".into(),
+                args: vec!["-c".into(), script.into(), "codex-acp".into()],
+                env: Some(HashMap::from_iter([(
+                    "RAN".to_string(),
+                    ran.to_string_lossy().into_owned(),
+                )])),
+            };
+            let session_list = AcpSessionList::new(connection.clone(), Default::default(), true)
+                .with_codex(Some((project.downgrade(), command)));
+            let erased = cx
+                .update(|cx| session_list.erase_session(&session_id, cx))
+                .await;
+            assert_eq!(erased.err().map(|error| error.to_string()).as_deref(), error);
+        }
+
+        assert_eq!(
+            std::fs::read_to_string(&ran).unwrap().trim(),
+            "cli delete --force session-1"
+        );
+        assert_eq!(deleted_sessions.lock().unwrap().len(), 2, "archived first");
     }
 
     #[cfg(not(windows))]

@@ -10,7 +10,7 @@ use project::{
     Project,
     agent_server_store::{AgentId, AllAgentServersSettings},
 };
-use settings::{AgentConfigOptionValue, SettingsStore, update_settings_file};
+use settings::{AgentConfigOptionValue, Settings as _, SettingsStore, update_settings_file};
 use std::{rc::Rc, sync::Arc};
 use ui::IconName;
 
@@ -204,6 +204,7 @@ impl AgentServer for CustomAgentServer {
         let agent_id = self.agent_id();
         let default_mode = self.default_mode(cx);
         let is_registry_agent = is_registry_agent(agent_id.clone(), cx);
+        let registry_id = registry_id(&agent_id, cx);
         let default_config_options = cx.read_global(|settings: &SettingsStore, _| {
             settings
                 .get::<AllAgentServersSettings>(None)
@@ -232,7 +233,7 @@ impl AgentServer for CustomAgentServer {
             extra_env.insert("NO_BROWSER".to_owned(), "1".to_owned());
         }
         if is_registry_agent {
-            match agent_id.as_ref() {
+            match registry_id.as_ref() {
                 CLAUDE_AGENT_ID => {
                     extra_env.insert("ANTHROPIC_API_KEY".into(), "".into());
                 }
@@ -252,7 +253,7 @@ impl AgentServer for CustomAgentServer {
         }
         let store = delegate.store.downgrade();
         cx.spawn(async move |cx| {
-            if is_registry_agent && agent_id.as_ref() == GEMINI_ID {
+            if is_registry_agent && registry_id.as_ref() == GEMINI_ID {
                 if let Some(api_key) = cx.update(api_key_for_gemini_cli).await.ok() {
                     extra_env.insert("GEMINI_API_KEY".into(), api_key);
                 }
@@ -312,6 +313,16 @@ fn api_key_for_gemini_cli(cx: &mut App) -> Task<Result<String>> {
     })
 }
 
+/// The ACP Registry ID of the agent that `agent_id` runs, which several
+/// settings entries can share.
+pub(crate) fn registry_id(agent_id: &AgentId, cx: &App) -> AgentId {
+    AgentId::new(
+        AllAgentServersSettings::get_global(cx)
+            .registry_id(agent_id.as_ref())
+            .to_string(),
+    )
+}
+
 fn is_registry_agent(agent_id: impl Into<AgentId>, cx: &App) -> bool {
     let agent_id = agent_id.into();
     let is_in_registry = project::AgentRegistryStore::try_global(cx)
@@ -333,6 +344,7 @@ fn is_registry_agent(agent_id: impl Into<AgentId>, cx: &App) -> bool {
 
 fn default_settings_for_agent() -> settings::CustomAgentServerSettings {
     settings::CustomAgentServerSettings::Registry {
+        agent: None,
         default_mode: None,
         env: Default::default(),
         default_config_options: Default::default(),
@@ -428,6 +440,7 @@ mod tests {
             vec![(
                 "agent-from-settings",
                 settings::CustomAgentServerSettings::Registry {
+                    agent: None,
                     env: HashMap::default(),
                     default_mode: None,
                     default_config_options: HashMap::default(),
