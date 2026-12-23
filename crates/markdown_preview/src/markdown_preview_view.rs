@@ -1692,7 +1692,7 @@ impl Item for MarkdownPreviewView {
             .gap_1()
             .when(!params.selected, |tab| tab.track_focus(&self.focus_handle))
             .when(params.truncate_title_middle, |this| {
-                this.w_full().min_w_0().overflow_hidden()
+                this.w_full().min_w_0().justify_between().overflow_hidden()
             })
             .on_action(move |action: &CloseAndReturnToEditor, window, cx| {
                 preview
@@ -1702,12 +1702,16 @@ impl Item for MarkdownPreviewView {
                     .ok();
             })
             .child(
-                Label::new(title)
-                    .single_line()
-                    .color(params.text_color())
+                div()
                     .when(params.truncate_title_middle, |this| {
-                        this.truncate_middle().flex_1()
-                    }),
+                        this.flex_none().max_w_full()
+                    })
+                    .child(
+                        Label::new(title)
+                            .single_line()
+                            .color(params.text_color())
+                            .when(params.truncate_title_middle, |this| this.truncate_middle()),
+                    ),
             )
             .when_some(description, |this, description| {
                 this.child(
@@ -1715,7 +1719,7 @@ impl Item for MarkdownPreviewView {
                         .single_line()
                         .size(LabelSize::XSmall)
                         .when(params.truncate_title_middle, |this| {
-                            this.truncate_start().flex_shrink()
+                            this.truncate_middle().flex_shrink()
                         })
                         .color(Color::Muted),
                 )

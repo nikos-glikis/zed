@@ -651,6 +651,36 @@ impl TrustedWorktreesStore {
         false
     }
 
+    /// Whether a folder that isn't a worktree is inside of something trusted.
+    /// Unlike [`TrustedWorktreesStore::can_trust`], never asks the user about it.
+    pub fn is_folder_trusted(
+        &self,
+        worktree_store: &Entity<WorktreeStore>,
+        folder: &Path,
+        cx: &App,
+    ) -> bool {
+        if ProjectSettings::get_global(cx).session.trust_all_worktrees {
+            return true;
+        }
+        let worktree_store_handle = worktree_store.downgrade();
+        let worktree_store = worktree_store.read(cx);
+        let path_style = worktree_store.path_style();
+        self.trusted_paths
+            .get(&worktree_store_handle)
+            .is_some_and(|trusted_paths| {
+                trusted_paths.iter().any(|trusted_path| match trusted_path {
+                    PathTrust::Worktree(worktree_id) => worktree_store
+                        .worktree_for_id(*worktree_id, cx)
+                        .is_some_and(|worktree| {
+                            path_style.starts_with(folder, &worktree.read(cx).abs_path())
+                        }),
+                    PathTrust::AbsPath(trusted_path) => {
+                        path_style.starts_with(folder, trusted_path)
+                    }
+                })
+            })
+    }
+
     /// Lists all explicitly restricted worktrees (via [`TrustedWorktreesStore::can_trust`] method calls) for a particular worktree store on a particular host.
     pub fn restricted_worktrees(
         &self,

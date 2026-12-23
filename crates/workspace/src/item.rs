@@ -967,7 +967,13 @@ impl<T: Item> ItemHandle for Entity<T> {
                                     },
                                 );
                             }
-                            pane.update(cx, |pane, cx| pane.handle_item_edit(item.item_id(), cx));
+                            // The agent's edits don't make its preview tab permanent, only the
+                            // user's do. Those stop the following.
+                            if workspace.leader_for_pane(&pane) != Some(CollaboratorId::Agent) {
+                                pane.update(cx, |pane, cx| {
+                                    pane.handle_item_edit(item.item_id(), cx)
+                                });
+                            }
                         }
                     });
                 },

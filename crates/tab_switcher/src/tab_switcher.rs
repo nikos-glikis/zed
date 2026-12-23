@@ -8,8 +8,8 @@ use editor::items::{
 use fuzzy_nucleo::StringMatchCandidate;
 use gpui::{
     Action, AnyElement, App, Context, DismissEvent, Entity, EntityId, EventEmitter, FocusHandle,
-    Focusable, Modifiers, ModifiersChangedEvent, MouseButton, MouseUpEvent, ParentElement, Point,
-    Render, Styled, Task, TaskExt, WeakEntity, Window, actions, rems,
+    Focusable, Modifiers, ModifiersChangedEvent, MouseButton, MouseUpEvent, ParentElement, Pixels,
+    Point, Render, Styled, Task, TaskExt, WeakEntity, Window, actions, rems,
 };
 use picker::{Picker, PickerDelegate};
 use project::Project;
@@ -68,9 +68,14 @@ actions!(
 pub struct TabSwitcher {
     picker: Entity<Picker<TabSwitcherDelegate>>,
     init_modifiers: Option<Modifiers>,
+    top_right: Option<Point<Pixels>>,
 }
 
-impl ModalView for TabSwitcher {}
+impl ModalView for TabSwitcher {
+    fn top_right(&self) -> Option<Point<Pixels>> {
+        self.top_right
+    }
+}
 
 pub fn init(cx: &mut App) {
     cx.observe_new(TabSwitcher::register).detach();
@@ -147,6 +152,10 @@ impl TabSwitcher {
             })
         }
 
+        let top_right = weak_pane
+            .update(cx, |pane, _| pane.take_tab_list_top_right())
+            .ok()
+            .flatten();
         let weak_workspace = workspace.weak_handle();
 
         let project = workspace.project().clone();
@@ -168,7 +177,7 @@ impl TabSwitcher {
                 cx,
                 original_items,
             );
-            TabSwitcher::new(delegate, window, is_global, cx)
+            TabSwitcher::new(delegate, window, is_global, top_right, cx)
         });
     }
 
@@ -176,6 +185,7 @@ impl TabSwitcher {
         delegate: TabSwitcherDelegate,
         window: &mut Window,
         is_global: bool,
+        top_right: Option<Point<Pixels>>,
         cx: &mut Context<Self>,
     ) -> Self {
         let init_modifiers = if is_global {
@@ -193,6 +203,7 @@ impl TabSwitcher {
                 .initial_width(rems(PANEL_WIDTH_REMS))
             }),
             init_modifiers,
+            top_right,
         }
     }
 

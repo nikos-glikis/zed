@@ -8092,10 +8092,28 @@ impl Workspace {
             }
         }
 
+        // The agent goes through many files. They take turns in the pane's preview tab, instead of
+        // each leaving a tab behind.
+        let mut replaced_item_id = None;
         pane.update(cx, |pane, cx| {
             let focus_active_item = pane.has_focus(window, cx) || transfer_focus;
             if let Some(index) = pane.index_for_item(item.as_ref()) {
                 pane.activate_item(index, false, false, window, cx);
+            } else if leader_id == CollaboratorId::Agent {
+                let mut index = None;
+                if let Some(preview) = pane.preview_item()
+                    && !preview.is_dirty(cx)
+                {
+                    replaced_item_id = Some(preview.item_id());
+                    index = pane.index_for_item(preview.as_ref());
+                }
+                pane.set_preview_item_id(Some(item.item_id()), cx);
+                pane.add_item(item.boxed_clone(), false, false, index, window, cx);
+                // Removed last: removing the active tab of a focused pane activates another one,
+                // which counts as the user's own move and stops the following.
+                if let Some(replaced_item_id) = replaced_item_id {
+                    pane.remove_item(replaced_item_id, false, false, window, cx);
+                }
             } else {
                 pane.add_item(item.boxed_clone(), false, false, None, window, cx)
             }
@@ -8104,6 +8122,13 @@ impl Workspace {
                 pane.focus_active_item(window, cx)
             }
         });
+        if let Some(replaced_item_id) = replaced_item_id
+            && let Some(state) = self.follower_states.get_mut(&leader_id)
+        {
+            state
+                .items_by_leader_view_id
+                .retain(|_, item| item.view.item_id() != replaced_item_id);
+        }
 
         Some(item)
     }

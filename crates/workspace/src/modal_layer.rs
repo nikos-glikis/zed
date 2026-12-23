@@ -1,6 +1,6 @@
 use gpui::{
-    AnyView, App, DismissEvent, Entity, EventEmitter, FocusHandle, Global, ManagedView,
-    MouseButton, Subscription, WeakFocusHandle,
+    Anchor, AnyView, App, DismissEvent, Entity, EventEmitter, FocusHandle, Global, ManagedView,
+    MouseButton, Pixels, Point, Subscription, WeakFocusHandle, anchored,
 };
 use ui::prelude::*;
 
@@ -58,6 +58,12 @@ pub trait ModalView: ManagedView {
     fn fade_out_background(&self) -> bool {
         false
     }
+
+    /// Where to put the modal's top right corner, for one that opens from a button.
+    /// Otherwise it is centered.
+    fn top_right(&self) -> Option<Point<Pixels>> {
+        None
+    }
 }
 
 trait ModalViewHandle {
@@ -66,6 +72,7 @@ trait ModalViewHandle {
     fn focus_handle(&self, cx: &App) -> FocusHandle;
     fn subscribe_dismiss(&self, window: &mut Window, cx: &mut Context<ModalLayer>) -> Subscription;
     fn fade_out_background(&self, cx: &mut App) -> bool;
+    fn top_right(&self, cx: &App) -> Option<Point<Pixels>>;
 }
 
 impl<V: ModalView> ModalViewHandle for Entity<V> {
@@ -89,6 +96,10 @@ impl<V: ModalView> ModalViewHandle for Entity<V> {
 
     fn fade_out_background(&self, cx: &mut App) -> bool {
         self.read(cx).fade_out_background()
+    }
+
+    fn top_right(&self, cx: &App) -> Option<Point<Pixels>> {
+        self.read(cx).top_right()
     }
 }
 
@@ -282,6 +293,28 @@ impl Render for ModalLayer {
             return div().into_any_element();
         };
 
+        let modal = h_flex()
+            .occlude()
+            .child(active_modal.modal.view())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            });
+        let container = v_flex().track_focus(&active_modal.focus_handle);
+        let modal = match active_modal.modal.top_right(cx) {
+            Some(position) => anchored()
+                .position(position)
+                .anchor(Anchor::TopRight)
+                .snap_to_window_with_margin(px(8.))
+                .child(container.child(modal))
+                .into_any_element(),
+            None => container
+                .h(px(0.0))
+                .top_20()
+                .items_center()
+                .child(modal)
+                .into_any_element(),
+        };
+
         div()
             .absolute()
             .size_full()
@@ -298,21 +331,7 @@ impl Render for ModalLayer {
                     this.hide_modal(window, cx);
                 }),
             )
-            .child(
-                v_flex()
-                    .h(px(0.0))
-                    .top_20()
-                    .items_center()
-                    .track_focus(&active_modal.focus_handle)
-                    .child(
-                        h_flex()
-                            .occlude()
-                            .child(active_modal.modal.view())
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            }),
-                    ),
-            )
+            .child(modal)
             .into_any_element()
     }
 }

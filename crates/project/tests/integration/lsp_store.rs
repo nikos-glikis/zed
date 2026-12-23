@@ -1248,3 +1248,159 @@ fn worktree_entries(project: &Entity<Project>, cx: &TestAppContext) -> Vec<Strin
             .collect()
     })
 }
+
+async fn open_outside_file(
+    project: &Entity<Project>,
+    path: &str,
+    cx: &mut TestAppContext,
+) -> (Entity<Buffer>, project::lsp_store::OpenLspBufferHandle) {
+    let buffer = project
+        .update(cx, |project, cx| project.open_local_buffer(path, cx))
+        .await
+        .unwrap();
+    let handle = project.update(cx, |project, cx| {
+        project.register_buffer_with_language_servers(&buffer, cx)
+    });
+    cx.run_until_parked();
+    (buffer, handle)
+}
+
+#[gpui::test]
+async fn test_files_outside_the_project_share_language_servers(cx: &mut TestAppContext) {
+    init_test(cx);
+    cx.executor().allow_parking();
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/outside"),
+        json!({
+            "repo": { ".git": {}, "a": { "one.rs": "" }, "b": { "two.rs": "" } },
+            "other-repo": { ".git": {}, "three.rs": "" },
+            "loose": { "four.rs": "", "deep": { "five.rs": "" } },
+        }),
+    )
+    .await;
+    let project = Project::test(fs, [], cx).await;
+    let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+    language_registry.add(rust_lang());
+    let mut fake_servers = language_registry.register_fake_lsp("Rust", FakeLspAdapter::default());
+
+    let mut opened = Vec::new();
+    for path in [
+        path!("/outside/repo/a/one.rs"),
+        path!("/outside/repo/b/two.rs"),
+        path!("/outside/other-repo/three.rs"),
+        path!("/outside/loose/four.rs"),
+        path!("/outside/loose/deep/five.rs"),
+    ] {
+        opened.push(open_outside_file(&project, path, cx).await);
+    }
+
+    let lsp_store = project.read_with(cx, |project, _| project.lsp_store());
+    let servers_of = |buffer: &Entity<Buffer>, cx: &mut TestAppContext| {
+        let buffer_id = buffer.read_with(cx, |buffer, _| buffer.remote_id());
+        lsp_store.read_with(cx, |store, _| {
+            store
+                .language_server_ids_for_opened_buffer(buffer_id)
+                .cloned()
+                .unwrap_or_default()
+        })
+    };
+    let servers = opened
+        .iter()
+        .map(|(buffer, _)| servers_of(buffer, cx))
+        .collect::<Vec<_>>();
+    assert!(servers.iter().all(|servers| servers.len() == 1));
+    assert_eq!(servers[0], servers[1], "one server for a repository");
+    assert_ne!(servers[0], servers[2], "repositories don't share");
+    assert_eq!(
+        servers[3], servers[4],
+        "one server for files in no repository"
+    );
+    lsp_store.read_with(cx, |store, _| {
+        assert_eq!(store.language_server_statuses().count(), 3);
+    });
+    let repo_server = fake_servers.next().await.unwrap();
+    assert_eq!(
+        repo_server
+            .server
+            .workspace_folders()
+            .into_iter()
+            .collect::<Vec<_>>(),
+        [Uri::from_file_path(path!("/outside/repo")).unwrap()],
+        "the server gets the whole repository"
+    );
+
+    // Restarting from one file reconnects the others.
+    let one = opened[0].0.clone();
+    project.update(cx, |project, cx| {
+        project.restart_language_servers_for_buffers(vec![one], HashSet::default(), cx)
+    });
+    cx.run_until_parked();
+    let restarted = servers_of(&opened[0].0, cx);
+    assert_eq!(restarted.len(), 1);
+    assert_ne!(restarted, servers[0]);
+    assert_eq!(servers_of(&opened[1].0, cx), restarted);
+    lsp_store.read_with(cx, |store, _| {
+        assert_eq!(store.language_server_statuses().count(), 3);
+    });
+
+    // Closing the file that started the server leaves it to the others.
+    let first_worktree_id = opened[0]
+        .0
+        .read_with(cx, |buffer, cx| buffer.file().unwrap().worktree_id(cx));
+    drop(opened.remove(0));
+    project.update(cx, |project, cx| {
+        project.remove_worktree(first_worktree_id, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(servers_of(&opened[0].0, cx), restarted);
+    lsp_store.read_with(cx, |store, _| {
+        assert_eq!(store.language_server_statuses().count(), 3);
+    });
+}
+
+#[gpui::test]
+async fn test_untrusted_repository_is_not_given_to_a_language_server(cx: &mut TestAppContext) {
+    init_test(cx);
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        project::trusted_worktrees::init(
+            [(None, HashSet::from_iter([path!("/trusted").into()]))]
+                .into_iter()
+                .collect(),
+            cx,
+        )
+    });
+
+    let fs = FakeFs::new(cx.executor());
+    for root in [path!("/trusted"), path!("/untrusted")] {
+        fs.insert_tree(root, json!({ "repo": { ".git": {}, "one.rs": "" } }))
+            .await;
+    }
+    let project = Project::test_with_worktree_trust(fs, [], cx).await;
+    cx.run_until_parked();
+    let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+    language_registry.add(rust_lang());
+    let mut fake_servers = language_registry.register_fake_lsp("Rust", FakeLspAdapter::default());
+
+    for (path, folders) in [
+        (
+            path!("/trusted/repo/one.rs"),
+            vec![Uri::from_file_path(path!("/trusted/repo")).unwrap()],
+        ),
+        (path!("/untrusted/repo/one.rs"), vec![]),
+    ] {
+        let _opened = open_outside_file(&project, path, cx).await;
+        let server = fake_servers.next().await.unwrap();
+        assert_eq!(
+            server
+                .server
+                .workspace_folders()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            folders,
+            "{path}"
+        );
+    }
+}

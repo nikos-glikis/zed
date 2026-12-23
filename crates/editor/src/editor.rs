@@ -1045,6 +1045,7 @@ pub struct Editor {
     delegate_expand_excerpts: bool,
     delegate_open_excerpts: bool,
     enable_lsp_data: bool,
+    register_buffers_once_drawn: bool,
     needs_initial_data_update: bool,
     enable_runnables: bool,
     enable_code_lens: bool,
@@ -1939,6 +1940,7 @@ impl Editor {
         clone.read_only = self.read_only;
         clone.enable_mouse_wheel_zoom = self.enable_mouse_wheel_zoom;
         clone.enable_lsp_data = self.enable_lsp_data;
+        clone.register_buffers_once_drawn = self.register_buffers_once_drawn;
         clone.needs_initial_data_update = self.enable_lsp_data;
         clone.enable_runnables = self.enable_runnables;
         clone.enable_code_lens = self.enable_code_lens;
@@ -1955,7 +1957,24 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Editor::new_internal(mode, buffer, project, None, window, cx)
+        let mut editor = Editor::new_internal(mode, buffer, project, None, window, cx);
+        editor.register_buffers_once_drawn = false;
+        if let Some(buffer) = editor.buffer.read(cx).as_singleton() {
+            editor.register_buffer(buffer.read(cx).remote_id(), cx);
+        }
+        editor
+    }
+
+    /// An editor for a tab restored at start. Its language servers start when it's first shown,
+    /// so that many restored tabs don't start all of theirs together.
+    pub(crate) fn for_restored_buffer(
+        buffer: Entity<Buffer>,
+        project: Entity<Project>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let buffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx));
+        Editor::new_internal(EditorMode::full(), buffer, Some(project), None, window, cx)
     }
 
     pub fn refresh_sticky_headers(
@@ -2442,6 +2461,7 @@ impl Editor {
             delegate_expand_excerpts: false,
             delegate_open_excerpts: false,
             enable_lsp_data: full_mode,
+            register_buffers_once_drawn: true,
             needs_initial_data_update: full_mode,
             enable_runnables: full_mode,
             enable_code_lens: full_mode,
@@ -2770,9 +2790,6 @@ impl Editor {
                 editor.code_lens = Some(CodeLensState::default());
             }
 
-            if let Some(buffer) = multi_buffer.read(cx).as_singleton() {
-                editor.register_buffer(buffer.read(cx).remote_id(), cx);
-            }
             editor.report_editor_event(ReportEditorEvent::EditorOpened, None, cx);
         }
 
@@ -11640,7 +11657,9 @@ impl Editor {
     }
 
     fn register_buffer(&mut self, buffer_id: BufferId, cx: &mut Context<Self>) {
-        if !self.lsp_data_enabled() {
+        if !self.lsp_data_enabled()
+            || (self.register_buffers_once_drawn && self.visible_line_count().is_none())
+        {
             return;
         }
 

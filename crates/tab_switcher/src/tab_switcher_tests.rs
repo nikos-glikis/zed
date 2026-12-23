@@ -747,3 +747,53 @@ async fn test_show_file_preview_false(cx: &mut gpui::TestAppContext) {
     });
     assert_tab_switcher_is_closed(workspace, cx);
 }
+
+#[gpui::test]
+async fn test_tab_count_lists_the_tabs(cx: &mut gpui::TestAppContext) {
+    let app_state = init_test(cx);
+    let names = (0..12)
+        .map(|n| format!("some_file_{n}.txt"))
+        .collect::<Vec<_>>();
+    let files = names
+        .iter()
+        .map(|name| (name.clone(), json!("")))
+        .collect::<serde_json::Map<_, _>>();
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(path!("/root"), files.into())
+        .await;
+    let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+    cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(600.)));
+
+    open_buffer(&names[0], &workspace, cx).await;
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("TAB-COUNT").is_none(), "one tab fits");
+
+    for name in &names[1..] {
+        open_buffer(name, &workspace, cx).await;
+    }
+    cx.run_until_parked();
+    let count = cx.debug_bounds("TAB-COUNT").expect("the tabs don't fit");
+    cx.simulate_click(count.center(), Modifiers::none());
+    cx.run_until_parked();
+    get_active_tab_switcher(&workspace, cx).update(cx, |tab_switcher, _| {
+        assert_eq!(tab_switcher.delegate.matches.len(), names.len());
+    });
+    let first_row = cx.debug_bounds("tab-switcher-first-item").unwrap();
+    assert!(first_row.top() > count.bottom(), "the list is below");
+    assert!(first_row.right() < count.right() && first_row.right() > count.right() - gpui::px(80.));
+
+    cx.dispatch_action(menu::Cancel);
+    assert_tab_switcher_is_closed(workspace.clone(), cx);
+    cx.dispatch_action(ToggleAll);
+    cx.run_until_parked();
+    let centered_row = cx.debug_bounds("tab-switcher-first-item").unwrap();
+    assert!(
+        centered_row.right() < first_row.right(),
+        "opened without the button, the list is centered"
+    );
+}

@@ -622,6 +622,10 @@ impl Editor {
         let opened_first_time = self.scroll_manager.visible_line_count.is_none();
         self.scroll_manager.visible_line_count = Some(lines);
         if opened_first_time {
+            // An empty file has no visible text, but needs its language servers too.
+            if let Some(buffer) = self.buffer.read(cx).as_singleton() {
+                self.register_buffer(buffer.read(cx).remote_id(), cx);
+            }
             self.update_data_on_scroll(false, window, cx);
         }
     }

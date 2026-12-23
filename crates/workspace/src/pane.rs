@@ -19,11 +19,11 @@ use collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use futures::{StreamExt, stream::FuturesUnordered};
 use git::{CopyFilePermalink, OpenFilePermalink};
 use gpui::{
-    Action, Anchor, AnyElement, App, AsyncWindowContext, ClickEvent, ClipboardItem, Context,
-    DragMoveEvent, Entity, EntityId, EventEmitter, ExternalPaths, FocusHandle, FocusOutEvent,
-    Focusable, KeyContext, MouseButton, NavigationDirection, Pixels, Point, PromptLevel, Render,
-    ScrollHandle, Subscription, Task, TaskExt, WeakEntity, WeakFocusHandle, Window, actions,
-    prelude::*,
+    Action, Anchor, AnyElement, App, AsyncWindowContext, Bounds, ClickEvent, ClipboardItem,
+    Context, DragMoveEvent, Entity, EntityId, EventEmitter, ExternalPaths, FocusHandle,
+    FocusOutEvent, Focusable, KeyContext, MouseButton, NavigationDirection, Pixels, Point,
+    PromptLevel, Render, ScrollHandle, Subscription, Task, TaskExt, WeakEntity, WeakFocusHandle,
+    Window, actions, prelude::*,
 };
 use itertools::Itertools;
 use language::{Capability, DiagnosticSeverity};
@@ -34,6 +34,7 @@ use serde::Deserialize;
 use settings::{Settings, SettingsStore};
 use std::{
     any::Any,
+    cell::Cell,
     cmp, fmt, mem,
     num::NonZeroUsize,
     path::PathBuf,
@@ -434,6 +435,8 @@ pub struct Pane {
     use_max_tabs: bool,
     _subscriptions: Vec<Subscription>,
     tab_bar_scroll_handle: ScrollHandle,
+    /// Set by a click on the number of tabs: the list of them opens below it.
+    tab_list_top_right: Option<Point<Pixels>>,
     /// This is set to true if a user scroll has occurred more recently than a system scroll
     /// We want to suppress certain system scrolls when the user has intentionally scrolled
     suppress_scroll: bool,
@@ -629,6 +632,7 @@ impl Pane {
             }))),
             toolbar: cx.new(|_| Toolbar::new()),
             tab_bar_scroll_handle: ScrollHandle::new(),
+            tab_list_top_right: None,
             suppress_scroll: false,
             drag_split_direction: None,
             workspace,
@@ -3700,12 +3704,9 @@ impl Pane {
                 cx,
             )
             .children(pinned_tabs.len().ne(&0).then(|| {
-                let max_scroll = self.tab_bar_scroll_handle.max_offset().x;
                 // We need to check both because offset returns delta values even when the scroll handle is not scrollable
                 let is_scrolled = self.tab_bar_scroll_handle.offset().x < px(0.);
-                // Avoid flickering when max_offset is very small (< 2px).
-                // The border adds 1-2px which can push max_offset back to 0, creating a loop.
-                let is_scrollable = max_scroll > px(2.0);
+                let is_scrollable = self.tabs_overflow();
                 let has_active_unpinned_tab = self.active_item_index >= self.pinned_tab_count;
                 h_flex()
                     .children(pinned_tabs)
@@ -3778,11 +3779,65 @@ impl Pane {
             .child(self.render_tab_bar_drop_target(tab_count, cx))
     }
 
+    /// Whether some tabs are scrolled out of view.
+    ///
+    /// Differences under 2px are ignored: a tab's border adds 1-2px, which would make this
+    /// flicker.
+    fn tabs_overflow(&self) -> bool {
+        self.tab_bar_scroll_handle.max_offset().x > px(2.0)
+    }
+
+    pub fn take_tab_list_top_right(&mut self) -> Option<Point<Pixels>> {
+        self.tab_list_top_right.take()
+    }
+
+    /// The number of tabs, shown when they don't all fit. Opens a searchable list of them.
+    fn render_tab_count(&self, cx: &mut Context<Pane>) -> Option<AnyElement> {
+        if !self.tabs_overflow() {
+            return None;
+        }
+        let button_bounds = Rc::new(Cell::new(None::<Bounds<Pixels>>));
+        Some(
+            div()
+                .debug_selector(|| "TAB-COUNT".into())
+                .on_children_prepainted({
+                    let button_bounds = button_bounds.clone();
+                    move |bounds, _, _| button_bounds.set(bounds.first().copied())
+                })
+                .child(
+                    Button::new("tab_count", self.items.len().to_string())
+                        .label_size(LabelSize::Small)
+                        .color(Color::Muted)
+                        .end_icon(
+                            Icon::new(IconName::ChevronDown)
+                                .size(IconSize::XSmall)
+                                .color(Color::Muted),
+                        )
+                        .tooltip(Tooltip::text("List All Tabs"))
+                        .on_click(cx.listener(move |pane, _, window, cx| {
+                            pane.tab_list_top_right = button_bounds
+                                .get()
+                                .map(|bounds| bounds.bottom_right() + gpui::point(px(0.), px(6.)));
+                            // The tab switcher depends on this crate, so its action is built by name.
+                            if let Some(action) =
+                                cx.build_action("tab_switcher::ToggleAll", None).log_err()
+                            {
+                                pane.focus_active_item(window, cx);
+                                window.dispatch_action(action, cx);
+                            }
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_tab_bar_drop_target(
         &self,
         tab_count: usize,
         cx: &mut Context<Pane>,
     ) -> impl IntoElement {
+        let pane = cx.entity().downgrade();
+        let tabs_overflowed = self.tabs_overflow();
         div()
             .id("tab_bar_drop_target")
             .min_w_6()
@@ -3791,6 +3846,24 @@ impl Pane {
             // HACK: This empty child is currently necessary to force the drop target to appear
             // despite us setting a min width above.
             .child("")
+            // Whether the tabs fit is only known after layout, so draw again when it changed.
+            .child(
+                gpui::canvas(
+                    move |_, _, cx| {
+                        cx.defer(move |cx| {
+                            pane.update(cx, |pane, cx| {
+                                if pane.tabs_overflow() != tabs_overflowed {
+                                    cx.notify();
+                                }
+                            })
+                            .ok();
+                        });
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_0(),
+            )
             .drag_over::<DraggedTab>(|bar, _, _, cx| {
                 bar.bg(cx.theme().colors().drop_target_background)
             })
@@ -4430,8 +4503,9 @@ fn default_render_tab_bar_buttons(
     window: &mut Window,
     cx: &mut Context<Pane>,
 ) -> (Option<AnyElement>, Option<AnyElement>) {
+    let tab_count = pane.render_tab_count(cx);
     if !pane.has_focus(window, cx) && !pane.context_menu_focused(window, cx) {
-        return (None, None);
+        return (None, tab_count);
     }
     let (can_clone, can_split_move) = match pane.active_item() {
         Some(active_item) if active_item.can_split(cx) => (true, false),
@@ -4443,6 +4517,7 @@ fn default_render_tab_bar_buttons(
     let right_children = h_flex()
         // Instead we need to replicate the spacing from the [TabBar]'s `end_slot` here.
         .gap(DynamicSpacing::Base04.rems(cx))
+        .children(tab_count)
         .child(
             PopoverMenu::new("pane-tab-bar-popover-menu")
                 .trigger_with_tooltip(

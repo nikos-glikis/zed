@@ -161,6 +161,11 @@ Built on branch `session-bar` (based on `v1.32.0`).
   - `MultiWorkspace::open_project` replaces the active session's folders, using `Workspace::replace_folders`, instead of switching to another workspace.
   - Open (`ctrl-o`) and Open Recent go through it.
   - The title bar's project menu goes through it too, for local folders: `crates/recent_projects/src/recent_projects.rs`.
+- **Tabs and language servers (2026-12-23).** One space had 95 tabs, left by following an agent, and 21 Java servers (12 GB), one per outside file.
+  - Tab count: `Pane::render_tab_count`. Its click leaves the position in the pane for the tab switcher, which hands it to the modal layer (`ModalView::top_right`). Whether tabs overflow is known only after layout, so an empty canvas in the tab bar asks for another draw when it changed.
+  - Following: `Workspace::leader_updated` puts the agent's file in the preview tab. The agent's own edits don't make it permanent (`item.rs`).
+  - Outside files: each still has its own invisible worktree. `LocalWorktree::containing_repository` finds its repository, `server_of_another_outside_file` (`lsp_store.rs`) the server to share. `TrustedWorktreesStore::is_folder_trusted` decides if a server may start in the repository. A restart from one file reconnects the others.
+  - Restored tabs: `Editor::for_restored_buffer` registers with language servers at its first draw. `ensure_file_exists` (`items.rs`) leaves out missing files.
 - **Recent projects keep every folder (2026-12-23).** The list is read from the `workspaces` table, where a session's row only has its current folders.
   - `Workspace::remember_folders`, called before a workspace's folders change, keeps the old ones in a row of their own that belongs to no session (`WorkspaceDb::remember_folders`). Listing, removing and cleanup treat it like any other row.
   - Ordered by last use: showing a session, activating its window or changing its folders counts (`Workspace::mark_used`); the routine save of every open session does not.

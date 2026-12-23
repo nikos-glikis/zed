@@ -149,6 +149,7 @@ pub struct LocalWorktree {
     fs: Arc<dyn Fs>,
     fs_case_sensitive: bool,
     visible: bool,
+    containing_repository: Option<Arc<Path>>,
     next_entry_id: Arc<AtomicUsize>,
     settings: WorktreeSettings,
     share_private_files: bool,
@@ -534,6 +535,12 @@ impl Worktree {
         } else {
             None
         };
+        let containing_repository =
+            if !visible && metadata.as_ref().is_none_or(|metadata| !metadata.is_dir) {
+                find_containing_repository(&abs_path, fs.as_ref()).await
+            } else {
+                None
+            };
         Ok(cx.new(move |cx: &mut Context<Worktree>| {
             let mut snapshot = LocalSnapshot {
                 ignores_by_parent_abs_path: Default::default(),
@@ -621,6 +628,7 @@ impl Worktree {
                 fs,
                 fs_case_sensitive,
                 visible,
+                containing_repository,
                 settings,
                 scanning_enabled,
                 force_defer_watch: false,
@@ -1332,6 +1340,12 @@ impl Worktree {
 impl LocalWorktree {
     pub fn fs(&self) -> &Arc<dyn Fs> {
         &self.fs
+    }
+
+    /// The top folder of the git repository that has this file, for a file opened on its own from
+    /// outside the project's folders.
+    pub fn containing_repository(&self) -> Option<&Arc<Path>> {
+        self.containing_repository.as_ref()
     }
 
     pub fn is_path_private(&self, path: &RelPath) -> bool {
@@ -6560,6 +6574,19 @@ impl BackgroundScanner {
         }
         Ok(request)
     }
+}
+
+async fn find_containing_repository(file_abs_path: &Path, fs: &dyn Fs) -> Option<Arc<Path>> {
+    for ancestor in file_abs_path.ancestors().skip(1) {
+        // As in `discover_ancestor_git_repo`, a repository of the whole home folder doesn't count.
+        if ancestor == paths::home_dir() {
+            return None;
+        }
+        if matches!(fs.metadata(&ancestor.join(DOT_GIT)).await, Ok(Some(_))) {
+            return Some(ancestor.into());
+        }
+    }
+    None
 }
 
 async fn discover_ancestor_git_repo(

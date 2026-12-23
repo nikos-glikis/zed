@@ -402,6 +402,15 @@ pub struct LocalLspStore {
     _background_diagnostics_worker: Shared<Task<()>>,
 }
 
+/// For a file opened on its own from outside the project's folders: the git repository it is in, if any.
+fn outside_file_repository(worktree: &Entity<Worktree>, cx: &App) -> Option<Option<Arc<Path>>> {
+    let worktree = worktree.read(cx);
+    if worktree.is_visible() || !worktree.is_single_file() {
+        return None;
+    }
+    Some(worktree.as_local()?.containing_repository().cloned())
+}
+
 fn workspace_folder_uri(worktree: &Worktree, path: &RelPath) -> Option<Uri> {
     if !worktree.entry_for_path(path)?.is_dir() {
         return None;
@@ -456,6 +465,15 @@ impl LocalLspStore {
         if let Some(state) = self.language_server_ids.get_mut(&key) {
             state.project_roots.insert(disposition.path.path.clone());
             Some(state.id)
+        } else if let Some(id) = self.server_of_another_outside_file(worktree_handle, &key, cx) {
+            self.language_server_ids.insert(
+                key,
+                UnifiedLanguageServer {
+                    id,
+                    project_roots: HashSet::from_iter([disposition.path.path.clone()]),
+                },
+            );
+            Some(id)
         } else {
             if start_mode == LanguageServerStartMode::Automatic
                 && !self.can_start_language_server(&key.name)
@@ -489,6 +507,29 @@ impl LocalLspStore {
         }
     }
 
+    /// Files opened from outside the project's folders each have an invisible worktree of their own.
+    /// Those of one git repository share their language servers, and so do those outside of any.
+    fn server_of_another_outside_file(
+        &self,
+        worktree: &Entity<Worktree>,
+        key: &LanguageServerSeed,
+        cx: &App,
+    ) -> Option<LanguageServerId> {
+        let repository = outside_file_repository(worktree, cx)?;
+        let worktree_store = self.worktree_store.read(cx);
+        self.language_server_ids.iter().find_map(|(seed, state)| {
+            let same_server = seed.name == key.name
+                && seed.settings == key.settings
+                && seed.toolchain == key.toolchain
+                && self.language_servers.contains_key(&state.id);
+            if !same_server {
+                return None;
+            }
+            let other = worktree_store.worktree_for_id(seed.worktree_id, cx)?;
+            (outside_file_repository(&other, cx)? == repository).then_some(state.id)
+        })
+    }
+
     fn update_binary_status(&self, server_name: LanguageServerName, status: BinaryStatus) {
         self.languages.update_lsp_binary_status_for_entity(
             self.weak.entity_id(),
@@ -510,7 +551,28 @@ impl LocalLspStore {
         let worktree = worktree_handle.read(cx);
 
         let worktree_id = worktree.id();
-        let worktree_abs_path = worktree.abs_path();
+        // Files from the same repository share the server, so it gets the whole repository, unless
+        // the user hasn't trusted that folder.
+        let repository = worktree
+            .as_local()
+            .and_then(|worktree| worktree.containing_repository().cloned())
+            .filter(|repository| {
+                TrustedWorktrees::try_get_global(cx).is_none_or(|trusted_worktrees| {
+                    trusted_worktrees.read(cx).is_folder_trusted(
+                        &self.worktree_store,
+                        repository,
+                        cx,
+                    )
+                })
+            });
+        let delegate = match &repository {
+            Some(repository) => Arc::new(LocalLspAdapterDelegate {
+                root_path: repository.clone(),
+                ..delegate.as_ref().clone()
+            }),
+            None => delegate,
+        };
+        let worktree_abs_path = repository.clone().unwrap_or_else(|| worktree.abs_path());
         let toolchain = key.toolchain.clone();
         let override_options = settings.initialization_options.clone();
 
@@ -572,7 +634,12 @@ impl LocalLspStore {
             wait_until_worktree_trust,
             cx,
         );
-        let pending_workspace_folders = Arc::<Mutex<BTreeSet<Uri>>>::default();
+        let pending_workspace_folders = Arc::new(Mutex::new(
+            repository
+                .and_then(|repository| Uri::from_file_path(&repository).ok())
+                .into_iter()
+                .collect::<BTreeSet<_>>(),
+        ));
 
         let pending_server = cx.spawn({
             let adapter = adapter.clone();
@@ -13325,7 +13392,7 @@ impl LspStore {
 
     fn restart_local_language_servers_for_buffers(
         &mut self,
-        buffers: Vec<Entity<Buffer>>,
+        mut buffers: Vec<Entity<Buffer>>,
         only_restart_servers: HashSet<LanguageServerSelector>,
         start_mode: LanguageServerStartMode,
         cx: &mut Context<Self>,
@@ -13336,6 +13403,41 @@ impl LspStore {
         local
             .language_server_restart_tasks
             .retain(|task| !task.is_ready());
+
+        // Files from outside the project that share a restarted server need the new one too.
+        let Some(local) = self.as_local() else {
+            return;
+        };
+        let is_outside_file = |buffer: &Entity<Buffer>, cx: &App| {
+            File::from_dyn(buffer.read(cx).file())
+                .is_some_and(|file| outside_file_repository(&file.worktree, cx).is_some())
+        };
+        let shared_servers = buffers
+            .iter()
+            .filter(|buffer| is_outside_file(buffer, cx))
+            .filter_map(|buffer| {
+                local
+                    .buffers_opened_in_servers
+                    .get(&buffer.read(cx).remote_id())
+            })
+            .flatten()
+            .copied()
+            .collect::<HashSet<_>>();
+        let sharing_buffers = self
+            .buffer_store
+            .read(cx)
+            .buffers()
+            .filter(|buffer| {
+                !buffers.contains(buffer)
+                    && is_outside_file(buffer, cx)
+                    && local
+                        .buffers_opened_in_servers
+                        .get(&buffer.read(cx).remote_id())
+                        .is_some_and(|servers| !servers.is_disjoint(&shared_servers))
+            })
+            .collect::<Vec<_>>();
+        buffers.extend(sharing_buffers);
+
         let (_, stop_task) = if only_restart_servers.is_empty() {
             self.stop_local_language_servers_for_buffers(&buffers, HashSet::default(), cx)
         } else {
@@ -17018,9 +17120,11 @@ pub fn language_server_settings_for<'a>(
     ProjectSettings::get(Some(location), cx).lsp.get(language)
 }
 
+#[derive(Clone)]
 pub struct LocalLspAdapterDelegate {
     lsp_store: WeakEntity<LspStore>,
     worktree: worktree::Snapshot,
+    root_path: Arc<Path>,
     fs: Arc<dyn Fs>,
     http_client: Arc<dyn HttpClient>,
     background_executor: BackgroundExecutor,
@@ -17041,9 +17145,11 @@ impl LocalLspAdapterDelegate {
         let load_shell_env_task =
             environment.update(cx, |env, cx| env.worktree_environment(worktree.clone(), cx));
 
+        let worktree = worktree.read(cx).snapshot();
         Arc::new(Self {
             lsp_store,
-            worktree: worktree.read(cx).snapshot(),
+            root_path: worktree.abs_path().clone(),
+            worktree,
             fs,
             http_client,
             background_executor: cx.background_executor().clone(),
@@ -17092,7 +17198,7 @@ impl LspAdapterDelegate for LocalLspAdapterDelegate {
     }
 
     fn worktree_root_path(&self) -> &Path {
-        self.worktree.abs_path().as_ref()
+        &self.root_path
     }
 
     fn resolve_relative_path(&self, path: PathBuf) -> PathBuf {

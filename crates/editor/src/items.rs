@@ -816,24 +816,28 @@ impl Item for Editor {
             .gap_1()
             .when(!params.selected, |tab| tab.track_focus(&self.focus_handle))
             .when(params.truncate_title_middle, |this| {
-                this.w_full().min_w_0().overflow_hidden()
+                this.w_full().min_w_0().justify_between().overflow_hidden()
             })
             .child(
-                Label::new(if params.truncate_title_middle {
-                    self.title(cx).to_string()
-                } else {
-                    util::truncate_and_trailoff(
-                        &self.title(cx),
-                        params.max_title_len.unwrap_or(MAX_TAB_TITLE_LEN),
-                    )
-                })
-                .single_line()
-                .color(label_color)
-                .when(params.truncate_title_middle, |this| {
-                    this.truncate_middle().flex_1()
-                })
-                .when(params.preview, |this| this.italic())
-                .when(was_deleted, |this| this.strikethrough()),
+                div()
+                    .when(params.truncate_title_middle, |this| {
+                        this.flex_none().max_w_full()
+                    })
+                    .child(
+                        Label::new(if params.truncate_title_middle {
+                            self.title(cx).to_string()
+                        } else {
+                            util::truncate_and_trailoff(
+                                &self.title(cx),
+                                params.max_title_len.unwrap_or(MAX_TAB_TITLE_LEN),
+                            )
+                        })
+                        .single_line()
+                        .color(label_color)
+                        .when(params.truncate_title_middle, |this| this.truncate_middle())
+                        .when(params.preview, |this| this.italic())
+                        .when(was_deleted, |this| this.strikethrough()),
+                    ),
             )
             .when_some(description, |this, description| {
                 this.child(
@@ -841,7 +845,7 @@ impl Item for Editor {
                         .single_line()
                         .size(LabelSize::XSmall)
                         .when(params.truncate_title_middle, |this| {
-                            this.truncate_start().flex_shrink()
+                            this.truncate_middle().flex_shrink()
                         })
                         .color(Color::Muted),
                 )
@@ -1355,7 +1359,8 @@ impl SerializableItem for Editor {
 
                     cx.update(|window, cx| {
                         cx.new(|cx| {
-                            let mut editor = Editor::for_buffer(buffer, Some(project), window, cx);
+                            let mut editor =
+                                Editor::for_restored_buffer(buffer, project, window, cx);
 
                             editor.read_metadata_from_db(item_id, workspace_id, window, cx);
                             editor
@@ -1388,12 +1393,14 @@ impl SerializableItem for Editor {
                             buffer.update(cx, |buffer, cx| {
                                 restore_serialized_buffer_contents(buffer, contents, mtime, cx);
                             });
+                        } else {
+                            buffer.read_with(cx, |buffer, _| ensure_file_exists(buffer))?;
                         }
 
                         cx.update(|window, cx| {
                             cx.new(|cx| {
                                 let mut editor =
-                                    Editor::for_buffer(buffer, Some(project), window, cx);
+                                    Editor::for_restored_buffer(buffer, project, window, cx);
 
                                 editor.read_metadata_from_db(item_id, workspace_id, window, cx);
                                 editor
@@ -1418,12 +1425,14 @@ impl SerializableItem for Editor {
                                 buffer.update(cx, |buffer, cx| {
                                     restore_serialized_buffer_contents(buffer, contents, mtime, cx);
                                 });
+                            } else {
+                                buffer.read_with(cx, |buffer, _| ensure_file_exists(buffer))?;
                             }
 
                             cx.update(|window, cx| {
                                 cx.new(|cx| {
                                     let mut editor =
-                                        Editor::for_buffer(buffer, Some(project), window, cx);
+                                        Editor::for_restored_buffer(buffer, project, window, cx);
                                     editor.read_metadata_from_db(item_id, workspace_id, window, cx);
                                     editor
                                 })
@@ -1450,7 +1459,7 @@ impl SerializableItem for Editor {
 
                 cx.update(|window, cx| {
                     cx.new(|cx| {
-                        let mut editor = Editor::for_buffer(buffer, Some(project), window, cx);
+                        let mut editor = Editor::for_restored_buffer(buffer, project, window, cx);
 
                         editor.read_metadata_from_db(item_id, workspace_id, window, cx);
                         editor
@@ -2352,6 +2361,16 @@ fn path_for_file<'a>(
         }
         Some(path.display(file.path_style(cx)))
     }
+}
+
+/// Keeps the tab of a deleted file from coming back empty at every start.
+fn ensure_file_exists(buffer: &Buffer) -> Result<()> {
+    if let Some(file) = buffer.file()
+        && !file.disk_state().exists()
+    {
+        anyhow::bail!("not restoring the tab of a missing file: {:?}", file.path());
+    }
+    Ok(())
 }
 
 /// Restores serialized buffer contents by overwriting the buffer with saved text.
@@ -3314,6 +3333,244 @@ mod tests {
             pane_items_before, pane_items_after,
             "Editor::deserialize should not add items to panes as a side effect"
         );
+    }
+
+    async fn save_editor_of(
+        path: &str,
+        contents: Option<&str>,
+        item_id: ItemId,
+        workspace_id: WorkspaceId,
+        cx: &mut VisualTestContext,
+    ) {
+        let editor_db = cx.update(|_, cx| EditorDb::global(cx));
+        editor_db
+            .save_serialized_editor(
+                item_id,
+                workspace_id,
+                SerializedEditor {
+                    abs_path: Some(PathBuf::from(path)),
+                    contents: contents.map(ToString::to_string),
+                    language: None,
+                    mtime: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_restored_tab_of_a_missing_file(cx: &mut gpui::TestAppContext) {
+        init_test(cx, |_| {});
+        cx.update(|cx| cx.set_global(db::AppDatabase::test_new()));
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/root"), json!({})).await;
+        fs.insert_tree(path!("/outside"), json!({})).await;
+        let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let db = cx.update(|_, cx| workspace::WorkspaceDb::global(cx));
+        let workspace_id = db.next_id().await.unwrap();
+
+        for (item_id, path) in [(1, path!("/root/gone.rs")), (2, path!("/outside/gone.rs"))] {
+            save_editor_of(path, None, item_id, workspace_id, cx).await;
+            let restored = workspace.update_in(cx, |workspace, window, cx| {
+                Editor::deserialize(
+                    project.clone(),
+                    workspace.weak_handle(),
+                    workspace_id,
+                    item_id,
+                    window,
+                    cx,
+                )
+            });
+            assert!(restored.await.is_err(), "{path} came back");
+
+            save_editor_of(path, Some("unsaved"), item_id, workspace_id, cx).await;
+            let editor = deserialize_editor(
+                item_id,
+                workspace_id,
+                workspace.clone(),
+                project.clone(),
+                cx,
+            )
+            .await;
+            editor.read_with(cx, |editor, cx| {
+                assert_eq!(editor.text(cx), "unsaved");
+                assert!(editor.is_dirty(cx));
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn test_restored_tab_starts_language_servers_when_shown(cx: &mut gpui::TestAppContext) {
+        init_test(cx, |_| {});
+        cx.update(|cx| cx.set_global(db::AppDatabase::test_new()));
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/root"), json!({ "a.rs": "", "b.txt": "" }))
+            .await;
+        let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+        let languages = project.read_with(cx, |project, _| project.languages().clone());
+        languages.add(language::rust_lang());
+        let _servers = languages.register_fake_lsp("Rust", Default::default());
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let db = cx.update(|_, cx| workspace::WorkspaceDb::global(cx));
+        let workspace_id = db.next_id().await.unwrap();
+
+        let mut editors = Vec::new();
+        for (item_id, path) in [(1, path!("/root/a.rs")), (2, path!("/root/b.txt"))] {
+            save_editor_of(path, None, item_id, workspace_id, cx).await;
+            editors.push(
+                deserialize_editor(
+                    item_id,
+                    workspace_id,
+                    workspace.clone(),
+                    project.clone(),
+                    cx,
+                )
+                .await,
+            );
+        }
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        pane.update_in(cx, |pane, window, cx| {
+            for editor in editors {
+                pane.add_item(Box::new(editor), false, false, None, window, cx);
+            }
+            pane.activate_item(1, false, false, window, cx);
+        });
+        let server_count = |cx: &mut VisualTestContext| {
+            project.read_with(cx, |project, cx| {
+                project
+                    .lsp_store()
+                    .read(cx)
+                    .language_server_statuses()
+                    .count()
+            })
+        };
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(5));
+        cx.run_until_parked();
+        assert_eq!(server_count(cx), 0, "a.rs is in the background");
+
+        pane.update_in(cx, |pane, window, cx| {
+            pane.activate_item(0, false, false, window, cx)
+        });
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(5));
+        cx.run_until_parked();
+        assert_eq!(server_count(cx), 1, "a.rs is shown");
+    }
+
+    #[gpui::test]
+    async fn test_followed_agent_reuses_one_tab(cx: &mut gpui::TestAppContext) {
+        init_test(cx, |_| {});
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/root"),
+            json!({ "mine.txt": "", "1.txt": "one", "2.txt": "two", "3.txt": "three", "4.txt": "four" }),
+        )
+        .await;
+        let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_abs_path(
+                    PathBuf::from(path!("/root/mine.txt")),
+                    OpenOptions::default(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+
+        let mut buffers = Vec::new();
+        for path in ["1.txt", "2.txt", "3.txt", "4.txt"] {
+            buffers.push(
+                project
+                    .update(cx, |project, cx| {
+                        project.open_local_buffer(Path::new(path!("/root")).join(path), cx)
+                    })
+                    .await
+                    .unwrap(),
+            );
+        }
+        let agent_goes_to = |buffer: &Entity<Buffer>, cx: &mut VisualTestContext| {
+            project.update(cx, |project, cx| {
+                project.set_agent_location(
+                    Some(project::AgentLocation {
+                        buffer: buffer.downgrade(),
+                        position: language::Anchor::min_for_buffer(buffer.read(cx).remote_id()),
+                    }),
+                    cx,
+                )
+            });
+            cx.run_until_parked();
+        };
+        let tabs = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, cx| {
+                workspace
+                    .active_pane()
+                    .read(cx)
+                    .items()
+                    .map(|item| item.tab_content_text(0, cx).to_string())
+                    .collect::<Vec<_>>()
+            })
+        };
+        let follow = |cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.start_following(CollaboratorId::Agent, window, cx);
+            });
+            cx.run_until_parked();
+        };
+
+        follow(cx);
+        agent_goes_to(&buffers[0], cx);
+        assert_eq!(tabs(cx), ["mine.txt", "1.txt"]);
+        // The agent's own edit doesn't keep the tab once saved.
+        buffers[0].update(cx, |buffer, cx| buffer.edit([(0..0, "agent ")], None, cx));
+        cx.run_until_parked();
+        project
+            .update(cx, |project, cx| {
+                project.save_buffer(buffers[0].clone(), cx)
+            })
+            .await
+            .unwrap();
+        agent_goes_to(&buffers[1], cx);
+        assert_eq!(tabs(cx), ["mine.txt", "2.txt"]);
+        // Going back to an earlier file shows it again.
+        agent_goes_to(&buffers[0], cx);
+        assert_eq!(tabs(cx), ["mine.txt", "1.txt"]);
+        agent_goes_to(&buffers[1], cx);
+
+        // An edit by the user does, also once saved.
+        let editor = workspace.read_with(cx, |workspace, cx| {
+            workspace.active_item_as::<Editor>(cx).unwrap()
+        });
+        editor.update_in(cx, |editor, window, cx| {
+            window.focus(&editor.focus_handle, cx);
+            editor.handle_input("mine ", window, cx)
+        });
+        cx.run_until_parked();
+        project
+            .update(cx, |project, cx| {
+                project.save_buffer(buffers[1].clone(), cx)
+            })
+            .await
+            .unwrap();
+        follow(cx);
+        agent_goes_to(&buffers[2], cx);
+        assert_eq!(tabs(cx), ["mine.txt", "2.txt", "3.txt"]);
+
+        // A tab with unsaved changes is never replaced.
+        buffers[2].update(cx, |buffer, cx| buffer.edit([(0..0, "unsaved ")], None, cx));
+        cx.run_until_parked();
+        agent_goes_to(&buffers[3], cx);
+        assert_eq!(tabs(cx), ["mine.txt", "2.txt", "3.txt", "4.txt"]);
     }
 
     #[gpui::test]
