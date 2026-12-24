@@ -545,6 +545,18 @@ impl AcpSession {
     }
 }
 
+/// Ends the terminals that a loaded history left open, in the session and its subagents.
+/// Sessions with their own completion marker ended theirs then, and may have current ones.
+fn end_replayed_terminals(thread: &Entity<AcpThread>, replay: &SessionReplay, cx: &mut App) {
+    if !replay.completed.contains(thread.read(cx).session_id()) {
+        thread.update(cx, |thread, cx| thread.end_replayed_terminals(cx));
+    }
+    let subagents = thread.read(cx).subagents().cloned().collect::<Vec<_>>();
+    for subagent in subagents {
+        end_replayed_terminals(&subagent, replay, cx);
+    }
+}
+
 /// Builds a v2 terminal-notification handler without selecting it for application connections.
 /// Other session updates remain unclaimed so later inbound handlers can process them.
 pub fn v2_terminal_client_builder(
@@ -982,11 +994,13 @@ fn apply_v2_session_notification(
             .filter(|session| session.thread.entity_id() == thread.entity_id())
             .context("Session was released or replaced before applying an update")?;
         if matches!(notification.update, InboundSessionUpdate::ReplayComplete) {
-            if let Some(replay) = &session.replay {
+            let completed_now = session.replay.as_ref().is_some_and(|replay| {
                 let mut replay = replay.borrow_mut();
-                if !replay.finished {
-                    replay.completed.insert(notification.session_id);
-                }
+                !replay.finished && replay.completed.insert(notification.session_id)
+            });
+            drop(sessions);
+            if completed_now {
+                thread.update(cx, |thread, cx| thread.end_replayed_terminals(cx))?;
             }
             return Ok(());
         }

@@ -114,6 +114,8 @@ Use a copy of your data for the first run of a new build: `zed --user-data-dir <
 - [ ] Space menu → New Center Terminal opens a full-size tab; New Agent Terminal opens in the panel.
 - [ ] Wide bottom dock (`ctrl-alt-shift-j`): the session's terminals move into it and back, and nothing restarts.
 - [ ] Tool call groups fold and unfold. "N commands running" shows for background commands.
+- [ ] A background command and a subagent together show "1 command, 1 subagent running". Clicking opens both cards, and the subagent leaves the count when it ends (2026-12-24).
+- [ ] Kill Zed while a background command runs, then start it again: the command doesn't show as running (2026-12-24).
 - [ ] Links in agent messages: a bare file name, `file:line`, a class or function name (with a language server running), a full path outside the project. A PDF or other binary opens in the system app.
 - [ ] Copy on select shows "Copied". Ctrl+scroll resizes only the area under the mouse.
 - [ ] Fork and rename a thread (`/fork`, `/rename`). The rename shows in `codex resume` / `claude --resume` too.

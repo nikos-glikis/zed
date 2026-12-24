@@ -23132,6 +23132,122 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_running_work_shows_commands_and_subagents(cx: &mut TestAppContext) {
+        use agent_client_protocol::v1::schema as acp_v1;
+
+        init_test(cx);
+        let connection = StubAgentConnection::new();
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+        let thread_view = active_thread(&conversation_view, cx);
+        let root = thread_view.read_with(cx, |view, _| view.thread.clone());
+        let root_session_id = root.read_with(cx, |thread, _| thread.session_id().clone());
+        let label = |cx: &mut VisualTestContext| {
+            thread_view.read_with(cx, |view, cx| view.running_work_label(cx))
+        };
+        let child = conversation_view.update(cx, |view, cx| {
+            create_test_acp_subagent(
+                root_session_id.clone(),
+                "child",
+                Rc::new(connection.clone()),
+                view.project.clone(),
+                cx,
+            )
+        });
+        root.update(cx, |root, cx| root.register_subagent(child.clone(), cx));
+        root.update(cx, |root, cx| {
+            root.upsert_session_message(
+                acp_v2::SessionMessage::new("launch")
+                    .sender_session_id(root_session_id.clone())
+                    .recipient_session_id(acp_v2::SessionId::new("child"))
+                    .content(vec!["Check the failure".into()]),
+                cx,
+            )
+        })
+        .expect("outgoing message");
+        cx.run_until_parked();
+        assert_eq!(label(cx), None, "a subagent without a state isn't running");
+        assert!(cx.debug_bounds("running-work").is_none());
+
+        let set_state = |state, cx: &mut VisualTestContext| {
+            child
+                .update(cx, |child, cx| child.update_session_state(state, cx))
+                .expect("reported state");
+            cx.run_until_parked();
+        };
+        set_state(
+            acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new()),
+            cx,
+        );
+        assert_eq!(label(cx).as_deref(), Some("1 subagent running"));
+        let button = cx
+            .debug_bounds("running-work")
+            .expect("the label appears when the subagent starts");
+        cx.simulate_click(button.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        thread_view.read_with(cx, |view, cx| {
+            assert!(
+                view.entry_view_state
+                    .read(cx)
+                    .is_session_message_card_expanded(&acp_v2::MessageId::new("launch")),
+                "clicking opens the subagent's card"
+            );
+        });
+
+        // A command left running shows next to the subagent, not instead of it.
+        root.update(cx, |root, cx| {
+            let terminal = cx.new(|cx| {
+                ::terminal::TerminalBuilder::new_display_only(
+                    Default::default(),
+                    ::terminal::terminal_settings::AlternateScroll::On,
+                    None,
+                    0,
+                    cx.background_executor(),
+                    PathStyle::local(),
+                )
+                .subscribe(cx)
+            });
+            root.on_terminal_provider_event(
+                acp_thread::TerminalProviderEvent::Created {
+                    terminal_id: acp_v1::TerminalId::new("server"),
+                    label: "npm start".into(),
+                    cwd: None,
+                    output_byte_limit: None,
+                    terminal,
+                },
+                cx,
+            );
+            root.handle_session_update(
+                acp_v1::SessionUpdate::ToolCall(
+                    acp_v1::ToolCall::new("run-server", "npm start")
+                        .status(acp_v1::ToolCallStatus::Completed)
+                        .content(vec![acp_v1::ToolCallContent::Terminal(
+                            acp_v1::Terminal::new("server"),
+                        )]),
+                ),
+                cx,
+            )
+        })
+        .expect("command");
+        cx.run_until_parked();
+        assert_eq!(label(cx).as_deref(), Some("1 command, 1 subagent running"));
+
+        set_state(
+            acp_v2::StateUpdate::Idle(
+                acp_v2::IdleStateUpdate::new().stop_reason(acp_v2::StopReason::EndTurn),
+            ),
+            cx,
+        );
+        assert_eq!(label(cx).as_deref(), Some("1 command running"));
+
+        root.update(cx, |root, cx| root.end_replayed_terminals(cx));
+        cx.run_until_parked();
+        assert_eq!(label(cx), None);
+        assert!(cx.debug_bounds("running-work").is_none());
+    }
+
+    #[gpui::test]
     async fn test_each_linked_message_to_an_acp_subagent_is_its_own_card(cx: &mut TestAppContext) {
         use subagent_card::{SubagentCardState, SubagentEntries, SubagentStatus};
 

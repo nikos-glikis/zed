@@ -6130,11 +6130,50 @@ impl ThreadView {
         commands
     }
 
-    /// Opens the cards of the background commands, which show their live
-    /// output, and scrolls to the first one.
-    fn show_background_commands(&mut self, cx: &mut Context<Self>) {
+    /// The subagents at work, each with the latest card that shows it.
+    fn running_subagents(&self, cx: &App) -> Vec<Option<(usize, SubagentCardId)>> {
+        let thread = self.thread.read(cx);
+        thread
+            .subagents()
+            .filter(|subagent| subagent.read(cx).foreground_activity().is_active())
+            .map(|subagent| {
+                let session_id = subagent.read(cx).session_id();
+                let mut entries = thread.entries().iter().enumerate().rev();
+                entries.find_map(|(index, entry)| {
+                    let card_id = match entry {
+                        AgentThreadEntry::ToolCall(call) => call
+                            .subagent_session_info
+                            .as_ref()
+                            .filter(|info| &info.session_id == session_id)
+                            .map(|_| SubagentCardId::ToolCall(call.id.clone())),
+                        AgentThreadEntry::SessionMessage(message) => {
+                            acp_subagent_card(thread, index, message, cx)
+                                .filter(|card| &card.subagent == subagent)
+                                .map(|card| card.id)
+                        }
+                        _ => None,
+                    };
+                    Some((index, card_id?))
+                })
+            })
+            .collect()
+    }
+
+    /// Opens the cards of the background commands and running subagents, which
+    /// show their live output, and scrolls to the first one.
+    fn show_running_work(&mut self, cx: &mut Context<Self>) {
         let commands = self.background_commands(cx);
-        let Some(first) = commands.first().map(|(index, _)| *index) else {
+        let subagents = self
+            .running_subagents(cx)
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        let Some(first) = commands
+            .iter()
+            .map(|(index, _)| *index)
+            .chain(subagents.iter().map(|(index, _)| *index))
+            .min()
+        else {
             return;
         };
         let thread = self.thread.read(cx);
@@ -6158,30 +6197,44 @@ impl ThreadView {
             self.expanded_tool_call_groups.insert(group_id);
             self.list_state.remeasure_items(range);
         }
+        for (_, card_id) in subagents {
+            if !self.is_subagent_card_expanded(&card_id, cx) {
+                self.toggle_subagent_card_expansion(&card_id, cx);
+            }
+        }
         self.scroll_to_entry(first, cx);
+    }
+
+    /// "1 command, 2 subagents running", or `None` when neither runs.
+    pub(crate) fn running_work_label(&self, cx: &App) -> Option<String> {
+        let parts = [
+            ("command", self.background_commands(cx).len()),
+            ("subagent", self.running_subagents(cx).len()),
+        ]
+        .into_iter()
+        .filter(|(_, count)| *count > 0)
+        .map(|(name, count)| format!("{count} {name}{}", if count == 1 { "" } else { "s" }))
+        .collect::<Vec<_>>();
+        (!parts.is_empty()).then(|| format!("{} running", parts.join(", ")))
     }
 
     fn render_activity_status_label(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let thread = self.thread.read(cx);
-        {
-            let count = self.background_commands(cx).len();
-            if count > 0 {
-                let label = if count == 1 {
-                    "1 command running".to_string()
-                } else {
-                    format!("{count} commands running")
-                };
-                return Some(
-                    Button::new("background-commands", label)
-                        .label_size(LabelSize::Small)
-                        .color(Color::Muted)
-                        .tooltip(Tooltip::text(
-                            "Commands the agent left running in the background. Click to see their output.",
-                        ))
-                        .on_click(cx.listener(|this, _, _, cx| this.show_background_commands(cx)))
-                        .into_any_element(),
-                );
-            }
+        if let Some(label) = self.running_work_label(cx) {
+            return Some(
+                div()
+                    .debug_selector(|| "running-work".into())
+                    .child(
+                        Button::new("running-work", label)
+                            .label_size(LabelSize::Small)
+                            .color(Color::Muted)
+                            .tooltip(Tooltip::text(
+                                "Commands left running in the background and subagents at work. Click to see their output.",
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| this.show_running_work(cx))),
+                    )
+                    .into_any_element(),
+            );
         }
         let (id, label, tooltip): (_, SharedString, _) = match thread.foreground_activity() {
             ForegroundActivity::Unconfirmed => (

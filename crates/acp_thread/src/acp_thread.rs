@@ -4319,6 +4319,16 @@ impl AcpThread {
         Ok(())
     }
 
+    /// Ends the terminals whose exit was never reported. Called once history is loaded: a
+    /// command that was interrupted, such as by a crash or reboot, has no exit in it.
+    pub fn end_replayed_terminals(&mut self, cx: &mut Context<Self>) {
+        for terminal in self.terminals.values() {
+            terminal.update(cx, |terminal, cx| {
+                terminal.finish_display(acp_v1::TerminalExitStatus::new(), cx)
+            });
+        }
+    }
+
     /// Discards child state and cancel grants after a failed resume.
     /// Titles and transcripts stay.
     pub fn invalidate_replayed_subagent_state(&mut self, cx: &mut Context<Self>) {

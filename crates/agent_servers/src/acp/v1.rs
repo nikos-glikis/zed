@@ -1177,6 +1177,11 @@ impl AcpConnection {
                             session.config_options = config_options;
                         }
                         if let Some(replay) = replay {
+                            if let Some(thread) = thread.upgrade() {
+                                cx.update(|cx| {
+                                    super::end_replayed_terminals(&thread, &replay.borrow(), cx)
+                                });
+                            }
                             replay.borrow_mut().finished = true;
                         }
                         connection_state.remove_pending_session(&session_id, thread.entity_id());
@@ -1640,7 +1645,9 @@ impl AgentConnection for AcpConnection {
         cx: &mut App,
     ) -> Task<Result<acp_v2::SessionId>> {
         if !self.supports_fork_session() {
-            return Task::ready(Err(anyhow!("Forking sessions is not supported by this agent.")));
+            return Task::ready(Err(anyhow!(
+                "Forking sessions is not supported by this agent."
+            )));
         }
         let directories = match self.session_directories_from_work_dirs(work_dirs) {
             Ok(directories) => directories,
@@ -1671,7 +1678,10 @@ impl AgentConnection for AcpConnection {
         session_id: &acp_v2::SessionId,
         _cx: &App,
     ) -> Option<Rc<dyn acp_thread::AgentSessionSetTitle>> {
-        self.agent_capabilities.session_capabilities.title.as_ref()?;
+        self.agent_capabilities
+            .session_capabilities
+            .title
+            .as_ref()?;
         Some(Rc::new(AcpSessionSetTitle {
             connection: self.connection.clone(),
             session_id: acp::SessionId::new(session_id.0.clone()),
@@ -7449,7 +7459,10 @@ mod tests {
             let erased = cx
                 .update(|cx| session_list.erase_session(&session_id, cx))
                 .await;
-            assert_eq!(erased.err().map(|error| error.to_string()).as_deref(), error);
+            assert_eq!(
+                erased.err().map(|error| error.to_string()).as_deref(),
+                error
+            );
         }
 
         assert_eq!(
@@ -9640,6 +9653,62 @@ exit 7
             vec!["user", "assistant", "compaction"],
             "replayed notifications should be applied to the thread"
         );
+    }
+
+    #[gpui::test(iterations = 10)]
+    async fn test_load_ends_commands_the_history_left_open(cx: &mut gpui::TestAppContext) {
+        let command = |id: &'static str| {
+            acp::SessionUpdate::ToolCall(
+                acp::ToolCall::new(id, "sleep 100")
+                    .content(vec![acp::ToolCallContent::Terminal(acp::Terminal::new(id))])
+                    .meta(acp::Meta::from_iter([(
+                        "terminal_info".to_string(),
+                        serde_json::json!({ "terminal_id": id }),
+                    )])),
+            )
+        };
+        let (connection, project, _, _, load_session_updates, _, _keep_agent_alive) =
+            connect_fake_agent_with_new_session_behavior(
+                None,
+                None,
+                None,
+                Some(SubagentLoadTestBehavior {
+                    after_load_response: vec![command("current")],
+                }),
+                cx,
+            )
+            .await;
+        *load_session_updates
+            .lock()
+            .expect("load_session_updates mutex poisoned") = vec![command("interrupted")];
+
+        let thread = cx
+            .update(|cx| {
+                connection.clone().load_session(
+                    acp_v2::SessionId::new("parent"),
+                    project.clone(),
+                    PathList::new(&[std::path::Path::new("/a")]),
+                    None,
+                    cx,
+                )
+            })
+            .await
+            .expect("load_session failed");
+        cx.run_until_parked();
+
+        thread.read_with(cx, |thread, cx| {
+            let ended = thread
+                .entries()
+                .iter()
+                .flat_map(|entry| entry.terminals())
+                .map(|terminal| terminal.read(cx).output().is_some())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                ended,
+                [true, false],
+                "the replayed command has ended, the one started after loading runs"
+            );
+        });
     }
 
     #[gpui::test(iterations = 10)]

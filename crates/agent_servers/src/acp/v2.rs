@@ -1146,6 +1146,7 @@ impl AcpV2Connection {
                     let thread = thread.upgrade().context("Session was released")?;
                     cx.update(|cx| {
                         if let Some(replay) = replay {
+                            super::end_replayed_terminals(&thread, &replay.borrow(), cx);
                             let mut replay = replay.borrow_mut();
                             // For older agents that omit a marker, the response still
                             // certifies their replay. Don't clear current child state that
@@ -1593,7 +1594,9 @@ impl AgentConnection for AcpV2Connection {
         cx: &mut App,
     ) -> Task<Result<acp::SessionId>> {
         if !self.supports_fork_session() {
-            return Task::ready(Err(anyhow!("Forking sessions is not supported by this agent.")));
+            return Task::ready(Err(anyhow!(
+                "Forking sessions is not supported by this agent."
+            )));
         }
         let context = match self.session_context(Vec::new(), work_dirs, |path| path.is_absolute()) {
             Ok(context) => context,
@@ -2931,6 +2934,55 @@ mod tests {
             }
             drop((parent, child, finished));
             cx.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    async fn v2_replay_ends_terminals_left_open(cx: &mut TestAppContext) {
+        // Older agents send no completion marker; the response ends their replay.
+        for sends_marker in [true, false] {
+            let harness = SessionHarness::new(session_capabilities(), vec![], vec![], cx).await;
+            let start = |id: &str| {
+                harness.send_update(
+                    "saved",
+                    acp::SessionUpdate::TerminalUpdate(
+                        acp::TerminalUpdate::new(id.to_string()).command("sleep 100"),
+                    ),
+                );
+            };
+            let loading = harness.reopen(true, cx);
+            let (_, responder) = bounded(harness.resume_requests.recv(), cx)
+                .await
+                .expect("resume");
+            start("interrupted");
+            if sends_marker {
+                harness.send_update(
+                    "saved",
+                    acp::SessionUpdate::ReplayComplete(acp::ReplayComplete::new()),
+                );
+                start("current");
+            }
+            harness.resume_state(acp::StateUpdate::Idle(acp::IdleStateUpdate::new()));
+            responder
+                .respond(acp::ResumeSessionResponse::new())
+                .expect("resumed");
+            let thread = bounded(loading, cx).await.expect("resumed session");
+            if !sends_marker {
+                start("current");
+            }
+            harness.drain_updates(cx).await;
+            for (id, ended) in [("interrupted", true), ("current", false)] {
+                thread.read_with(cx, |thread, cx| {
+                    let terminal = thread
+                        .terminal(acp::TerminalId::new(id))
+                        .expect("reported terminal");
+                    assert_eq!(
+                        terminal.read(cx).output().is_some(),
+                        ended,
+                        "{id}, marker: {sends_marker}"
+                    );
+                });
+            }
         }
     }
 
