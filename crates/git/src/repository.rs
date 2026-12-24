@@ -787,6 +787,15 @@ pub enum GitAccess {
     No,
 }
 
+/// The commits between the one recorded for a submodule and the one checked out,
+/// as subjects, newest first. Both are empty when git doesn't have the commits.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SubmoduleCommits {
+    pub added: Vec<SharedString>,
+    /// Commits the recorded one has and the checkout doesn't.
+    pub removed: Vec<SharedString>,
+}
+
 pub trait GitRepository: Send + Sync {
     /// Returns the contents of an entry in the repository's index, or None if there is no entry for the given path.
     ///
@@ -1072,6 +1081,13 @@ pub trait GitRepository: Send + Sync {
         diff: DiffStatType,
         path_prefixes: &[RepoPath],
     ) -> BoxFuture<'static, Result<crate::status::GitDiffStat>>;
+
+    /// How the checkouts of the submodules at `paths` differ from the commits
+    /// recorded for them in `HEAD`. Submodules on the recorded commit are left out.
+    fn submodule_commits(
+        &self,
+        paths: Vec<RepoPath>,
+    ) -> BoxFuture<'_, Result<HashMap<RepoPath, SubmoduleCommits>>>;
 
     /// Creates two detached commits capturing the current staged and unstaged
     /// state without moving any branch. Returns (staged_sha, unstaged_sha).
@@ -2618,6 +2634,35 @@ impl GitRepository for RealGitRepository {
             .boxed()
     }
 
+    fn submodule_commits(
+        &self,
+        paths: Vec<RepoPath>,
+    ) -> BoxFuture<'_, Result<HashMap<RepoPath, SubmoduleCommits>>> {
+        let git_binary = self.git_binary_in_worktree();
+        self.executor
+            .spawn(async move {
+                let mut args = [
+                    "diff",
+                    "--submodule=log",
+                    "--ignore-submodules=dirty",
+                    "--no-ext-diff",
+                    "--no-color",
+                    "HEAD",
+                    "--",
+                ]
+                .map(String::from)
+                .to_vec();
+                args.extend(
+                    paths
+                        .iter()
+                        .map(|path| format!(":(literal){}", path.as_unix_str())),
+                );
+                let output = git_binary?.run(&args).await?;
+                Ok(parse_submodule_commits(&output, &paths))
+            })
+            .boxed()
+    }
+
     fn stage_paths(
         &self,
         paths: Vec<RepoPath>,
@@ -3605,6 +3650,40 @@ async fn read_single_commit_response<R: smol::io::AsyncBufRead + Unpin>(
     let content_str = String::from_utf8_lossy(&content);
     parse_cat_file_commit(*sha, &content_str)
         .ok_or_else(|| anyhow!("failed to parse commit {}", sha))
+}
+
+/// Parses the output of `git diff --submodule=log`.
+fn parse_submodule_commits(
+    output: &str,
+    paths: &[RepoPath],
+) -> HashMap<RepoPath, SubmoduleCommits> {
+    let mut submodules = HashMap::default();
+    let mut current: Option<&mut SubmoduleCommits> = None;
+    for line in output.lines() {
+        if let Some(header) = line.strip_prefix("Submodule ") {
+            // Paths aren't quoted, so one with a space can start with another.
+            current = paths
+                .iter()
+                .filter(|path| {
+                    header
+                        .strip_prefix(path.as_unix_str())
+                        .is_some_and(|rest| rest.starts_with(' '))
+                })
+                .max_by_key(|path| path.as_unix_str().len())
+                .map(|path| submodules.entry(path.clone()).or_default());
+        } else if let Some(subject) = line.strip_prefix("  > ") {
+            if let Some(commits) = &mut current {
+                commits.added.push(subject.to_string().into());
+            }
+        } else if let Some(subject) = line.strip_prefix("  < ") {
+            if let Some(commits) = &mut current {
+                commits.removed.push(subject.to_string().into());
+            }
+        } else {
+            current = None;
+        }
+    }
+    submodules
 }
 
 fn parse_file_history_changed_files_output(
@@ -4784,6 +4863,83 @@ mod tests {
         );
         assert_eq!(file.new_content.as_deref(), Some(b"target".as_slice()));
         assert_eq!(file.status(), CommitFileStatus::Modified);
+    }
+
+    #[gpui::test]
+    async fn test_submodule_commits(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().expect("failed to create temporary repository");
+        git_init_repo(repo_dir.path());
+        let names = ["ahead", "ahead too", "behind", "missing", "dirty"];
+        for name in names {
+            let submodule = repo_dir.path().join(name);
+            fs::create_dir(&submodule).expect("failed to create submodule");
+            git_init_repo(&submodule);
+            for subject in ["one", "two", "three"] {
+                fs::write(submodule.join("file"), subject).expect("failed to write file");
+                git_command(&submodule, ["add", "file"]);
+                git_command(&submodule, ["commit", "-m", subject]);
+            }
+            git_command(repo_dir.path(), ["add", name]);
+        }
+        git_command(
+            repo_dir.path(),
+            [
+                "update-index",
+                "--cacheinfo",
+                crate::commit::GITLINK_MODE,
+                "1111111111111111111111111111111111111111",
+                "missing",
+            ],
+        );
+        git_command(repo_dir.path(), ["commit", "-m", "add submodules"]);
+
+        let commit = |name: &str, subject: &str| {
+            git_command(
+                &repo_dir.path().join(name),
+                ["commit", "--allow-empty", "-m", subject],
+            );
+        };
+        commit("ahead", "four");
+        commit("ahead", "> five");
+        git_command(
+            &repo_dir.path().join("ahead too"),
+            ["reset", "--hard", "HEAD~1"],
+        );
+        commit("ahead too", "other");
+        git_command(
+            &repo_dir.path().join("behind"),
+            ["checkout", "--detach", "HEAD~2"],
+        );
+        fs::write(repo_dir.path().join("dirty/file"), "changed").expect("failed to write file");
+
+        let repository = RealGitRepository::new(
+            &repo_dir.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .expect("failed to open repository");
+        let submodules = repository
+            .submodule_commits(names.map(|name| repo_path(name)).to_vec())
+            .await
+            .expect("failed to load submodule commits");
+
+        let commits = |added: &[&'static str], removed: &[&'static str]| SubmoduleCommits {
+            added: added.iter().map(|subject| (*subject).into()).collect(),
+            removed: removed.iter().map(|subject| (*subject).into()).collect(),
+        };
+        assert_eq!(
+            submodules,
+            HashMap::from_iter([
+                (repo_path("ahead"), commits(&["> five", "four"], &[])),
+                (repo_path("ahead too"), commits(&["other"], &["three"])),
+                (repo_path("behind"), commits(&[], &["three", "two"])),
+                (repo_path("missing"), commits(&[], &[])),
+            ])
+        );
     }
 
     #[gpui::test]

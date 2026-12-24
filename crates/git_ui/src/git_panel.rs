@@ -37,8 +37,8 @@ use git::commit::ParsedCommitMessage;
 use git::repository::{
     Branch, CommitData, CommitDetails, CommitOptions, CommitSummary, DiffType, FetchOptions,
     GitAccess, GitCommitTemplate, GitCommitter, InitialGraphCommitData, LogOrder, LogSource,
-    PushOptions, Remote, RemoteCommandOutput, ResetMode, Upstream, UpstreamTracking,
-    UpstreamTrackingStatus, get_git_committer,
+    PushOptions, Remote, RemoteCommandOutput, ResetMode, SubmoduleCommits, Upstream,
+    UpstreamTracking, UpstreamTrackingStatus, get_git_committer,
 };
 use git::stash::GitStash;
 use git::status::{DiffStat, StageStatus};
@@ -1296,7 +1296,107 @@ fn repository_display_name(
         .unwrap_or_else(|| repository.read(cx).display_name())
 }
 
+/// What decides the commits listed for the changed submodules: the repository
+/// and its commit, and the path and commit of each submodule.
+type SubmoduleCommitsKey = (
+    RepositoryId,
+    Option<SharedString>,
+    Vec<(RepoPath, Option<SharedString>)>,
+);
+
+/// What a changed submodule's row shows in place of the line counts, which are
+/// always one line for the recorded commit.
+#[derive(Clone, Debug, PartialEq)]
+struct SubmoduleSummary {
+    path: SharedString,
+    branch: Option<SharedString>,
+    commits: SubmoduleCommits,
+    changed_files: usize,
+}
+
+impl SubmoduleSummary {
+    fn counts(&self) -> Vec<(String, Color)> {
+        let count = |count: usize, noun: &str| {
+            format!("{count} {noun}{}", if count == 1 { "" } else { "s" })
+        };
+        let mut counts = Vec::new();
+        if !self.commits.added.is_empty() {
+            counts.push((count(self.commits.added.len(), "commit"), Color::Muted));
+        }
+        if !self.commits.removed.is_empty() {
+            counts.push((
+                format!("{} back", self.commits.removed.len()),
+                Color::Warning,
+            ));
+        }
+        if self.changed_files > 0 {
+            counts.push((count(self.changed_files, "file"), Color::Muted));
+        }
+        counts
+    }
+
+    fn branch_label(&self) -> Label {
+        match &self.branch {
+            Some(branch) => Label::new(branch.clone()).color(Color::Muted),
+            None => Label::new("no branch").color(Color::Warning),
+        }
+    }
+
+    fn render_tooltip(&self) -> AnyElement {
+        const MAX_COMMITS: usize = 10;
+        let commit_list = |title: &'static str, commits: &[SharedString], color: Color| {
+            (!commits.is_empty()).then(|| {
+                v_flex()
+                    .child(Label::new(title).size(LabelSize::Small).color(color))
+                    .children(commits.iter().take(MAX_COMMITS).map(|subject| {
+                        Label::new(subject.clone())
+                            .size(LabelSize::Small)
+                            .single_line()
+                            .truncate()
+                    }))
+                    .when(commits.len() > MAX_COMMITS, |this| {
+                        this.child(
+                            Label::new(format!("and {} more", commits.len() - MAX_COMMITS))
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        )
+                    })
+            })
+        };
+        v_flex()
+            .max_w(rems(32.))
+            .gap_1()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(Label::new(self.path.clone()))
+                    .child(self.branch_label()),
+            )
+            .children(commit_list(
+                "New commits",
+                &self.commits.added,
+                Color::Muted,
+            ))
+            .children(commit_list(
+                "Went back, without these commits",
+                &self.commits.removed,
+                Color::Warning,
+            ))
+            .when(self.changed_files > 0, |this| {
+                this.child(
+                    Label::new(format!("Files not committed: {}", self.changed_files))
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                )
+            })
+            .into_any_element()
+    }
+}
+
 pub struct GitPanel {
+    submodule_commits: HashMap<RepoPath, SubmoduleCommits>,
+    submodule_commits_key: Option<SubmoduleCommitsKey>,
+    submodule_commits_task: Task<()>,
     pub(crate) active_repository: Option<Entity<Repository>>,
     pub(crate) commit_editor: Entity<Editor>,
     commit_editor_layout: CommitEditorLayout,
@@ -1701,6 +1801,15 @@ impl GitPanel {
                     ) => {
                         this.default_branch_may_have_changed(window, cx);
                     }
+                    GitStoreEvent::RepositoryUpdated(
+                        _,
+                        RepositoryEvent::StatusesChanged | RepositoryEvent::HeadChanged,
+                        false,
+                    ) => {
+                        // It may be a submodule, whose row shows its state.
+                        this.load_submodule_commits(cx);
+                        cx.notify();
+                    }
                     GitStoreEvent::RepositoryUpdated(_, _, _) => {}
                     GitStoreEvent::JobsUpdated
                     | GitStoreEvent::ConflictsUpdated
@@ -1767,6 +1876,9 @@ impl GitPanel {
                 new_staged_count: 0,
                 changes_count: 0,
                 diff_stat_total: DiffStat::default(),
+                submodule_commits: HashMap::default(),
+                submodule_commits_key: None,
+                submodule_commits_task: Task::ready(()),
                 pending_commit: None,
                 pending_remote_operation: None,
                 amend_pending,
@@ -2970,6 +3082,90 @@ impl GitPanel {
             .values()
             .find(|repository| *repository.read(cx).work_directory_abs_path == *abs_path)
             .cloned()
+    }
+
+    fn submodule_summary(
+        &self,
+        entry: &GitStatusEntry,
+        submodule: &Repository,
+    ) -> SubmoduleSummary {
+        SubmoduleSummary {
+            path: entry.repo_path.as_unix_str().to_string().into(),
+            branch: submodule
+                .branch
+                .as_ref()
+                .map(|branch| branch.name().to_string().into()),
+            commits: self
+                .submodule_commits
+                .get(&entry.repo_path)
+                .cloned()
+                .unwrap_or_default(),
+            changed_files: submodule.status_summary().count,
+        }
+    }
+
+    /// Loads the commits behind each changed submodule, when any of them moved.
+    fn load_submodule_commits(&mut self, cx: &mut Context<Self>) {
+        let project = self.project.read(cx);
+        let key = self
+            .active_repository
+            .as_ref()
+            .filter(|_| project.is_local())
+            .map(|active_repository| {
+                let head = |repository: &Repository| {
+                    let commit = repository.head_commit.as_ref()?;
+                    Some(commit.sha.clone())
+                };
+                let active_repository = active_repository.read(cx);
+                let mut submodules = project
+                    .git_store()
+                    .read(cx)
+                    .repositories()
+                    .values()
+                    .filter_map(|repository| {
+                        let repository = repository.read(cx);
+                        let path = active_repository
+                            .abs_path_to_repo_path(&repository.work_directory_abs_path)?;
+                        active_repository.status_for_path(&path)?;
+                        Some((path, head(repository)))
+                    })
+                    .collect::<Vec<_>>();
+                submodules.sort();
+                (active_repository.id, head(active_repository), submodules)
+            });
+        if key == self.submodule_commits_key {
+            return;
+        }
+        let same_repository =
+            key.as_ref().map(|key| key.0) == self.submodule_commits_key.as_ref().map(|key| key.0);
+        if !same_repository {
+            self.submodule_commits.clear();
+        }
+        self.submodule_commits_key = key.clone();
+        self.submodule_commits_task = Task::ready(());
+
+        let Some((active_repository, (_, _, submodules))) = self.active_repository.clone().zip(key)
+        else {
+            return;
+        };
+        if submodules.is_empty() {
+            self.submodule_commits.clear();
+            return;
+        }
+        let paths = submodules.into_iter().map(|(path, _)| path).collect();
+        let commits =
+            active_repository.update(cx, |repository, _| repository.submodule_commits(paths));
+        self.submodule_commits_task = cx.spawn(async move |this, cx| {
+            let Ok(commits) = commits.await else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                // Without an answer the rows fall back to the line counts.
+                this.submodule_commits = commits.log_err().unwrap_or_default();
+                cx.notify();
+            })
+            .ok();
+        });
     }
 
     /// The closest repository whose folder contains the active one's.
@@ -6175,6 +6371,7 @@ impl GitPanel {
             self.reset_branch_state(window, cx);
         }
         self.sync_branch_list(window, cx);
+        self.load_submodule_commits(cx);
         self.entries.clear();
         self.change_entries.clear();
         self.change_entry_indices.clear();
@@ -9466,7 +9663,12 @@ impl GitPanel {
         let marked = self.row_is_marked(ix);
         let status_style = settings.status_style;
         let status = entry.status;
-        let is_submodule = self.submodule_repository(entry, cx).is_some();
+        let submodule = self.submodule_repository(entry, cx);
+        let is_submodule = submodule.is_some();
+        // The branch changes are counted from another commit than the summary.
+        let submodule_summary = submodule
+            .filter(|_| !self.is_branch_mode())
+            .map(|submodule| self.submodule_summary(entry, submodule.read(cx)));
         let file_icon = if settings.file_icons {
             FileIcons::get_icon(entry.repo_path.as_std_path(), cx)
         } else {
@@ -9622,8 +9824,24 @@ impl GitPanel {
                         status.is_deleted(),
                     ))
                 }
+            })
+            .when_some(submodule_summary.as_ref(), |this, summary| {
+                // Takes only the space the name leaves, so it is cut first.
+                this.child(
+                    div().flex_1().min_w_0().pl_1().child(
+                        summary
+                            .branch_label()
+                            .size(LabelSize::Small)
+                            .single_line()
+                            .truncate(),
+                    ),
+                )
             });
 
+        let submodule_counts = submodule_summary
+            .as_ref()
+            .map(SubmoduleSummary::counts)
+            .unwrap_or_default();
         let id_for_diff_stat = id.clone();
 
         h_flex()
@@ -9648,7 +9866,23 @@ impl GitPanel {
                     .overflow_hidden()
                     .child(name_row),
             )
-            .when(GitPanelSettings::get_global(cx).diff_stats, |el| {
+            .when(settings.diff_stats && !submodule_counts.is_empty(), |el| {
+                let last = submodule_counts.len() - 1;
+                el.child(
+                    h_flex()
+                        .flex_none()
+                        .gap_1()
+                        .children(submodule_counts.iter().enumerate().map(
+                            |(ix, (text, color))| {
+                                let separator = if ix < last { "," } else { "" };
+                                Label::new(format!("{text}{separator}"))
+                                    .size(LabelSize::Small)
+                                    .color(*color)
+                            },
+                        )),
+                )
+            })
+            .when(settings.diff_stats && submodule_counts.is_empty(), |el| {
                 el.when_some(entry.diff_stat, move |this, stat| {
                     let id = format!("diff-stat-{}", id_for_diff_stat);
                     this.child(ui::DiffStat::new(
@@ -9717,6 +9951,9 @@ impl GitPanel {
                                 }),
                         ),
                 )
+            })
+            .when_some(submodule_summary, |this, summary| {
+                this.tooltip(Tooltip::element(move |_, _| summary.render_tooltip()))
             })
             .when_some(dragged_selection, |this, dragged_selection| {
                 this.on_drag(dragged_selection, move |selection, click_offset, _, cx| {
@@ -14840,13 +15077,24 @@ mod tests {
         fs.with_git_state(Path::new(path!("/project/.git")), true, |state| {
             let path = RepoPath::new("src/library").unwrap();
             state.head_contents.insert(path.clone(), "old".into());
-            state.index_contents.insert(path, "new".into());
+            state.index_contents.insert(path.clone(), "new".into());
+            state.submodule_commits.insert(
+                path,
+                SubmoduleCommits {
+                    added: vec!["Newer".into(), "New".into()],
+                    removed: vec!["Old".into()],
+                },
+            );
         })
         .unwrap();
         fs.set_status_for_repo(
             Path::new(path!("/project/src/library/.git")),
             &[("code", StatusCode::Modified.worktree())],
         );
+        let set_branch = |name: Option<&str>| {
+            fs.set_branch_name(Path::new(path!("/project/src/library/.git")), name);
+        };
+        set_branch(Some("feature"));
 
         let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
         let window_handle =
@@ -14881,7 +15129,37 @@ mod tests {
                 .filter_map(|entry| Some(entry.status_entry()?.repo_path.as_unix_str().to_owned()))
                 .collect::<Vec<_>>()
         };
+        let summary = |panel: &GitPanel, cx: &App| {
+            let entry = panel
+                .entries
+                .iter()
+                .filter_map(GitListEntry::status_entry)
+                .find(|entry| entry.repo_path.as_unix_str() == "src/library")
+                .expect("the submodule should be listed");
+            let submodule = panel
+                .submodule_repository(entry, cx)
+                .expect("the submodule should have a repository");
+            panel.submodule_summary(entry, submodule.read(cx))
+        };
         settle(cx);
+
+        panel.read_with(cx, |panel, cx| {
+            let summary = summary(panel, cx);
+            assert_eq!(summary.branch.as_deref(), Some("feature"));
+            assert_eq!(
+                summary.counts(),
+                [
+                    ("2 commits".to_string(), Color::Muted),
+                    ("1 back".to_string(), Color::Warning),
+                    ("1 file".to_string(), Color::Muted),
+                ]
+            );
+        });
+        set_branch(None);
+        settle(cx);
+        panel.read_with(cx, |panel, cx| {
+            assert_eq!(summary(panel, cx).branch, None);
+        });
 
         type Open = fn(&mut GitPanel, &mut Window, &mut Context<GitPanel>);
         let ways_to_open: [Open; 3] = [

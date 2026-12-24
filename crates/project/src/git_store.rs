@@ -42,7 +42,8 @@ use git::{
         CreateWorktreeTarget, DiffStatType, DiffType, FetchOptions, FileHistoryChangedFileSets,
         GitAccess, GitCommitTemplate, GitRepository, InitialGraphCommitData, LogOrder, LogSource,
         PushOptions, Remote, RemoteCommandOutput, RepoPath, ResetMode, SearchCommitArgs,
-        UpstreamTrackingStatus, Worktree as GitWorktree, delete_branch_flag, is_binary_content,
+        SubmoduleCommits, UpstreamTrackingStatus, Worktree as GitWorktree, delete_branch_flag,
+        is_binary_content,
     },
     stash::{GitStash, StashEntry},
     status::{
@@ -7444,6 +7445,22 @@ impl Repository {
                             .collect::<Result<Vec<_>>>()?,
                         is_shallow_boundary: response.is_shallow_boundary,
                     })
+                }
+            }
+        })
+    }
+
+    pub fn submodule_commits(
+        &mut self,
+        paths: Vec<RepoPath>,
+    ) -> oneshot::Receiver<Result<HashMap<RepoPath, SubmoduleCommits>>> {
+        self.send_job("submodule_commits", None, move |git_repo, _cx| async move {
+            match git_repo {
+                RepositoryState::Local(LocalRepositoryState { backend, .. }) => {
+                    backend.submodule_commits(paths).await
+                }
+                RepositoryState::Remote(_) => {
+                    anyhow::bail!("submodule commits are only supported locally")
                 }
             }
         })

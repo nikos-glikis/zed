@@ -3426,6 +3426,39 @@ impl ThreadView {
         self.send_content(contents_task, is_native_command, window, cx);
     }
 
+    /// Shows the previous or next message sent in this session in the message
+    /// box. Otherwise the key keeps moving the cursor.
+    fn recall_message(&mut self, older: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.message_editor.focus_handle(cx).is_focused(window) {
+            cx.propagate();
+            return;
+        }
+        let mut messages = self
+            .thread
+            .read(cx)
+            .entries()
+            .iter()
+            .filter_map(|entry| match entry {
+                AgentThreadEntry::UserMessage(message) => Some(message.content.source_blocks()),
+                _ => None,
+            })
+            .chain(self.message_queue.iter().map(|entry| &entry.content[..]))
+            .filter(|content| {
+                !content.is_empty() && content.iter().all(acp_thread::content::can_convert_to_v1)
+            })
+            .collect::<Vec<_>>();
+        messages.dedup();
+        let message_editor = self.message_editor.read(cx);
+        let Some(position) = message_editor.recall_target(older, messages.len(), cx) else {
+            cx.propagate();
+            return;
+        };
+        let message = position.map_or_else(Vec::new, |position| messages[position].to_vec());
+        self.message_editor.update(cx, |editor, cx| {
+            editor.recall_message(position, message, window, cx)
+        });
+    }
+
     pub fn move_queued_message_to_main_editor(
         &mut self,
         id: QueueEntryId,
@@ -15021,6 +15054,12 @@ impl Render for ThreadView {
                     });
                 }),
             )
+            .on_action(cx.listener(|this, _: &RecallPreviousMessage, window, cx| {
+                this.recall_message(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RecallNextMessage, window, cx| {
+                this.recall_message(false, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &SendNextQueuedMessage, window, cx| {
                 if let Some(id) = this.message_queue.first_id() {
                     this.send_queued_message_now(id, window, cx);

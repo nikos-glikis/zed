@@ -15,8 +15,8 @@ use git::{
         AskPassDelegate, Branch, CommitData, CommitDataReader, CommitDetails, CommitOptions,
         CreateWorktreeTarget, FetchOptions, FileHistoryChangedFileSets, GRAPH_CHUNK_SIZE,
         GitAccess, GitRepository, InitialGraphCommitData, LogOrder, LogSource, PushOptions,
-        RefEdit, Remote, RepoPath, ResetMode, SearchCommitArgs, Worktree, commit_hash_search_query,
-        original_repo_path_from_common_dir,
+        RefEdit, Remote, RepoPath, ResetMode, SearchCommitArgs, SubmoduleCommits, Worktree,
+        commit_hash_search_query, original_repo_path_from_common_dir,
     },
     stash::GitStash,
     status::{
@@ -89,12 +89,14 @@ pub struct FakeGitRepositoryState {
     pub fetches: Arc<Mutex<Vec<FetchOptions>>>,
     pub commit_template: Option<GitCommitTemplate>,
     pub blob_read_gate: Option<FakeBlobReadGate>,
+    pub submodule_commits: HashMap<RepoPath, SubmoduleCommits>,
 }
 
 impl FakeGitRepositoryState {
     pub fn new() -> Self {
         FakeGitRepositoryState {
             blob_read_gate: None,
+            submodule_commits: Default::default(),
             head_contents: Default::default(),
             index_contents: Default::default(),
             unmerged_paths: Default::default(),
@@ -1676,6 +1678,17 @@ impl GitRepository for FakeGitRepository {
             Ok(())
         }
         .boxed()
+    }
+
+    fn submodule_commits(
+        &self,
+        paths: Vec<RepoPath>,
+    ) -> BoxFuture<'_, Result<HashMap<RepoPath, SubmoduleCommits>>> {
+        self.with_state_async(false, move |state| {
+            let mut submodules = state.submodule_commits.clone();
+            submodules.retain(|path, _| paths.contains(path));
+            Ok(submodules)
+        })
     }
 
     fn file_history_changed_files(

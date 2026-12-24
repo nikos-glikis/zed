@@ -402,6 +402,10 @@ actions!(
         OpenAddContextMenu,
         /// Interrupts the current generation and sends the message immediately.
         SendImmediately,
+        /// Shows the previous message of this session in the message box.
+        RecallPreviousMessage,
+        /// Shows the next message of this session in the message box, up to the one being written.
+        RecallNextMessage,
         /// Sends the next queued message immediately.
         SendNextQueuedMessage,
         /// Removes the first message from the queue (the next one to be sent).

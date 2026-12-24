@@ -14,6 +14,7 @@ use agent::ThreadStore;
 use agent_client_protocol::v2::schema as acp_v2;
 use anyhow::{Result, anyhow};
 use base64::Engine as _;
+use collections::HashMap;
 use editor::{
     Addon, AnchorRangeExt, ContextMenuOptions, Editor, EditorElement, EditorEvent, EditorMode,
     EditorStyle, Inlay, MultiBuffer, MultiBufferOffset, MultiBufferSnapshot, ToOffset,
@@ -232,8 +233,20 @@ pub struct MessageEditor {
     local_commands: SharedLocalCommands,
     agent_id: AgentId,
     thread_store: Option<Entity<ThreadStore>>,
+    recall: MessageRecall,
     _subscriptions: Vec<Subscription>,
     _parse_slash_command_task: Task<()>,
+}
+
+/// Browsing earlier messages in the message box, until it is sent or cleared.
+#[derive(Default)]
+struct MessageRecall {
+    /// The shown message, or `None` for the message being written.
+    position: Option<usize>,
+    /// The text as it was put in the box, to tell whether it was edited.
+    shown_text: Option<String>,
+    /// What was typed at each position, so that moving away loses nothing.
+    edited: HashMap<Option<usize>, Vec<acp_v2::ContentBlock>>,
 }
 
 #[derive(Clone, Debug)]
@@ -657,6 +670,7 @@ impl MessageEditor {
             local_commands,
             agent_id,
             thread_store,
+            recall: MessageRecall::default(),
             _subscriptions: subscriptions,
             _parse_slash_command_task: Task::ready(()),
         }
@@ -981,6 +995,66 @@ impl MessageEditor {
             editor.clear(window, cx);
         });
         self.clear_mentions(cx);
+        self.recall = MessageRecall::default();
+    }
+
+    /// Where the older or newer of `count` earlier messages is, if the cursor
+    /// is where the arrow key should leave the text: at its start or end.
+    /// `Some(None)` is the message being written.
+    pub(crate) fn recall_target(
+        &self,
+        older: bool,
+        count: usize,
+        cx: &App,
+    ) -> Option<Option<usize>> {
+        let editor = self.editor.read(cx);
+        let snapshot = editor.buffer().read(cx).snapshot(cx);
+        let [selection] = editor.selections.disjoint_anchors() else {
+            return None;
+        };
+        if editor.read_only(cx) || selection.start != selection.end {
+            return None;
+        }
+        let caret = selection.head().to_offset(&snapshot);
+        let at_end = caret == snapshot.len();
+        if older {
+            // A message just shown has the cursor at its end, and the next
+            // press goes further back.
+            let is_untouched = self.recall.shown_text.as_deref() == Some(&self.text(cx));
+            if caret != MultiBufferOffset(0) && !(at_end && is_untouched) {
+                return None;
+            }
+            let position = self.recall.position.unwrap_or(count).min(count);
+            position.checked_sub(1).map(Some)
+        } else {
+            let position = self.recall.position.filter(|_| at_end)?;
+            Some(Some(position + 1).filter(|next| *next < count))
+        }
+    }
+
+    /// Shows an earlier message, or with `None` the message being written.
+    pub(crate) fn recall_message(
+        &mut self,
+        position: Option<usize>,
+        message: Vec<acp_v2::ContentBlock>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.recall.shown_text.as_deref() != Some(&self.text(cx)) {
+            let typed = self.draft_content_blocks_snapshot(cx);
+            self.recall.edited.insert(self.recall.position, typed);
+        }
+        let message = self
+            .recall
+            .edited
+            .get(&position)
+            .cloned()
+            .unwrap_or(message);
+        self.set_message(message, window, cx);
+        let text = self.text(cx);
+        self.set_cursor_offset(text.len(), window, cx);
+        self.recall.position = position;
+        self.recall.shown_text = Some(text);
     }
 
     fn clear_mentions(&mut self, cx: &mut Context<Self>) {

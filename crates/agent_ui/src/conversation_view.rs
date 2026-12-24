@@ -96,11 +96,12 @@ use crate::{
     Agent, AgentDiffPane, AgentInitialContent, AgentPanel, AgentPanelEvent, AllowAlways, AllowOnce,
     AuthorizeToolCall, ClearMessageQueue, CycleFavoriteModels, CycleModeSelector,
     CycleThinkingEffort, EditFirstQueuedMessage, ExpandMessageEditor, Follow, KeepAll, NewThread,
-    OpenAddContextMenu, OpenAgentDiff, RejectAll, RejectOnce, RemoveFirstQueuedMessage,
-    ResetThreadToDefaults, SaveThreadAsDefaults, ScrollOutputLineDown, ScrollOutputLineUp,
-    ScrollOutputPageDown, ScrollOutputPageUp, ScrollOutputToBottom, ScrollOutputToNextMessage,
-    ScrollOutputToPreviousMessage, ScrollOutputToTop, SendImmediately, SendNextQueuedMessage,
-    ToggleFastMode, ToggleProfileSelector, ToggleSteerFirstQueuedMessage, ToggleThinkingEffortMenu,
+    OpenAddContextMenu, OpenAgentDiff, RecallNextMessage, RecallPreviousMessage, RejectAll,
+    RejectOnce, RemoveFirstQueuedMessage, ResetThreadToDefaults, SaveThreadAsDefaults,
+    ScrollOutputLineDown, ScrollOutputLineUp, ScrollOutputPageDown, ScrollOutputPageUp,
+    ScrollOutputToBottom, ScrollOutputToNextMessage, ScrollOutputToPreviousMessage,
+    ScrollOutputToTop, SendImmediately, SendNextQueuedMessage, ToggleFastMode,
+    ToggleProfileSelector, ToggleSteerFirstQueuedMessage, ToggleThinkingEffortMenu,
     ToggleThinkingMode, UndoLastReject,
 };
 
@@ -23129,6 +23130,64 @@ pub(crate) mod tests {
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("subagent-description-0").is_none());
+    }
+
+    #[gpui::test]
+    async fn test_arrows_recall_sent_messages(cx: &mut TestAppContext) {
+        init_test(cx);
+        let connection = StubAgentConnection::new();
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace(conversation_view.clone(), cx);
+        cx.update(|_, cx| {
+            let path = if cfg!(target_os = "macos") {
+                "keymaps/default-macos.json"
+            } else {
+                "keymaps/default-linux.json"
+            };
+            cx.bind_keys(settings::KeymapFile::load_asset_allow_partial_failure(path, cx).unwrap());
+        });
+        let message_editor = message_editor(&conversation_view, cx);
+        cx.focus(&message_editor);
+        let press = |keys: &str, cx: &mut VisualTestContext| {
+            cx.simulate_keystrokes(keys);
+            cx.run_until_parked();
+            message_editor.read_with(cx, |editor, cx| editor.text(cx))
+        };
+        assert_eq!(press("up", cx), "", "nothing was sent yet");
+
+        for text in ["first", "second\nline", "second\nline"] {
+            connection.set_next_prompt_updates(vec![]);
+            message_editor.update_in(cx, |editor, window, cx| editor.set_text(text, window, cx));
+            assert_eq!(press("enter", cx), "", "sent");
+        }
+
+        // A message sent twice in a row shows once.
+        assert_eq!(press("up", cx), "second\nline");
+        assert_eq!(press("up", cx), "first");
+        assert_eq!(press("down", cx), "second\nline");
+        assert_eq!(press("down", cx), "");
+
+        // In the middle of a message the arrows move the cursor.
+        cx.simulate_input("draft");
+        assert_eq!(press("up", cx), "draft", "moves to the start first");
+        assert_eq!(press("up", cx), "second\nline");
+        assert_eq!(press("left up", cx), "second\nline", "moves up a line");
+        assert_eq!(press("down down", cx), "second\nline");
+
+        // Edits to a shown message and the draft survive moving away.
+        cx.simulate_input("!");
+        assert_eq!(press("ctrl-a left up", cx), "first");
+        assert_eq!(press("down", cx), "second\nline!");
+        assert_eq!(press("down", cx), "draft");
+        assert_eq!(press("down", cx), "draft", "nothing newer");
+
+        // Sending a shown message starts over from the newest.
+        assert_eq!(press("up up", cx), "first");
+        connection.set_next_prompt_updates(vec![]);
+        assert_eq!(press("enter", cx), "");
+        assert_eq!(press("up", cx), "first");
+        assert_eq!(press("up", cx), "second\nline", "the earlier edit is gone");
     }
 
     #[gpui::test]

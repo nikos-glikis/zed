@@ -116,6 +116,7 @@ Use a copy of your data for the first run of a new build: `zed --user-data-dir <
 - [ ] Tool call groups fold and unfold. "N commands running" shows for background commands.
 - [ ] A background command and a subagent together show "1 command, 1 subagent running". Clicking opens both cards, and the subagent leaves the count when it ends (2026-12-24).
 - [ ] Kill Zed while a background command runs, then start it again: the command doesn't show as running (2026-12-24).
+- [ ] Up in an empty message box shows the last message, again the one before, and down goes back to the draft. With the "/" list open, the arrows move in the list (2026-12-24).
 - [ ] Links in agent messages: a bare file name, `file:line`, a class or function name (with a language server running), a full path outside the project. A PDF or other binary opens in the system app.
 - [ ] Copy on select shows "Copied". Ctrl+scroll resizes only the area under the mouse.
 - [ ] Fork and rename a thread (`/fork`, `/rename`). The rename shows in `codex resume` / `claude --resume` too.
@@ -127,6 +128,7 @@ Use a copy of your data for the first run of a new build: `zed --user-data-dir <
 - [ ] With the cursor in the agent panel, `ctrl-alt--` makes it narrower, `ctrl-alt-=` wider, and the mouse back button goes back. The same keys in an editor and a terminal tab. With an editor, a terminal or the agent panel full screen, the first press only leaves full screen.
 - [ ] Back/forward (mouse buttons): file → agent session → back to the file → forward to the agent. Agent A → B → back to A. The mouse buttons work with focus in the panel. A closed session is skipped.
 - [ ] In a repository with a changed submodule: it has a branch icon in the Git panel; a click and Enter both show the submodule's own changes, without an error; `← <repository>` goes back, from Changes and from History.
+- [ ] The submodule's row shows its branch and the number of commits and changed files, "back" for an older commit, and follows a commit or a branch change made in a terminal. Hovering lists the commits (2026-12-24).
 - [ ] Open more tabs than fit: their number shows left of the `+`, also in a pane without focus; click it: the list opens below it, with file names in full, also for files in deep folders; type a name, Enter goes there.
 - [ ] Follow an agent (crosshair) through several files: one italic tab changes. Type in it: it stays, and the next file gets a new one.
 - [ ] Open three files of one language from another repository: one server process for them, and go to definition works between them.
