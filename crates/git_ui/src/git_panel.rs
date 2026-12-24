@@ -2953,9 +2953,88 @@ impl GitPanel {
             .collect()
     }
 
+    /// The repository checked out at `entry`'s path. A changed submodule is
+    /// listed like a file, but it is a folder with a repository of its own.
+    fn submodule_repository(&self, entry: &GitStatusEntry, cx: &App) -> Option<Entity<Repository>> {
+        let abs_path = self
+            .active_repository
+            .as_ref()?
+            .read(cx)
+            .work_directory_abs_path
+            .join(entry.repo_path.as_std_path());
+        self.project
+            .read(cx)
+            .git_store()
+            .read(cx)
+            .repositories()
+            .values()
+            .find(|repository| *repository.read(cx).work_directory_abs_path == *abs_path)
+            .cloned()
+    }
+
+    /// The closest repository whose folder contains the active one's.
+    fn containing_repository(&self, cx: &App) -> Option<Entity<Repository>> {
+        let active_path = &self
+            .active_repository
+            .as_ref()?
+            .read(cx)
+            .work_directory_abs_path;
+        let depth = |repository: &Entity<Repository>| {
+            repository
+                .read(cx)
+                .work_directory_abs_path
+                .components()
+                .count()
+        };
+        self.project
+            .read(cx)
+            .git_store()
+            .read(cx)
+            .repositories()
+            .values()
+            .filter(|repository| {
+                let path = &repository.read(cx).work_directory_abs_path;
+                path != active_path && active_path.starts_with(path)
+            })
+            .max_by_key(|repository| depth(repository))
+            .cloned()
+    }
+
+    fn switch_to_repository(
+        &mut self,
+        repository: &Entity<Repository>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The selected index belongs to the list of the repository being left.
+        self.selected_entry = None;
+        repository.update(cx, |repository, cx| repository.set_as_active_repository(cx));
+        self.focus_handle.focus(window, cx);
+    }
+
+    /// Shows the changes of the selected submodule. Returns false when the
+    /// selection is anything else.
+    fn open_selected_submodule(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.active_tab != GitPanelTab::Changes || !self.use_selected_entry() {
+            return false;
+        }
+        let Some(repository) = self
+            .get_selected_entry()
+            .and_then(GitListEntry::status_entry)
+            .and_then(|entry| self.submodule_repository(entry, cx))
+        else {
+            return false;
+        };
+        self.switch_to_repository(&repository, window, cx);
+        true
+    }
+
     fn open_diff(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_tab == GitPanelTab::History {
             self.open_selected_history_commit(window, cx);
+            return;
+        }
+        if self.open_selected_submodule(window, cx) {
             return;
         }
         if self.selection_target_kind() == Some(SelectionTargetKind::Directory)
@@ -3031,6 +3110,9 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.open_selected_submodule(window, cx) {
+            return;
+        }
         // A file diff shows uncommitted changes, so branch rows open the
         // branch diff instead.
         if self.is_branch_mode() {
@@ -3042,6 +3124,9 @@ impl GitPanel {
         };
 
         for (entry, section) in self.effective_file_rows() {
+            if self.submodule_repository(&entry, cx).is_some() {
+                continue;
+            }
             SoloDiffView::open_or_focus(
                 entry,
                 repository.clone(),
@@ -3080,12 +3165,16 @@ impl GitPanel {
     }
 
     fn view_file(&mut self, _: &ViewFile, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open_selected_submodule(window, cx) {
+            return;
+        }
         let Some(repository) = self.active_repository.as_ref() else {
             return;
         };
         let project_paths = self
             .effective_status_entries()
             .iter()
+            .filter(|entry| self.submodule_repository(entry, cx).is_none())
             .filter_map(|entry| {
                 repository
                     .read(cx)
@@ -7341,6 +7430,29 @@ impl GitPanel {
         )
     }
 
+    /// The way back from a submodule to the repository it is in.
+    fn render_containing_repository(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let repository = self.containing_repository(cx)?;
+        let name = repository_display_name(Some(&repository), &self.project, cx);
+        Some(
+            h_flex().w_full().flex_none().px_1().pt_1().child(
+                Button::new("containing-repository", name.clone())
+                    .label_size(LabelSize::Small)
+                    .color(Color::Muted)
+                    .start_icon(
+                        Icon::new(IconName::ArrowLeft)
+                            .size(IconSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .truncate(true)
+                    .tooltip(Tooltip::text(format!("Back to {name}")))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.switch_to_repository(&repository, window, cx);
+                    })),
+            ),
+        )
+    }
+
     fn render_changes_header(
         &self,
         _window: &mut Window,
@@ -9354,6 +9466,7 @@ impl GitPanel {
         let marked = self.row_is_marked(ix);
         let status_style = settings.status_style;
         let status = entry.status;
+        let is_submodule = self.submodule_repository(entry, cx).is_some();
         let file_icon = if settings.file_icons {
             FileIcons::get_icon(entry.repo_path.as_std_path(), cx)
         } else {
@@ -9448,7 +9561,13 @@ impl GitPanel {
             .when(settings.file_icons, |this| {
                 let icon = file_icon
                     .map(Icon::from_path)
-                    .unwrap_or_else(|| Icon::new(IconName::File))
+                    .unwrap_or_else(|| {
+                        Icon::new(if is_submodule {
+                            IconName::GitBranch
+                        } else {
+                            IconName::File
+                        })
+                    })
                     .size(IconSize::Small)
                     .color(Color::Muted);
                 let reserves_chevron_slot =
@@ -9471,7 +9590,19 @@ impl GitPanel {
                 }
             })
             .when(status_style != StatusStyle::LabelColor, |el| {
-                el.child(git_status_icon(status))
+                if is_submodule && !settings.file_icons {
+                    el.child(Icon::new(IconName::GitBranch).color(if has_conflict {
+                        Color::VersionControlConflict
+                    } else if is_modified {
+                        Color::VersionControlModified
+                    } else if is_deleted {
+                        Color::VersionControlDeleted
+                    } else {
+                        Color::VersionControlAdded
+                    }))
+                } else {
+                    el.child(git_status_icon(status))
+                }
             })
             .map(|this| {
                 if tree_view {
@@ -10261,6 +10392,7 @@ impl Render for GitPanel {
                 v_flex()
                     .size_full()
                     .child(self.render_tab_bar(cx))
+                    .children(self.render_containing_repository(cx))
                     .map(|this| match self.active_tab {
                         GitPanelTab::Changes => this
                             .children(self.render_changes_header(window, cx))
@@ -14678,6 +14810,111 @@ mod tests {
                 "refactor: update main.rs"
             );
             assert!(panel.original_commit_message.is_none());
+        });
+    }
+
+    #[gpui::test]
+    async fn test_open_submodule(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                "file": "new\n",
+                "src": {
+                    "library": {
+                        ".git": {},
+                        "code": "new\n",
+                    },
+                },
+            }),
+        )
+        .await;
+        fs.set_status_for_repo(
+            Path::new(path!("/project/.git")),
+            &[("file", StatusCode::Modified.worktree())],
+        );
+        // The fake git only finds changes in files, so record the submodule by hand.
+        fs.with_git_state(Path::new(path!("/project/.git")), true, |state| {
+            let path = RepoPath::new("src/library").unwrap();
+            state.head_contents.insert(path.clone(), "old".into());
+            state.index_contents.insert(path, "new".into());
+        })
+        .unwrap();
+        fs.set_status_for_repo(
+            Path::new(path!("/project/src/library/.git")),
+            &[("code", StatusCode::Modified.worktree())],
+        );
+
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let window_handle =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window_handle
+            .read_with(cx, |mw, _| mw.workspace().clone())
+            .unwrap();
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+        let repository = project.read_with(cx, |project, cx| {
+            project
+                .git_store()
+                .read(cx)
+                .repositories()
+                .values()
+                .find(|repository| {
+                    *repository.read(cx).work_directory_abs_path == *Path::new(path!("/project"))
+                })
+                .cloned()
+                .expect("should have the outer repository")
+        });
+        repository.update(cx, |repository, cx| repository.set_as_active_repository(cx));
+        let panel = workspace.update_in(cx, GitPanel::new);
+
+        let settle = |cx: &mut VisualTestContext| {
+            cx.executor().advance_clock(2 * UPDATE_DEBOUNCE);
+            cx.run_until_parked();
+        };
+        let paths = |panel: &GitPanel| {
+            panel
+                .entries
+                .iter()
+                .filter_map(|entry| Some(entry.status_entry()?.repo_path.as_unix_str().to_owned()))
+                .collect::<Vec<_>>()
+        };
+        settle(cx);
+
+        type Open = fn(&mut GitPanel, &mut Window, &mut Context<GitPanel>);
+        let ways_to_open: [Open; 3] = [
+            |panel, window, cx| panel.open_diff(&menu::Confirm, window, cx),
+            |panel, window, cx| panel.open_solo_diff(&menu::SecondaryConfirm, window, cx),
+            |panel, window, cx| panel.view_file(&ViewFile, window, cx),
+        ];
+        for open in ways_to_open {
+            panel.update_in(cx, |panel, window, cx| {
+                assert_eq!(paths(panel), ["file", "src/library"]);
+                assert!(panel.containing_repository(cx).is_none());
+                panel.selected_entry = panel.entries.iter().position(|entry| {
+                    entry
+                        .status_entry()
+                        .is_some_and(|entry| entry.repo_path.as_unix_str() == "src/library")
+                });
+                open(panel, window, cx);
+            });
+            settle(cx);
+
+            panel.update_in(cx, |panel, window, cx| {
+                assert_eq!(paths(panel), ["code"]);
+                let outer = panel
+                    .containing_repository(cx)
+                    .expect("a submodule should lead back to its repository");
+                assert_eq!(outer, repository);
+                panel.switch_to_repository(&outer, window, cx);
+            });
+            settle(cx);
+        }
+
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(workspace.items(cx).count(), 0, "nothing should be opened");
         });
     }
 

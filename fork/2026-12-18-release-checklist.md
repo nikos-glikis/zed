@@ -124,6 +124,7 @@ Use a copy of your data for the first run of a new build: `zed --user-data-dir <
 - [ ] Change a space's folder: the title bar's project menu still lists the old one, at the top of Recent Projects. Folders of other spaces are listed without an `×`.
 - [ ] With the cursor in the agent panel, `ctrl-alt--` makes it narrower, `ctrl-alt-=` wider, and the mouse back button goes back. The same keys in an editor and a terminal tab. With an editor, a terminal or the agent panel full screen, the first press only leaves full screen.
 - [ ] Back/forward (mouse buttons): file → agent session → back to the file → forward to the agent. Agent A → B → back to A. The mouse buttons work with focus in the panel. A closed session is skipped.
+- [ ] In a repository with a changed submodule: it has a branch icon in the Git panel; a click and Enter both show the submodule's own changes, without an error; `← <repository>` goes back, from Changes and from History.
 - [ ] Open more tabs than fit: their number shows left of the `+`, also in a pane without focus; click it: the list opens below it, with file names in full, also for files in deep folders; type a name, Enter goes there.
 - [ ] Follow an agent (crosshair) through several files: one italic tab changes. Type in it: it stays, and the next file gets a new one.
 - [ ] Open three files of one language from another repository: one server process for them, and go to definition works between them.
