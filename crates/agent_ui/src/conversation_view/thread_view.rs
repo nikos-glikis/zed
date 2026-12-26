@@ -27,8 +27,8 @@ use sandbox::{SandboxFsPolicy, SandboxNetPolicy, SandboxPolicy};
 use crate::completion_provider::{AvailableSkill, PromptLocalCommand, pluralize};
 use crate::message_editor::SharedSessionCapabilities;
 use crate::ui::{
-    SandboxGroup, SandboxRow, SandboxSection, SandboxStatusTooltip, TerminalSandboxWarning,
-    TerminalToolHeader, fast_mode_button, thinking_effort_trigger,
+    ELAPSED_DISPLAY_THRESHOLD, SandboxGroup, SandboxRow, SandboxSection, SandboxStatusTooltip,
+    TerminalSandboxWarning, TerminalToolHeader, fast_mode_button, thinking_effort_trigger,
 };
 use crate::unicode_confusables;
 
@@ -907,17 +907,18 @@ fn tool_kind_icon(kind: &acp_v2::ToolKind) -> IconName {
 }
 
 /// An entry that can be part of a run of tool calls folded into one line: a
-/// finished tool call, failed ones included, or the agent's thinking between
-/// them. A tool call that waits for permission or still runs stays outside,
+/// running or finished tool call, failed ones included, or the agent's
+/// thinking between them. A tool call that waits for permission stays outside,
 /// as does a subagent, and so does text the agent writes to the user.
 fn is_group_member(entry: &AgentThreadEntry, cx: &App) -> bool {
     match entry {
         AgentThreadEntry::ToolCall(tool_call) => {
             !tool_call.is_subagent()
-                && matches!(
-                    tool_call.status(),
-                    ToolCallStatus::Completed | ToolCallStatus::Failed
-                )
+                && (is_tool_call_running(tool_call)
+                    || matches!(
+                        tool_call.status(),
+                        ToolCallStatus::Completed | ToolCallStatus::Failed
+                    ))
                 && tool_call.authorization_id().is_none()
         }
         AgentThreadEntry::AssistantMessage(message) => {
@@ -929,6 +930,13 @@ fn is_group_member(entry: &AgentThreadEntry, cx: &App) -> bool {
         }
         _ => false,
     }
+}
+
+fn is_tool_call_running(tool_call: &ToolCall) -> bool {
+    matches!(
+        tool_call.status(),
+        ToolCallStatus::Pending | ToolCallStatus::InProgress | ToolCallStatus::Paused
+    )
 }
 
 /// Whether a tool call failed, or ran a command that exited with an error.
@@ -945,9 +953,9 @@ fn tool_call_failed(tool_call: &ToolCall, cx: &App) -> bool {
         })
 }
 
-/// The run that holds `entry_ix` and folds into one line: it starts and ends
-/// with a tool call and has two or more. With the ID of its first tool call,
-/// which names the group.
+/// The run that holds `entry_ix` and folds into one line, from its first tool
+/// call on. A single tool call is a run too, so that the line keeps its height
+/// as others join. With the ID of the first tool call, which names the group.
 pub(super) fn tool_call_group(
     entries: &[AgentThreadEntry],
     entry_ix: usize,
@@ -968,8 +976,7 @@ pub(super) fn tool_call_group(
     let is_tool_call = |ix: &usize| matches!(entries[*ix], AgentThreadEntry::ToolCall(_));
     let start = (run_start..run_end).find(is_tool_call)?;
     let end = (run_start..run_end).rfind(is_tool_call)? + 1;
-    let tool_calls = (start..end).filter(is_tool_call).count();
-    if !(start..end).contains(&entry_ix) || tool_calls < 2 {
+    if !(start..end).contains(&entry_ix) {
         return None;
     }
     let AgentThreadEntry::ToolCall(first) = &entries[start] else {
@@ -2388,7 +2395,18 @@ impl ThreadView {
             {
                 return;
             }
-            if let Some(entry) = self.message_queue.try_fast_track(is_generating) {
+            if let Some(mut entry) = self.message_queue.try_fast_track(is_generating) {
+                // The agent may drop all it was handed when stopped, so they go together.
+                if self.is_steered(&entry, cx) {
+                    while let Some(next) = self.message_queue.first()
+                        && self.is_steered(next, cx)
+                        && let Some(next) = self.message_queue.remove(next.id)
+                    {
+                        entry.content.push("\n\n".into());
+                        entry.content.extend(next.content);
+                        entry.tracked_buffers.extend(next.tracked_buffers);
+                    }
+                }
                 self.dispatch_queued_entry(entry, QueuedMessageDispatchSource::Manual, window, cx);
             }
             return;
@@ -2396,7 +2414,7 @@ impl ThreadView {
 
         if is_generating {
             cx.emit(AcpThreadViewEvent::Interacted);
-            self.queue_message(message_editor, window, cx);
+            self.queue_message(message_editor, true, window, cx);
             return;
         }
 
@@ -2983,6 +3001,19 @@ impl ThreadView {
         .detach();
     }
 
+    /// Stops a terminal's command: its process, or through the agent that runs it.
+    fn stop_terminal(&mut self, terminal: &Entity<acp_thread::Terminal>, cx: &mut Context<Self>) {
+        if terminal.read(cx).can_cancel() {
+            let terminal_id = terminal.read(cx).id().clone();
+            self.cancel_terminal(terminal_id, cx);
+            return;
+        }
+        terminal.update(cx, |terminal, cx| terminal.stop_by_user(cx));
+        if AgentSettings::get_global(cx).cancel_generation_on_terminal_stop {
+            self.cancel_generation(cx);
+        }
+    }
+
     fn cancel_terminal(&self, terminal_id: acp_v2::TerminalId, cx: &mut Context<Self>) {
         let cancellation = self
             .thread
@@ -3117,9 +3148,10 @@ impl ThreadView {
 
     // message queueing
 
-    fn queue_message(
+    pub(super) fn queue_message(
         &mut self,
         message_editor: Entity<MessageEditor>,
+        steer: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -3144,10 +3176,88 @@ impl ThreadView {
                 message_editor.update(cx, |message_editor, cx| {
                     message_editor.clear(window, cx);
                 });
+                if this.thread.read(cx).status() == ThreadStatus::Idle {
+                    // The agent finished in the meantime.
+                    this.send_queued_message_after_generation_stopped(false, window, cx);
+                } else if steer && let Some(id) = this.message_queue.last_id() {
+                    this.steer_queued_message(id, window, cx);
+                }
             })?;
             Ok(())
         })
         .detach_and_log_err(cx);
+    }
+
+    /// Whether the agent was handed this message while working and has not read it yet.
+    fn is_steered(&self, entry: &QueueEntry, cx: &App) -> bool {
+        entry
+            .steered
+            .is_some_and(|id| self.thread.read(cx).is_steered_message_unread(id))
+    }
+
+    fn is_queued_message_steered(&self, id: QueueEntryId, cx: &App) -> bool {
+        self.message_queue
+            .entry_by_id(id)
+            .is_some_and(|entry| self.is_steered(entry, cx))
+    }
+
+    /// Hands a queued message to the agent while it works, if the agent can take it.
+    /// Otherwise the message stays queued until the agent finishes.
+    fn steer_queued_message(
+        &mut self,
+        id: QueueEntryId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.message_queue.entry_by_id(id) else {
+            return;
+        };
+        // Agents run commands only as a message of their own.
+        let is_command = matches!(entry.content.first(), Some(acp_v2::ContentBlock::Text(text))
+        if text.text.trim_start().strip_prefix('/').is_some_and(|text| {
+            let name = text.split_whitespace().next();
+            self.session_capabilities
+                .read()
+                .available_commands()
+                .iter()
+                .any(|command| Some(command.name()) == name)
+        }));
+        if is_command || self.is_steered(entry, cx) {
+            return;
+        }
+        let content = entry.content.clone();
+        let tracked_buffers = entry.tracked_buffers.clone();
+        let Some((steered_id, accepted)) = self
+            .thread
+            .update(cx, |thread, cx| thread.steer(content, cx))
+        else {
+            return;
+        };
+        if let Some(entry) = self.message_queue.entry_by_id_mut(id) {
+            entry.steered = Some(steered_id);
+        }
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let accepted = accepted.await;
+            this.update_in(cx, |this, window, cx| {
+                if accepted {
+                    this.thread
+                        .read(cx)
+                        .action_log()
+                        .clone()
+                        .update(cx, |log, cx| {
+                            for buffer in tracked_buffers {
+                                log.buffer_read(buffer, cx);
+                            }
+                        });
+                } else if this.message_queue.entry_by_id(id).is_some() {
+                    this.send_queued_message_after_generation_stopped(false, window, cx);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub fn add_to_queue(
@@ -3191,6 +3301,7 @@ impl ThreadView {
             content,
             tracked_buffers,
             steer: false,
+            steered: None,
             editor,
             _subscription: subscription,
         });
@@ -3274,6 +3385,9 @@ impl ThreadView {
         id: QueueEntryId,
         cx: &mut Context<Self>,
     ) -> Option<QueueEntry> {
+        if self.is_queued_message_steered(id, cx) {
+            return None;
+        }
         let removed = self.message_queue.remove(id);
         if removed.is_some() {
             self.sync_queue_flag_to_native_thread(cx);
@@ -3281,7 +3395,16 @@ impl ThreadView {
         removed
     }
 
-    fn toggle_queue_entry_steer(&mut self, id: QueueEntryId, cx: &mut Context<Self>) {
+    fn toggle_queue_entry_steer(
+        &mut self,
+        id: QueueEntryId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.as_native_thread(cx).is_none() {
+            self.steer_queued_message(id, window, cx);
+            return;
+        }
         self.message_queue.toggle_steer(id);
         self.sync_queue_flag_to_native_thread(cx);
         cx.notify();
@@ -3467,6 +3590,9 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.is_queued_message_steered(id, cx) {
+            return false;
+        }
         if self.message_editor.read(cx).editor().read(cx).read_only(cx) {
             self.handle_thread_error(
                 anyhow!("Discard the unsupported draft before moving a queued message into the composer."),
@@ -5165,10 +5291,19 @@ impl ThreadView {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let queue_count = self.message_queue.len();
-        let title: SharedString = if queue_count == 1 {
-            "1 Queued Message".into()
+        let noun = if queue_count == 1 {
+            "Message"
         } else {
-            format!("{} Queued Messages", queue_count).into()
+            "Messages"
+        };
+        let all_steered = self
+            .message_queue
+            .iter()
+            .all(|entry| self.is_steered(entry, cx));
+        let title = if all_steered {
+            format!("{queue_count} {noun} Sent, Read at the Next Step")
+        } else {
+            format!("{queue_count} Queued {noun}")
         };
 
         h_flex()
@@ -5190,22 +5325,29 @@ impl ThreadView {
                         cx.notify();
                     })),
             )
-            .child(
-                Button::new("clear_queue", "Clear All")
-                    .label_size(LabelSize::Small)
-                    .key_binding(
-                        KeyBinding::for_action(&ClearMessageQueue, cx)
-                            .map(|kb| kb.size(rems_from_px(12_f32))),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.clear_queue(cx);
-                    })),
-            )
+            .when(!all_steered, |row| {
+                row.child(
+                    Button::new("clear_queue", "Clear All")
+                        .label_size(LabelSize::Small)
+                        .key_binding(
+                            KeyBinding::for_action(&ClearMessageQueue, cx)
+                                .map(|kb| kb.size(rems_from_px(12_f32))),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.clear_queue(cx);
+                        })),
+                )
+            })
             .into_any_element()
     }
 
-    fn clear_queue(&mut self, cx: &mut Context<Self>) {
-        self.message_queue.clear();
+    pub(super) fn clear_queue(&mut self, cx: &mut Context<Self>) {
+        let thread = self.thread.read(cx);
+        self.message_queue.retain(|entry| {
+            entry
+                .steered
+                .is_some_and(|id| thread.is_steered_message_unread(id))
+        });
         self.sync_queue_flag_to_native_thread(cx);
         cx.notify();
     }
@@ -6331,13 +6473,13 @@ impl ThreadView {
                 Tooltip::with_meta(
                     "Steer",
                     None,
-                    "Interrupt the agent at its next step to send this message. \
-                     When off, queued messages wait for the agent to finish.",
+                    "Have the agent read this message at its next step. \
+                     Otherwise it waits for the agent to finish.",
                     cx,
                 )
             })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.toggle_queue_entry_steer(entry_id, cx);
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.toggle_queue_entry_steer(entry_id, window, cx);
             }))
     }
 
@@ -6351,7 +6493,8 @@ impl ThreadView {
 
         let queue_len = self.message_queue.len();
         let can_fast_track = self.message_queue.can_fast_track();
-        let is_native = self.as_native_thread(cx).is_some();
+        let can_steer = self.as_native_thread(cx).is_some()
+            || self.thread.read(cx).connection().supports_steering();
 
         v_flex()
             .id("message_queue_list")
@@ -6361,7 +6504,13 @@ impl ThreadView {
                 let entry_id = entry.id;
                 let editor = &entry.editor;
                 let is_next = index == 0;
-                let (icon_color, tooltip_text) = if is_next {
+                let steered = self.is_steered(entry, cx);
+                let (icon_color, tooltip_text) = if steered {
+                    (
+                        Color::Success,
+                        "Sent. The agent reads it once its current step ends",
+                    )
+                } else if is_next {
                     (Color::Accent, "Next in Queue")
                 } else {
                     (Color::Muted, "In Queue")
@@ -6399,7 +6548,7 @@ impl ThreadView {
                             .min_w(rems_from_px(120_f32))
                             .child(editor.clone()),
                     )
-                    .child(if editor_focused {
+                    .child(if editor_focused && !steered {
                         h_flex()
                             .gap_1()
                             .ml_auto()
@@ -6421,7 +6570,7 @@ impl ThreadView {
                                         );
                                     })),
                             )
-                            .when(is_native, |row| {
+                            .when(can_steer && !steered, |row| {
                                 row.child(self.render_queue_steer_button(
                                     entry_id, index, is_next, steer_on, cx,
                                 ))
@@ -6448,54 +6597,56 @@ impl ThreadView {
                             .gap_1()
                             .ml_auto()
                             .justify_end()
-                            .child(
-                                IconButton::new(("delete", index), IconName::Trash)
-                                    .icon_size(IconSize::Small)
-                                    .tooltip({
-                                        let focus_handle = focus_handle.clone();
-                                        move |_window, cx| {
-                                            if is_next {
-                                                Tooltip::for_action_in(
-                                                    "Remove Message from Queue",
-                                                    &RemoveFirstQueuedMessage,
-                                                    &focus_handle,
-                                                    cx,
-                                                )
-                                            } else {
-                                                Tooltip::simple("Remove Message from Queue", cx)
+                            .when(!steered, |row| {
+                                row.child(
+                                    IconButton::new(("delete", index), IconName::Trash)
+                                        .icon_size(IconSize::Small)
+                                        .tooltip({
+                                            let focus_handle = focus_handle.clone();
+                                            move |_window, cx| {
+                                                if is_next {
+                                                    Tooltip::for_action_in(
+                                                        "Remove Message from Queue",
+                                                        &RemoveFirstQueuedMessage,
+                                                        &focus_handle,
+                                                        cx,
+                                                    )
+                                                } else {
+                                                    Tooltip::simple("Remove Message from Queue", cx)
+                                                }
                                             }
-                                        }
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.remove_from_queue(entry_id, cx);
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                IconButton::new(("edit", index), IconName::Pencil)
-                                    .icon_size(IconSize::Small)
-                                    .tooltip({
-                                        let focus_handle = focus_handle.clone();
-                                        move |_window, cx| {
-                                            if is_next {
-                                                Tooltip::for_action_in(
-                                                    "Edit",
-                                                    &EditFirstQueuedMessage,
-                                                    &focus_handle,
-                                                    cx,
-                                                )
-                                            } else {
-                                                Tooltip::simple("Edit", cx)
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.remove_from_queue(entry_id, cx);
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    IconButton::new(("edit", index), IconName::Pencil)
+                                        .icon_size(IconSize::Small)
+                                        .tooltip({
+                                            let focus_handle = focus_handle.clone();
+                                            move |_window, cx| {
+                                                if is_next {
+                                                    Tooltip::for_action_in(
+                                                        "Edit",
+                                                        &EditFirstQueuedMessage,
+                                                        &focus_handle,
+                                                        cx,
+                                                    )
+                                                } else {
+                                                    Tooltip::simple("Edit", cx)
+                                                }
                                             }
-                                        }
-                                    })
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.move_queued_message_to_main_editor(
-                                            entry_id, None, None, window, cx,
-                                        );
-                                    })),
-                            )
-                            .when(is_native, |row| {
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.move_queued_message_to_main_editor(
+                                                entry_id, None, None, window, cx,
+                                            );
+                                        })),
+                                )
+                            })
+                            .when(can_steer && !steered, |row| {
                                 row.child(self.render_queue_steer_button(
                                     entry_id, index, is_next, steer_on, cx,
                                 ))
@@ -7292,6 +7443,7 @@ impl ThreadView {
         let focus_handle = message_editor.focus_handle(cx);
 
         let is_generating = self.thread.read(cx).status() == ThreadStatus::Generating;
+        let can_steer = self.thread.read(cx).connection().supports_steering();
         let is_unconfirmed = self.thread.read(cx).status() == ThreadStatus::Unconfirmed;
 
         if self.is_loading_contents {
@@ -7346,9 +7498,29 @@ impl ThreadView {
                                     h_flex()
                                         .gap_2()
                                         .justify_between()
-                                        .child(Label::new("Queue and Send"))
+                                        .child(Label::new(if can_steer {
+                                            "Send for the Next Step"
+                                        } else {
+                                            "Queue and Send"
+                                        }))
                                         .child(KeyBinding::for_action_in(&Chat, &focus_handle, cx)),
                                 )
+                                .when(can_steer, |this| {
+                                    this.child(
+                                        h_flex()
+                                            .pt_1()
+                                            .gap_2()
+                                            .justify_between()
+                                            .border_t_1()
+                                            .border_color(cx.theme().colors().border_variant)
+                                            .child(Label::new("Send When Finished"))
+                                            .child(KeyBinding::for_action_in(
+                                                &QueueMessage,
+                                                &focus_handle,
+                                                cx,
+                                            )),
+                                    )
+                                })
                                 .child(
                                     h_flex()
                                         .pt_1()
@@ -7356,7 +7528,7 @@ impl ThreadView {
                                         .justify_between()
                                         .border_t_1()
                                         .border_color(cx.theme().colors().border_variant)
-                                        .child(Label::new("Send Immediately"))
+                                        .child(Label::new("Stop and Send"))
                                         .child(KeyBinding::for_action_in(
                                             &SendImmediately,
                                             &focus_handle,
@@ -8286,7 +8458,7 @@ impl ThreadView {
             // into the group's line.
             AgentThreadEntry::AssistantMessage(_)
                 if tool_call_group(self.thread.read(cx).entries(), entry_ix, cx).is_some_and(
-                    |(_, group_id)| !self.expanded_tool_call_groups.contains(&group_id),
+                    |(range, group_id)| !self.is_tool_call_group_open(&range, &group_id, cx),
                 ) =>
             {
                 assistant_message_is_blank = true;
@@ -8382,24 +8554,34 @@ impl ThreadView {
                     }
                 }
 
-                // Finished tool calls in a row fold into one line. Opened, the
-                // group lists them a line each, and each line opens its card.
+                // Tool calls in a row fold into one line. Opened, the group
+                // lists them a line each, and each line opens its card.
                 'tool_call: {
                     let mut group_header = None;
                     if let Some((range, group_id)) =
                         tool_call_group(self.thread.read(cx).entries(), entry_ix, cx)
                     {
-                        let group_expanded = self.expanded_tool_call_groups.contains(&group_id);
-                        group_header = (range.start == entry_ix).then(|| {
-                            self.render_tool_call_group_header(range, group_id, group_expanded, cx)
+                        let group_open = self.is_tool_call_group_open(&range, &group_id, cx);
+                        // A single tool call that the settings open shows only its card.
+                        let only_card =
+                            group_open && !self.expanded_tool_call_groups.contains(&group_id);
+                        group_header = (range.start == entry_ix && !only_card).then(|| {
+                            self.render_tool_call_group_header(range, group_id, group_open, cx)
                         });
-                        let card_expanded = group_expanded
+                        let card_open = ((group_open || is_tool_call_running(tool_call))
                             && self
                                 .entry_view_state
                                 .read(cx)
-                                .is_tool_call_expanded(&tool_call.id);
-                        if !card_expanded {
-                            let line = group_expanded.then(|| {
+                                .is_tool_call_expanded(&tool_call.id))
+                            || self
+                                .render_generic_tool_permissions(
+                                    self.thread.read(cx).session_id(),
+                                    tool_call,
+                                    cx,
+                                )
+                                .is_some();
+                        if !card_open {
+                            let line = group_open.then(|| {
                                 self.render_grouped_tool_call_line(entry_ix, tool_call, cx)
                             });
                             break 'tool_call v_flex()
@@ -10201,26 +10383,17 @@ impl ThreadView {
                 cx.notify();
             }
         }))
-        .when(terminal_data.is_process_backed(), |header| {
-            header.on_stop({
+        .when(
+            terminal_data.is_process_backed() || terminal_data.can_cancel(),
+            |header| {
                 let terminal = terminal.clone();
-                cx.listener(move |this, _event, _window, cx| {
-                    terminal.update(cx, |terminal, cx| {
-                        terminal.stop_by_user(cx);
-                    });
-                    if AgentSettings::get_global(cx).cancel_generation_on_terminal_stop {
-                        this.cancel_generation(cx);
-                    }
-                })
-            })
-        })
-        .when(terminal_data.can_cancel(), |header| {
-            let terminal_id = terminal_data.id().clone();
-            header
-                .on_stop(cx.listener(move |this, _event, _window, cx| {
-                    this.cancel_terminal(terminal_id.clone(), cx);
+                header.on_stop(cx.listener(move |this, _event, _window, cx| {
+                    this.stop_terminal(&terminal, cx);
                 }))
-                .stop_description("Asks the agent to stop this process. Its output stays here.")
+            },
+        )
+        .when(terminal_data.can_cancel(), |header| {
+            header.stop_description("Asks the agent to stop this process. Its output stays here.")
         })
         .when_some(truncated_tooltip, |header, tooltip| {
             header.truncated(tooltip)
@@ -10381,6 +10554,35 @@ impl ThreadView {
             })
     }
 
+    /// Whether a tool call group shows its tool calls. A single one also does
+    /// when its own card is open, as the settings can have it from the start.
+    fn is_tool_call_group_open(
+        &self,
+        range: &Range<usize>,
+        group_id: &acp_v2::ToolCallId,
+        cx: &App,
+    ) -> bool {
+        self.expanded_tool_call_groups.contains(group_id)
+            || (self.tool_calls_in(range, cx).count() == 1
+                && self
+                    .entry_view_state
+                    .read(cx)
+                    .is_tool_call_expanded(group_id))
+    }
+
+    fn tool_calls_in<'a>(
+        &self,
+        range: &Range<usize>,
+        cx: &'a App,
+    ) -> impl Iterator<Item = &'a ToolCall> + Clone + use<'a> {
+        self.thread.read(cx).entries()[range.clone()]
+            .iter()
+            .filter_map(|entry| match entry {
+                AgentThreadEntry::ToolCall(tool_call) => Some(tool_call),
+                _ => None,
+            })
+    }
+
     fn render_tool_call_group_header(
         &self,
         range: Range<usize>,
@@ -10388,12 +10590,7 @@ impl ThreadView {
         expanded: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let tool_calls = self.thread.read(cx).entries()[range.clone()]
-            .iter()
-            .filter_map(|entry| match entry {
-                AgentThreadEntry::ToolCall(tool_call) => Some(tool_call),
-                _ => None,
-            });
+        let tool_calls = self.tool_calls_in(&range, cx);
         let noun = if tool_calls
             .clone()
             .all(|tool_call| *tool_call.kind() == acp_v2::ToolKind::Execute)
@@ -10402,11 +10599,29 @@ impl ThreadView {
         } else {
             "tool call"
         };
-        let latest = tool_calls
+        let running = tool_calls
             .clone()
+            .filter(|tool_call| is_tool_call_running(tool_call))
             .last()
+            .filter(|_| self.thread.read(cx).status() == ThreadStatus::Generating);
+        let latest = running
+            .or_else(|| tool_calls.clone().last())
             .map(|tool_call| tool_call_first_line(tool_call, cx))
             .unwrap_or_default();
+        let running_terminal = running.and_then(|tool_call| {
+            tool_call
+                .terminals()
+                .find(|terminal| terminal.read(cx).output().is_none())
+        });
+        let elapsed = running_terminal
+            .map(|terminal| terminal.read(cx).started_at().elapsed())
+            .filter(|elapsed| *elapsed > ELAPSED_DISPLAY_THRESHOLD);
+        let stoppable = running_terminal
+            .filter(|terminal| {
+                let terminal = terminal.read(cx);
+                terminal.is_process_backed() || terminal.can_cancel()
+            })
+            .cloned();
         let count = tool_calls.clone().count();
         let failed = tool_calls
             .filter(|tool_call| tool_call_failed(tool_call, cx))
@@ -10414,9 +10629,12 @@ impl ThreadView {
 
         h_flex()
             .id(("tool-call-group", range.start))
+            .debug_selector(|| format!("tool-call-group-{}", group_id.0))
+            // One height, with or without the stop button.
+            .h_6()
             .min_w_0()
             .mx_5()
-            .my_1()
+            .my_0p5()
             .px_1()
             .gap_1p5()
             .rounded_sm()
@@ -10449,9 +10667,48 @@ impl ThreadView {
                     .buffer_font(cx)
                     .truncate(),
             )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if !this.expanded_tool_call_groups.remove(&group_id) {
+            .when_some(elapsed, |header, elapsed| {
+                header.child(
+                    Label::new(format!("({})", duration_alt_display(elapsed)))
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                )
+            })
+            .when(running.is_some(), |header| {
+                header.child(
+                    Icon::new(IconName::LoadCircle)
+                        .size(IconSize::Small)
+                        .color(Color::Muted)
+                        .with_rotate_animation(2),
+                )
+            })
+            .when_some(stoppable, |header, terminal| {
+                header.child(
+                    IconButton::new(("stop-tool-call", range.start), IconName::Stop)
+                        .icon_size(IconSize::Small)
+                        .icon_color(Color::Error)
+                        .tooltip(Tooltip::text("Stop This Command"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.stop_terminal(&terminal, cx);
+                        })),
+                )
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                let opened = !this.expanded_tool_call_groups.remove(&group_id);
+                if opened {
                     this.expanded_tool_call_groups.insert(group_id.clone());
+                }
+                // A single tool call opens and closes with its card.
+                if count == 1 {
+                    this.entry_view_state.update(cx, |state, _| {
+                        if opened {
+                            state.expand_tool_call(group_id.clone());
+                        } else {
+                            state.collapse_tool_call(&group_id);
+                        }
+                    });
+                    this.materialize_tool_call_views(range.start, window, cx);
                 }
                 this.list_state.remeasure_items(range.clone());
                 cx.notify();
@@ -15060,6 +15317,17 @@ impl Render for ThreadView {
             .on_action(cx.listener(|this, _: &RecallNextMessage, window, cx| {
                 this.recall_message(false, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &QueueMessage, window, cx| {
+                if this.thread.read(cx).status() == ThreadStatus::Generating
+                    && !this.is_loading_contents
+                    && !this.message_editor.read(cx).is_empty(cx)
+                {
+                    cx.emit(AcpThreadViewEvent::Interacted);
+                    this.queue_message(this.message_editor.clone(), false, window, cx);
+                } else {
+                    this.send(window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &SendNextQueuedMessage, window, cx| {
                 if let Some(id) = this.message_queue.first_id() {
                     this.send_queued_message_now(id, window, cx);
@@ -15077,12 +15345,9 @@ impl Render for ThreadView {
                 }
             }))
             .on_action(
-                cx.listener(|this, _: &ToggleSteerFirstQueuedMessage, _, cx| {
-                    if this.as_native_thread(cx).is_none() {
-                        return;
-                    }
+                cx.listener(|this, _: &ToggleSteerFirstQueuedMessage, window, cx| {
                     if let Some(id) = this.message_queue.first_id() {
-                        this.toggle_queue_entry_steer(id, cx);
+                        this.toggle_queue_entry_steer(id, window, cx);
                     }
                 }),
             )

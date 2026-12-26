@@ -1,3 +1,4 @@
+use acp_thread::SteeredMessageId;
 use std::collections::VecDeque;
 
 use super::*;
@@ -13,6 +14,9 @@ pub struct QueueEntry {
     /// instead of waiting for generation to fully complete. Only the front
     /// entry's value matters, since messages are delivered in FIFO order.
     pub steer: bool,
+    /// Set once the agent was handed this message while working. It stays here until the
+    /// agent reads it, and is sent again if the agent stops first.
+    pub steered: Option<SteeredMessageId>,
     pub editor: Entity<MessageEditor>,
     pub _subscription: Subscription,
 }
@@ -128,9 +132,9 @@ impl MessageQueue {
         self.pause();
     }
 
-    pub fn clear(&mut self) {
-        self.entries.clear();
-        self.can_fast_track = false;
+    pub fn retain(&mut self, keep: impl FnMut(&QueueEntry) -> bool) {
+        self.entries.retain(keep);
+        self.can_fast_track &= !self.entries.is_empty();
     }
 
     /// Pops the front entry if a fast-track send is allowed (the user just

@@ -402,6 +402,8 @@ actions!(
         OpenAddContextMenu,
         /// Interrupts the current generation and sends the message immediately.
         SendImmediately,
+        /// Sends the message once the agent has finished, instead of at its next step.
+        QueueMessage,
         /// Shows the previous message of this session in the message box.
         RecallPreviousMessage,
         /// Shows the next message of this session in the message box, up to the one being written.
@@ -412,8 +414,8 @@ actions!(
         RemoveFirstQueuedMessage,
         /// Edits the first message in the queue (the next one to be sent).
         EditFirstQueuedMessage,
-        /// Toggles steering for the first queued message: when on, it interrupts
-        /// the agent at its next step instead of waiting for it to finish.
+        /// Toggles steering for the first queued message: when on, the agent gets it
+        /// at its next step instead of once it finishes.
         ToggleSteerFirstQueuedMessage,
         /// Clears all messages from the queue.
         ClearMessageQueue,

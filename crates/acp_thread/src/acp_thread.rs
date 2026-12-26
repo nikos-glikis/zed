@@ -3864,6 +3864,20 @@ pub fn refusal_fallback_model_from_meta(meta: &Option<acp_v2::Meta>) -> Option<S
         .map(|s| SharedString::from(s.to_owned()))
 }
 
+/// Identifies a message handed to the agent while it works.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SteeredMessageId(usize);
+
+/// A message the agent has been handed while it works but has not read yet. Agents don't
+/// report reading it; it shows in their next step after one ends.
+struct SteeredMessage {
+    id: SteeredMessageId,
+    content: Vec<acp_v2::ContentBlock>,
+    /// The message the agent was writing. Once it writes another one, it has moved on.
+    current_message: Option<acp_v1::MessageId>,
+    tool_call_finished: bool,
+}
+
 struct RunningTurn {
     id: u32,
     first_entry_index: usize,
@@ -3903,6 +3917,8 @@ pub struct AcpThread {
     shared_buffers: HashMap<Entity<Buffer>, BufferSnapshot>,
     turn_id: u32,
     running_turn: Option<RunningTurn>,
+    steered_messages: Vec<SteeredMessage>,
+    next_steered_message_id: usize,
     connection: Rc<dyn AgentConnection>,
     submissions: SessionSubmissions,
     activity: SessionActivity,
@@ -4064,6 +4080,8 @@ pub enum AcpThreadEvent {
     ActivityConfirmedIdle,
     SubmissionUpdated(SubmissionId),
     PromptUpdated,
+    /// The agent read a message it was handed while working, which is now in the thread.
+    SteeredMessageRead(SteeredMessageId),
     NewEntry,
     TitleUpdated,
     NoticesUpdated,
@@ -4202,6 +4220,7 @@ impl AcpThread {
                     this.update_idle_sleep_prevention(cx);
                 }
                 AcpThreadEvent::PromptUpdated
+                | AcpThreadEvent::SteeredMessageRead(_)
                 | AcpThreadEvent::ActivityConfirmedIdle
                 | AcpThreadEvent::SubmissionUpdated(_)
                 | AcpThreadEvent::NewEntry
@@ -4250,6 +4269,8 @@ impl AcpThread {
             provisional_title: None,
             project,
             running_turn: None,
+            steered_messages: Vec::new(),
+            next_steered_message_id: 0,
             turn_id: 0,
             submissions: SessionSubmissions::new(
                 receipt_submissions.map_or(SubmissionTransport::Completion, |transport| {
@@ -5216,6 +5237,7 @@ impl AcpThread {
         update: acp_v1::SessionUpdate,
         cx: &mut Context<Self>,
     ) -> Result<(), acp_v1::Error> {
+        self.show_read_steered_messages(&update, cx);
         match update {
             acp_v1::SessionUpdate::UserMessageChunk(acp_v1::ContentChunk {
                 content,
@@ -7758,6 +7780,141 @@ impl AcpThread {
         })
     }
 
+    /// Hands a message to the agent while it works, without stopping it. The message shows in
+    /// the thread once the agent reads it, see [`AcpThreadEvent::SteeredMessageRead`]. The task
+    /// resolves to false if the agent did not take it. `None` if this can't be done now.
+    pub fn steer(
+        &mut self,
+        content: Vec<acp_v2::ContentBlock>,
+        cx: &mut Context<Self>,
+    ) -> Option<(SteeredMessageId, Task<bool>)> {
+        if self.running_turn.is_none()
+            || !self.connection.supports_steering()
+            || self.validate_prompt_content(&content).is_err()
+        {
+            return None;
+        }
+        let request = acp_v2::PromptRequest::new(self.session_id().clone(), content.clone());
+        let accepted = self.connection.steer(request, cx);
+        let id = SteeredMessageId(self.next_steered_message_id);
+        self.next_steered_message_id += 1;
+        let current_message = match self.entries.last() {
+            Some(AgentThreadEntry::AssistantMessage(message)) => match message.chunks.last() {
+                Some(AssistantMessageChunk::Message {
+                    identity: MessageIdentity::Legacy(id),
+                    ..
+                }) => id.clone(),
+                _ => None,
+            },
+            _ => None,
+        };
+        self.steered_messages.push(SteeredMessage {
+            id,
+            content,
+            current_message,
+            tool_call_finished: false,
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let accepted = accepted.await.log_err().unwrap_or(false);
+            if !accepted {
+                this.update(cx, |this, _| {
+                    this.steered_messages.retain(|message| message.id != id);
+                })
+                .ok();
+            }
+            accepted
+        });
+        Some((id, task))
+    }
+
+    /// Whether the agent was handed this message and has not read it yet.
+    pub fn is_steered_message_unread(&self, id: SteeredMessageId) -> bool {
+        self.steered_messages.iter().any(|message| message.id == id)
+    }
+
+    /// Adds the handed messages the agent has read to the thread, before the step it read
+    /// them for.
+    fn show_read_steered_messages(
+        &mut self,
+        update: &acp_v1::SessionUpdate,
+        cx: &mut Context<Self>,
+    ) {
+        if self.steered_messages.is_empty() {
+            return;
+        }
+        let is_read: Box<dyn Fn(&SteeredMessage) -> bool> = match update {
+            acp_v1::SessionUpdate::AgentMessageChunk(chunk)
+            | acp_v1::SessionUpdate::AgentThoughtChunk(chunk) => {
+                let is_message = matches!(update, acp_v1::SessionUpdate::AgentMessageChunk(_));
+                let message_id = chunk.message_id.clone();
+                if is_message {
+                    for message in &mut self.steered_messages {
+                        if message.current_message.is_none() {
+                            message.current_message = message_id.clone();
+                        }
+                    }
+                }
+                Box::new(move |message| {
+                    message.tool_call_finished
+                        || (message_id.is_some()
+                            && message.current_message.is_some()
+                            && message.current_message != message_id)
+                })
+            }
+            acp_v1::SessionUpdate::ToolCall(call) => {
+                // Calls made together are one step: it ends with the last of them.
+                let starts_step = !self.entries.iter().rev().any(|entry| {
+                    matches!(entry, AgentThreadEntry::ToolCall(other)
+                    if other.id.0 == call.tool_call_id.0
+                        || matches!(
+                            other.status(),
+                            ToolCallStatus::Pending
+                                | ToolCallStatus::InProgress
+                                | ToolCallStatus::WaitingForConfirmation { .. }
+                        ))
+                });
+                Box::new(move |message| starts_step && message.tool_call_finished)
+            }
+            acp_v1::SessionUpdate::ToolCallUpdate(update) => {
+                if matches!(
+                    update.fields.status,
+                    Some(acp_v1::ToolCallStatus::Completed | acp_v1::ToolCallStatus::Failed)
+                ) {
+                    for message in &mut self.steered_messages {
+                        message.tool_call_finished = true;
+                    }
+                }
+                return;
+            }
+            _ => return,
+        };
+        let (read, unread) = mem::take(&mut self.steered_messages)
+            .into_iter()
+            .partition(|message| is_read(message));
+        self.steered_messages = unread;
+        let read: Vec<SteeredMessage> = read;
+        let language_registry = self.project.read(cx).languages().clone();
+        let path_style = self.project.read(cx).path_style(cx);
+        for message in read {
+            let mut content = MessageContent::default();
+            for block in message.content {
+                content.append_prompt(block, &language_registry, path_style, cx);
+            }
+            self.push_entry(
+                AgentThreadEntry::UserMessage(UserMessage {
+                    identity: MessageIdentity::Legacy(None),
+                    meta: None,
+                    client_id: None,
+                    is_optimistic: true,
+                    content,
+                    indented: false,
+                }),
+                cx,
+            );
+            cx.emit(AcpThreadEvent::SteeredMessageRead(message.id));
+        }
+    }
+
     pub fn can_retry(&self, cx: &App) -> bool {
         let supports_retry = match self.submissions.transport() {
             SubmissionTransport::Receipt(submissions) => submissions.supports_retry(),
@@ -7868,6 +8025,7 @@ impl AcpThread {
                 // state even when the send_task is cancelled before tx.send().
                 if is_same_turn {
                     this.running_turn.take();
+                    this.steered_messages.clear();
                     this.set_foreground_state(
                         acp_v2::StateUpdate::Idle(acp_v2::IdleStateUpdate::new()),
                         cx,
@@ -8092,6 +8250,7 @@ impl AcpThread {
             }
             return Ok(Task::ready(Ok(())));
         };
+        self.steered_messages.clear();
         self.shrink_message_source_capacity(turn.first_entry_index);
         self.mark_pending_entries_as_canceled(permission_outcome, cx);
         self.set_foreground_state(

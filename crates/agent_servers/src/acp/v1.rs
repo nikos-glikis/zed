@@ -84,6 +84,9 @@ pub struct AcpConnection {
     auth_status: Option<Rc<ConnectionAuthStatus>>,
     agent_server_store: WeakEntity<AgentServerStore>,
     agent_capabilities: acp::AgentCapabilities,
+    /// Whether the agent takes messages while it works, through the `_session/steering`
+    /// extension.
+    supports_steering: bool,
     /// Whether Zed advertised the subagents capability on this connection.
     accepts_subagent_updates: bool,
     request_elicitations: Entity<ElicitationStore>,
@@ -722,6 +725,16 @@ impl AcpConnection {
             cx,
         );
 
+        // Agents advertise it in either place.
+        let supports_steering = [&response.meta, &response.agent_capabilities.meta]
+            .into_iter()
+            .flatten()
+            .any(|meta| {
+                meta.get("steering")
+                    .and_then(|steering| steering.get("supported"))
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+            });
         let agent_info = response.agent_info;
         let telemetry_id = agent_info
             .as_ref()
@@ -795,6 +808,7 @@ impl AcpConnection {
             sessions,
             pending_sessions: RefCell::new(HashMap::default()),
             agent_capabilities: response.agent_capabilities,
+            supports_steering,
             accepts_subagent_updates,
             request_elicitations,
             defaults,
@@ -845,6 +859,7 @@ impl AcpConnection {
             auth_status: None,
             agent_server_store,
             agent_capabilities,
+            supports_steering: false,
             accepts_subagent_updates,
             request_elicitations,
             defaults,
@@ -1925,6 +1940,48 @@ impl AgentConnection for AcpConnection {
                     }
                 }
             }
+        })
+    }
+
+    fn supports_steering(&self) -> bool {
+        self.supports_steering
+    }
+
+    fn steer(&self, params: acp_v2::PromptRequest, cx: &mut App) -> Task<Result<bool>> {
+        #[derive(Deserialize)]
+        struct SteeringResponse {
+            outcome: String,
+            reason: Option<String>,
+        }
+
+        let request = acp_thread::content::prompt_to_v1(params).and_then(|params| {
+            let params = params.meta(acp::Meta::from_iter([(
+                "steering".into(),
+                // An agent that just finished says so, instead of starting on its own.
+                serde_json::json!({"idleBehavior": "promptRequired"}),
+            )]));
+            Ok(agent_client_protocol::UntypedMessage::new(
+                "_session/steering",
+                params,
+            )?)
+        });
+        let request = match request {
+            Ok(request) => request,
+            Err(error) => return Task::ready(Err(error)),
+        };
+        let connection = self.connection.clone();
+        cx.foreground_executor().spawn(async move {
+            let response = connection.send_request(request).block_task().await?;
+            let response: SteeringResponse = serde_json::from_value(response)?;
+            let accepted = matches!(response.outcome.as_str(), "injected" | "startedNewTurn");
+            if !accepted {
+                log::info!(
+                    "Agent did not take a message while working: {} ({})",
+                    response.outcome,
+                    response.reason.unwrap_or_default()
+                );
+            }
+            Ok(accepted)
         })
     }
 

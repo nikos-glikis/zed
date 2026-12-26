@@ -56,22 +56,31 @@ pub(crate) fn thinking_effort_trigger(
     menu_open: bool,
     standalone: bool,
 ) -> ButtonLike {
-    let (label_color, icon) = if menu_open {
+    let icon = standalone.then_some((IconName::ThinkingMode, Color::Accent));
+    response_control_trigger(id, label, menu_open, icon)
+}
+
+/// `icon` is `None` for a trigger attached to a button on its left that already shows one.
+pub(crate) fn response_control_trigger(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    menu_open: bool,
+    icon: Option<(IconName, Color)>,
+) -> ButtonLike {
+    let (label_color, chevron) = if menu_open {
         (Color::Accent, IconName::ChevronUp)
     } else {
         (Color::Muted, IconName::ChevronDown)
     };
     let label = Label::new(label).size(LabelSize::Small).color(label_color);
-    let chevron = Icon::new(icon).size(IconSize::XSmall).color(Color::Muted);
-    let trigger = if standalone {
+    let chevron = Icon::new(chevron)
+        .size(IconSize::XSmall)
+        .color(Color::Muted);
+    let trigger = if let Some((icon, icon_color)) = icon {
         ButtonLike::new(id).child(
             h_flex()
                 .gap_1()
-                .child(
-                    Icon::new(IconName::ThinkingMode)
-                        .size(IconSize::Small)
-                        .color(Color::Accent),
-                )
+                .child(Icon::new(icon).size(IconSize::Small).color(icon_color))
                 .child(label)
                 .child(chevron),
         )

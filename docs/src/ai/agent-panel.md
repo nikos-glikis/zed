@@ -62,9 +62,9 @@ You can click on the card that contains your message and re-submit it with an ad
 
 ### Queueing Messages
 
-Messages sent while the agent is in the generating state get, by default, queued.
+External agents that support it (such as Claude Agent, Codex and OpenCode) get a message sent while they work right away, and read it at their next step, for example after the running command. Press enter again to stop the agent and send it now, or use {#action agent::QueueMessage} to have it wait until the agent finishes.
 
-By default, queued messages get sent once the agent finishes generating. If you want a queued message to reach the Zed Agent sooner—interrupting it at its next step (usually between a tool call and a response) rather than waiting for it to finish—toggle "Steer" on that message. Steering is only available for the Zed Agent, since Zed can't detect turn boundaries for external agents.
+For other agents, messages sent while the agent is in the generating state get queued, and are sent once it finishes generating. If you want a queued message to reach the Zed Agent sooner—interrupting it at its next step (usually between a tool call and a response) rather than waiting for it to finish—toggle "Steer" on that message.
 
 You can edit or remove (an individual or all) queued messages.
 You can also still interrupt the agent immediately if you want by either clicking on the stop button or by clicking the "Send Now" (double-enter) on a queued message.

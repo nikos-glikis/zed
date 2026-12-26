@@ -96,8 +96,8 @@ use crate::{
     Agent, AgentDiffPane, AgentInitialContent, AgentPanel, AgentPanelEvent, AllowAlways, AllowOnce,
     AuthorizeToolCall, ClearMessageQueue, CycleFavoriteModels, CycleModeSelector,
     CycleThinkingEffort, EditFirstQueuedMessage, ExpandMessageEditor, Follow, KeepAll, NewThread,
-    OpenAddContextMenu, OpenAgentDiff, RecallNextMessage, RecallPreviousMessage, RejectAll,
-    RejectOnce, RemoveFirstQueuedMessage, ResetThreadToDefaults, SaveThreadAsDefaults,
+    OpenAddContextMenu, OpenAgentDiff, QueueMessage, RecallNextMessage, RecallPreviousMessage,
+    RejectAll, RejectOnce, RemoveFirstQueuedMessage, ResetThreadToDefaults, SaveThreadAsDefaults,
     ScrollOutputLineDown, ScrollOutputLineUp, ScrollOutputPageDown, ScrollOutputPageUp,
     ScrollOutputToBottom, ScrollOutputToNextMessage, ScrollOutputToPreviousMessage,
     ScrollOutputToTop, SendImmediately, SendNextQueuedMessage, ToggleFastMode,
@@ -375,6 +375,7 @@ impl Conversation {
                     | AcpThreadEvent::ModeUpdated(_)
                     | AcpThreadEvent::ConfigOptionsUpdated(_)
                     | AcpThreadEvent::WorkingDirectoriesUpdated
+                    | AcpThreadEvent::SteeredMessageRead(_)
                     | AcpThreadEvent::PromptUpdated => {}
                 }
                 this.updated_at = Some(Instant::now());
@@ -806,6 +807,7 @@ fn affects_thread_metadata(event: &AcpThreadEvent) -> bool {
         | AcpThreadEvent::SubagentSpawned(_)
         | AcpThreadEvent::SubagentAssociationUpdated
         | AcpThreadEvent::NoticesUpdated
+        | AcpThreadEvent::SteeredMessageRead(_)
         | AcpThreadEvent::PromptUpdated => false,
     }
 }
@@ -2147,27 +2149,34 @@ impl ConversationView {
                 }
             }
             AcpThreadEvent::NewEntry => {
-                let len = thread.read(cx).entries().len();
-                let index = len - 1;
                 if let Some(active) = self.thread_view(&session_id) {
                     let entry_view_state = active.read(cx).entry_view_state.clone();
                     let list_state = active.read(cx).list_state.clone();
-                    entry_view_state.update(cx, |view_state, cx| {
-                        view_state.sync_entry(index, thread, window, cx);
-                        list_state.splice_focusable(
-                            index..index,
-                            [view_state
-                                .entry(index)
-                                .and_then(|entry| entry.focus_handle(cx))],
-                        );
-                    });
-                    // A tool call that joins a group turns the entries before it
-                    // into the group's line.
-                    let start = thread_view::tool_call_group(thread.read(cx).entries(), index, cx)
-                        .map_or(index.saturating_sub(1), |(range, _)| range.start);
-                    list_state.remeasure_items(start..index);
+                    // One update can add several entries, such as a message the agent read
+                    // and its next step. The first event then handles them all.
+                    let new_entries =
+                        entry_view_state.read(cx).entry_count()..thread.read(cx).entries().len();
+                    for index in new_entries {
+                        entry_view_state.update(cx, |view_state, cx| {
+                            view_state.sync_entry(index, thread, window, cx);
+                            list_state.splice_focusable(
+                                index..index,
+                                [view_state
+                                    .entry(index)
+                                    .and_then(|entry| entry.focus_handle(cx))],
+                            );
+                        });
+                        // A tool call that joins a group turns the entries before it
+                        // into the group's line.
+                        let start =
+                            thread_view::tool_call_group(thread.read(cx).entries(), index, cx)
+                                .map_or(index.saturating_sub(1), |(range, _)| range.start);
+                        list_state.remeasure_items(start..index);
+                        active.update(cx, |active, cx| {
+                            active.sync_elicitation_state_for_entry(index, window, cx);
+                        });
+                    }
                     active.update(cx, |active, cx| {
-                        active.sync_elicitation_state_for_entry(index, window, cx);
                         active.sync_editor_mode(cx);
                         active.sync_generating_indicator(cx);
                     });
@@ -2182,9 +2191,13 @@ impl ConversationView {
                     });
                     // A tool call that joins a group turns the entries before it
                     // into the group's line.
-                    let start = thread_view::tool_call_group(thread.read(cx).entries(), *index, cx)
+                    let entries = thread.read(cx).entries();
+                    let start = thread_view::tool_call_group(entries, *index, cx)
                         .map_or(index.saturating_sub(1), |(range, _)| range.start);
-                    list_state.remeasure_items(start..*index + 1);
+                    // One that leaves a group splits it: the rest gets a line of its own.
+                    let end = thread_view::tool_call_group(entries, *index + 1, cx)
+                        .map_or(*index + 1, |(range, _)| range.end);
+                    list_state.remeasure_items(start..end);
                     active.update(cx, |active, cx| {
                         if active.editing_message == Some(*index)
                             && !active.can_edit_user_message(*index, cx)
@@ -2502,6 +2515,15 @@ impl ConversationView {
             AcpThreadEvent::NoticesUpdated => {
                 if let Some(thread_view) = self.thread_view(&session_id) {
                     thread_view.update(cx, |_, cx| cx.notify());
+                }
+            }
+            AcpThreadEvent::SteeredMessageRead(id) => {
+                if let Some(thread_view) = self.thread_view(&session_id) {
+                    thread_view.update(cx, |view, cx| {
+                        view.message_queue
+                            .retain(|entry| entry.steered != Some(*id));
+                        cx.notify();
+                    });
                 }
             }
             AcpThreadEvent::PromptUpdated => {
@@ -8217,6 +8239,176 @@ pub(crate) mod tests {
                 }
             });
         }
+    }
+
+    /// Sets up an agent that takes messages while it works, and is working on "first".
+    async fn setup_steering<'a>(
+        cx: &'a mut TestAppContext,
+    ) -> (
+        StubAgentConnection,
+        acp_thread::StubSteering,
+        Entity<ConversationView>,
+        &'a mut VisualTestContext,
+    ) {
+        init_test(cx);
+        let steering = acp_thread::StubSteering::default();
+        let connection = StubAgentConnection::new().with_steering(steering.clone());
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace(conversation_view.clone(), cx);
+        press_enter_with(&conversation_view, "first", cx);
+        (connection, steering, conversation_view, cx)
+    }
+
+    fn press_enter_with(
+        conversation_view: &Entity<ConversationView>,
+        text: &str,
+        cx: &mut VisualTestContext,
+    ) {
+        message_editor(conversation_view, cx).update_in(cx, |editor, window, cx| {
+            editor.set_text(text, window, cx);
+        });
+        active_thread(conversation_view, cx)
+            .update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+    }
+
+    /// The messages waiting above the message box, and those in the thread.
+    fn waiting_and_sent(
+        conversation_view: &Entity<ConversationView>,
+        cx: &mut VisualTestContext,
+    ) -> (usize, Vec<String>) {
+        active_thread(conversation_view, cx).read_with(cx, |view, cx| {
+            let sent = view
+                .thread
+                .read(cx)
+                .entries()
+                .iter()
+                .filter_map(|entry| match entry {
+                    AgentThreadEntry::UserMessage(message) => {
+                        Some(message.content.to_markdown(cx).trim().to_string())
+                    }
+                    _ => None,
+                })
+                .collect();
+            (view.message_queue.len(), sent)
+        })
+    }
+
+    #[gpui::test]
+    async fn test_steered_message_is_read_at_the_next_step(cx: &mut TestAppContext) {
+        let (connection, steering, conversation_view, cx) = setup_steering(cx).await;
+        let session_id = active_thread(&conversation_view, cx)
+            .read_with(cx, |view, cx| view.thread.read(cx).session_id().clone());
+        let update = |update: acp_v1::SessionUpdate, cx: &mut VisualTestContext| {
+            cx.update(|_, cx| connection.send_update(session_id.clone(), update, cx));
+            cx.run_until_parked();
+        };
+        let text = |id: &str| {
+            acp_v1::SessionUpdate::AgentMessageChunk(
+                acp_v1::ContentChunk::new("text".into()).message_id(acp_v1::MessageId::new(id)),
+            )
+        };
+        let call = |id: &str| {
+            acp_v1::SessionUpdate::ToolCall(
+                acp_v1::ToolCall::new(id.to_string(), "command")
+                    .status(acp_v1::ToolCallStatus::InProgress),
+            )
+        };
+        let finish = |id: &str| {
+            acp_v1::SessionUpdate::ToolCallUpdate(acp_v1::ToolCallUpdate::new(
+                id.to_string(),
+                acp_v1::ToolCallUpdateFields::new().status(acp_v1::ToolCallStatus::Completed),
+            ))
+        };
+        let first = || vec!["first".to_string()];
+
+        update(text("one"), cx);
+        press_enter_with(&conversation_view, "second", cx);
+        assert_eq!(steering.messages.lock().len(), 1);
+        assert!(connection.take_cancel_calls().is_empty());
+
+        // The step goes on: the same text, then the commands that belong to it.
+        for step in [text("one"), call("a"), call("b"), finish("a")] {
+            update(step, cx);
+            assert_eq!(waiting_and_sent(&conversation_view, cx), (1, first()));
+        }
+        update(finish("b"), cx);
+        update(text("two"), cx);
+        let sent = vec!["first".to_string(), "second".to_string()];
+        assert_eq!(waiting_and_sent(&conversation_view, cx), (0, sent.clone()));
+
+        // Read while writing: the agent then writes another message.
+        press_enter_with(&conversation_view, "third", cx);
+        update(text("two"), cx);
+        assert_eq!(waiting_and_sent(&conversation_view, cx), (1, sent.clone()));
+        update(text("three"), cx);
+        let sent = [sent, vec!["third".to_string()]].concat();
+        assert_eq!(waiting_and_sent(&conversation_view, cx), (0, sent.clone()));
+
+        // Nothing is sent twice once the agent finishes.
+        connection.end_turn(session_id.clone(), acp_v1::StopReason::EndTurn);
+        cx.run_until_parked();
+        assert_eq!(waiting_and_sent(&conversation_view, cx), (0, sent));
+        assert!(connection.take_cancel_calls().is_empty());
+    }
+
+    #[gpui::test]
+    async fn test_steered_messages_are_sent_again_on_interrupt(cx: &mut TestAppContext) {
+        let (connection, steering, conversation_view, cx) = setup_steering(cx).await;
+        press_enter_with(&conversation_view, "second", cx);
+        press_enter_with(&conversation_view, "third", cx);
+        assert_eq!(steering.messages.lock().len(), 2);
+
+        // A message the agent already has can't be taken back.
+        active_thread(&conversation_view, cx).update_in(cx, |view, _, cx| {
+            let id = view.message_queue.first_id().expect("a waiting message");
+            assert!(view.remove_from_queue(id, cx).is_none());
+            view.clear_queue(cx);
+        });
+        assert_eq!(waiting_and_sent(&conversation_view, cx).0, 2);
+
+        press_enter_with(&conversation_view, "", cx);
+        assert_eq!(connection.take_cancel_calls().len(), 1);
+        let (waiting, sent) = waiting_and_sent(&conversation_view, cx);
+        assert_eq!(waiting, 0);
+        assert_eq!(sent.len(), 2);
+        assert!(sent[1].contains("second") && sent[1].contains("third"));
+    }
+
+    #[gpui::test]
+    async fn test_message_not_steered_is_sent_when_the_agent_finishes(cx: &mut TestAppContext) {
+        let (connection, steering, conversation_view, cx) = setup_steering(cx).await;
+        let session_id = active_thread(&conversation_view, cx)
+            .read_with(cx, |view, cx| view.thread.read(cx).session_id().clone());
+
+        // Sent with "when finished": the agent doesn't get it early.
+        message_editor(&conversation_view, cx).update_in(cx, |editor, window, cx| {
+            editor.set_text("second", window, cx);
+        });
+        active_thread(&conversation_view, cx).update_in(cx, |view, window, cx| {
+            view.queue_message(view.message_editor.clone(), false, window, cx)
+        });
+        cx.run_until_parked();
+        assert!(steering.messages.lock().is_empty());
+        connection.end_turn(session_id.clone(), acp_v1::StopReason::EndTurn);
+        cx.run_until_parked();
+        let sent = vec!["first".to_string(), "second".to_string()];
+        assert_eq!(waiting_and_sent(&conversation_view, cx), (0, sent.clone()));
+
+        // The agent did not take it, or finished without reading it.
+        for (text, declines) in [("third", true), ("fourth", false)] {
+            steering
+                .declines
+                .store(declines, std::sync::atomic::Ordering::SeqCst);
+            press_enter_with(&conversation_view, text, cx);
+            assert_eq!(waiting_and_sent(&conversation_view, cx).0, 1);
+            connection.end_turn(session_id.clone(), acp_v1::StopReason::EndTurn);
+            cx.run_until_parked();
+            let (waiting, sent) = waiting_and_sent(&conversation_view, cx);
+            assert_eq!((waiting, sent.last().map(String::as_str)), (0, Some(text)));
+        }
+        assert!(connection.take_cancel_calls().is_empty());
     }
 
     #[gpui::test]
@@ -17913,6 +18105,72 @@ pub(crate) mod tests {
 
             assert_eq!(text, expected_txt);
         })
+    }
+
+    #[gpui::test]
+    async fn test_running_commands_share_one_line(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+        let mut line_height = None;
+        for (id, status) in [
+            ("first", acp_v2::ToolCallStatus::InProgress),
+            ("first", acp_v2::ToolCallStatus::Completed),
+            ("second", acp_v2::ToolCallStatus::InProgress),
+            ("second", acp_v2::ToolCallStatus::Failed),
+        ] {
+            thread.update(cx, |thread, cx| {
+                thread
+                    .upsert_wire_tool_call(
+                        acp_v2::ToolCallUpdate::new(id)
+                            .title("a command\nof several\nlines")
+                            .kind(acp_v2::ToolKind::Execute)
+                            .status(status),
+                        cx,
+                    )
+                    .expect("tool call");
+            });
+            cx.run_until_parked();
+            let height = cx
+                .debug_bounds("tool-call-group-first")
+                .expect("the line")
+                .size
+                .height;
+            assert_eq!(*line_height.get_or_insert(height), height);
+            assert!(cx.debug_bounds("tool-call-first-standalone").is_none());
+            assert!(cx.debug_bounds("tool-call-second-standalone").is_none());
+        }
+    }
+
+    #[gpui::test]
+    async fn test_a_single_command_opens_with_its_line(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+        thread.update(cx, |thread, cx| {
+            thread
+                .upsert_wire_tool_call(
+                    acp_v2::ToolCallUpdate::new("only")
+                        .title("a command")
+                        .kind(acp_v2::ToolKind::Execute)
+                        .status(acp_v2::ToolCallStatus::InProgress),
+                    cx,
+                )
+                .expect("tool call");
+        });
+        cx.run_until_parked();
+        for open in [true, false] {
+            let line = cx.debug_bounds("tool-call-group-only").expect("the line");
+            cx.simulate_click(line.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+            assert_eq!(cx.debug_bounds("tool-call-only-standalone").is_some(), open);
+        }
     }
 
     #[gpui::test]

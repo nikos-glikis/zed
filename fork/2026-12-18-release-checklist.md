@@ -1,6 +1,6 @@
 # Release checklist
 
-Date: 2026-12-18, updated 2026-12-23
+Date: 2026-12-18, updated 2026-12-25
 
 Run this before using a new build daily, and after every rebase onto a newer Zed. It has two parts: the automated tests, and then what only a person at the screen can check. The changes are described in `2026-12-15-changes-from-stock-zed.md`.
 
@@ -11,7 +11,7 @@ The compiler catches renamed and removed Zed APIs. It does not catch changed beh
 Run them with one command (about 10 minutes the first time, while it builds):
 
 ```
-cargo test -p project -p tab_switcher -p recent_projects -p sidebar -p zed -p workspace -p terminal -p terminal_view -p gpui_linux -p db -p agent_ui -p worktree -p editor -p acp_thread -p agent_servers -p agent_settings -- session_bar::tests fork_tests resume_tests busy_tests backup::tests account_tests agent_order::tests test_spaces_on_the_same_folders test_saving_a_workspace_marks test_single_file_worktree_sees test_go_to_hunk_continues test_restore_replayed_images test_known_agent_logo test_max_idle_retained_threads test_symbol_name test_agent_code_span_resolver test_definition_line test_shell_quote start_fresh test_start_agent_fresh codex_session_erase test_files_dropped_while_loading test_terminal_moves_keep_the_terminal test_files_open_in_the_panel test_panel_files_save_on_close test_lasting_id_survives_a_restart test_left_draft_with_text_survives_a_restart test_other_agent_sessions_open_when_first_shown test_editor_zoom_with_scroll_wheel a_dock_gets_the_count_and_urgency the_question_shows_once test_entries_share_a_registry_agent test_sending_while_following test_recent_projects test_thread_folders_are_added projects_open_in_the_window is_open_folder test_resize_keys_leave_full_screen test_files_outside_the_project_share test_untrusted_repository test_tab_count test_restored_tab test_followed_agent
+cargo test -p project -p tab_switcher -p recent_projects -p sidebar -p zed -p workspace -p terminal -p terminal_view -p gpui_linux -p db -p agent_ui -p worktree -p editor -p acp_thread -p agent_servers -p agent_settings -- session_bar::tests fork_tests resume_tests busy_tests backup::tests account_tests agent_order::tests test_spaces_on_the_same_folders test_saving_a_workspace_marks test_single_file_worktree_sees test_go_to_hunk_continues test_restore_replayed_images test_known_agent_logo test_max_idle_retained_threads test_symbol_name test_agent_code_span_resolver test_definition_line test_shell_quote start_fresh test_start_agent_fresh codex_session_erase test_files_dropped_while_loading test_terminal_moves_keep_the_terminal test_files_open_in_the_panel test_panel_files_save_on_close test_lasting_id_survives_a_restart test_left_draft_with_text_survives_a_restart test_other_agent_sessions_open_when_first_shown test_editor_zoom_with_scroll_wheel a_dock_gets_the_count_and_urgency the_question_shows_once test_entries_share_a_registry_agent steered test_sending_while_following test_recent_projects test_thread_folders_are_added projects_open_in_the_window is_open_folder test_resize_keys_leave_full_screen test_files_outside_the_project_share test_untrusted_repository test_tab_count test_restored_tab test_followed_agent
 ```
 
 Every test should pass. Zed's own suites are larger and slower. Run the affected crate's full suite once after a rebase, for example `cargo test -p sidebar`. Stock tests that fail by design: `test_open_project_closes_empty_workspace_but_not_non_empty_ones` (opening a folder keeps the space and its tabs, so there is nothing to ask), and `test_workspace_assignment` (workspace persistence), which expects saving a workspace to delete another on the same folders, which the fork no longer does, so that spaces can share folders.
@@ -27,6 +27,7 @@ Every test should pass. Zed's own suites are larger and slower. Run the affected
 | A file opened from outside the project keeps reloading after being replaced more than once | `test_single_file_worktree_sees_…` (1) | `crates/worktree/tests/integration/worktree_tests.rs` |
 | Spaces on the same folders are all saved; saving a workspace marks its session as the one to restore (the safer restore) | `test_spaces_on_the_same_folders…`, `test_saving_a_workspace_marks…` (2) | `crates/workspace/src/persistence.rs` |
 | A file dropped on an agent session that is still loading lands in its message once it loads | `test_files_dropped_while_loading…` (1) | `crates/agent_ui/src/conversation_view.rs` |
+| Messages while the agent works: read at its next step and not before, sent again on interrupt or when the agent finished first, never twice otherwise; "when finished" waits | `steered` (3) | `crates/agent_ui/src/conversation_view.rs` |
 | Sending a message while following the agent keeps the cursor in the message box | `test_sending_while_following_keeps_focus` (1) | `crates/agent_ui/src/conversation_view.rs` |
 | A question the agent's reply already asks, or a field titled with it, shows once in the input card | `the_question_shows_once` (1) | `crates/agent_ui/src/conversation_view/elicitation.rs` |
 | The dock badge: what a dock gets on D-Bus (app, count, urgent); needs `dbus-daemon` installed. The bar's count (agents that need you, urgent while one waits for input), added up over windows, is in `test_agents_wanting_attention` | `a_dock_gets_the_count_and_urgency` (1) | `crates/gpui_linux/src/linux/launcher_entry.rs` |
@@ -82,7 +83,7 @@ Use a copy of your data for the first run of a new build: `zed --user-data-dir <
 - [ ] Open a folder (Open Recent or the title bar): the current space changes folder, keeps its tabs, terminals and agents.
 - [ ] `ctrl-alt-1…9` jump to spaces in the numbered order.
 - [ ] Rename with F2 and inline, reorder by drag, close a space (asks when it has pinned agents).
-- [ ] Labels: add two to a space, change a color, switch between the by-label and all-spaces views, filter by chips, Pinned chip.
+- [ ] Labels: add two to a space, change a color, switch between the by-label and all-spaces views, filter by chips, Pinned chip; dots on spaces in the all-spaces view match the chips, names in the by-label view.
 - [ ] Space tooltip: folders with git branches, what runs in it.
 
 ### Agents and terminals in the bar
@@ -113,6 +114,7 @@ Use a copy of your data for the first run of a new build: `zed --user-data-dir <
 - [ ] Drag a terminal's title from the agent panel into the editor area, a split edge, and the terminal dock. The same shell moves, with its output and running program.
 - [ ] Space menu → New Center Terminal opens a full-size tab; New Agent Terminal opens in the panel.
 - [ ] Wide bottom dock (`ctrl-alt-shift-j`): the session's terminals move into it and back, and nothing restarts.
+- [ ] Have an agent write a sentence, then run `sleep 5` five times, one by one: the sentence moves up once and then stays put. The line shows the running command, and clicking it opens it (2026-12-26).
 - [ ] Tool call groups fold and unfold. "N commands running" shows for background commands.
 - [ ] A background command and a subagent together show "1 command, 1 subagent running". Clicking opens both cards, and the subagent leaves the count when it ends (2026-12-24).
 - [ ] Kill Zed while a background command runs, then start it again: the command doesn't show as running (2026-12-24).
@@ -120,8 +122,11 @@ Use a copy of your data for the first run of a new build: `zed --user-data-dir <
 - [ ] Links in agent messages: a bare file name, `file:line`, a class or function name (with a language server running), a full path outside the project. A PDF or other binary opens in the system app.
 - [ ] Copy on select shows "Copied". Ctrl+scroll resizes only the area under the mouse.
 - [ ] Fork and rename a thread (`/fork`, `/rename`). The rename shows in `codex resume` / `claude --resume` too.
+- [ ] Right-click an agent session → Copy Session ID, in Codex, Claude and OpenCode: the ID opens the same conversation in the agent's CLI (2026-12-26).
 - [ ] Right-click a throwaway agent session → Start Fresh…: it is empty, with the same name and place, and answers a new message. The old conversation is gone from `codex resume` / `claude --resume` and from History. Try it once per agent.
 - [ ] `/status` in a Claude thread shows the account.
+- [ ] In a Codex session, "Standard" or "Fast" is always visible under the message box; `ctrl-alt-.` switches it (2026-12-26).
+- [ ] In a Claude session, the model list and its button show "<model> (default)" instead of "Default (recommended)" (2026-12-26).
 
 ### Workspace
 - [ ] Change a space's folder: the title bar's project menu still lists the old one, at the top of Recent Projects. Folders of other spaces are listed without an `×`.

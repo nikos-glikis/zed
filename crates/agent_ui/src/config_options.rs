@@ -26,7 +26,8 @@ use zed_actions::agent::ToggleModelSelector;
 
 use crate::model_search;
 use crate::ui::{
-    description_tooltip, documentation_aside_side, fast_mode_button, thinking_effort_trigger,
+    description_tooltip, documentation_aside_side, fast_mode_button, response_control_trigger,
+    thinking_effort_trigger,
 };
 use crate::{
     CycleFavoriteModels, CycleModeSelector, CycleThinkingEffort, ToggleFastMode,
@@ -45,6 +46,10 @@ fn toolbar_category(
         (acp::SessionConfigKind::Select(_), Model | ThoughtLevel | Mode)
             if count_config_options(option) > 0 =>
         {
+            Some(category)
+        }
+        // With a single speed there is nothing to choose.
+        (acp::SessionConfigKind::Select(_), Speed) if count_config_options(option) > 1 => {
             Some(category)
         }
         (acp::SessionConfigKind::Boolean(_), Speed) => Some(category),
@@ -167,26 +172,8 @@ impl ConfigOptionsView {
         selector.update(cx, |selector, cx| selector.toggle_picker(window, cx))
     }
 
-    pub fn toggle_fast_mode(&self, window: &Window, cx: &mut App) {
-        let Some(option) = self
-            .config_options
-            .config_options()
-            .into_iter()
-            .find(|option| {
-                toolbar_category(option) == Some(&acp::SessionConfigOptionCategory::Speed)
-            })
-        else {
-            return;
-        };
-
-        toggle_boolean_config_option(
-            self.config_options.clone(),
-            self.agent_server.clone(),
-            option.config_id,
-            self.fs.clone(),
-            window,
-            cx,
-        );
+    pub fn toggle_fast_mode(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.cycle_category_option(acp::SessionConfigOptionCategory::Speed, false, window, cx);
     }
 
     pub fn cycle_category_option(
@@ -605,6 +592,11 @@ impl Render for ConfigOptionSelector {
                 let menu_open = picker_handle.is_deployed();
 
                 let option_category = option.category.clone();
+                let is_speed = option_category == Some(acp::SessionConfigOptionCategory::Speed);
+                // Agents list their standard speed first.
+                let is_fast = extract_options(&self.config_options, &self.config_id)
+                    .first()
+                    .is_some_and(|standard| standard.value != select.current_value);
                 let option_name = option.name;
                 let option_description = option.description;
 
@@ -665,6 +657,12 @@ impl Render for ConfigOptionSelector {
                                         KeyBinding::for_action(&CycleThinkingEffort, cx),
                                     ));
                             }
+                            acp::SessionConfigOptionCategory::Speed => {
+                                content = content.child(action_tooltip_container(
+                                    "Change Speed",
+                                    KeyBinding::for_action(&ToggleFastMode, cx),
+                                ));
+                            }
                             _ => {}
                         }
                     }
@@ -672,9 +670,19 @@ impl Render for ConfigOptionSelector {
                 });
 
                 if self.is_response_control {
+                    let trigger = if is_speed {
+                        let icon = if is_fast {
+                            (IconName::FastForward, Color::Accent)
+                        } else {
+                            (IconName::FastForwardOff, Color::Muted)
+                        };
+                        response_control_trigger(id, label, menu_open, Some(icon))
+                    } else {
+                        thinking_effort_trigger(id, label, menu_open, true)
+                    };
                     return PickerPopoverMenu::new(
                         picker,
-                        thinking_effort_trigger(id, label, menu_open, true).aria_label(aria_label),
+                        trigger.aria_label(aria_label),
                         tooltip,
                         gpui::Anchor::BottomLeft,
                         cx,
@@ -1160,30 +1168,65 @@ fn extract_options(
     };
 
     match &option.kind {
-        acp::SessionConfigKind::Select(select) => match &select.options {
-            acp::SessionConfigSelectOptions::Ungrouped(options) => options
-                .iter()
-                .map(|opt| ConfigOptionValue {
+        acp::SessionConfigKind::Select(select) => select_option_values(&select.options),
+        _ => Vec::new(),
+    }
+}
+
+fn select_option_values(options: &acp::SessionConfigSelectOptions) -> Vec<ConfigOptionValue> {
+    let mut values: Vec<ConfigOptionValue> = match options {
+        acp::SessionConfigSelectOptions::Ungrouped(options) => options
+            .iter()
+            .map(|opt| ConfigOptionValue {
+                value: opt.value.clone(),
+                name: opt.name.clone(),
+                description: opt.description.clone(),
+                group: None,
+            })
+            .collect(),
+        acp::SessionConfigSelectOptions::Grouped(groups) => groups
+            .iter()
+            .flat_map(|group| {
+                group.options.iter().map(|opt| ConfigOptionValue {
                     value: opt.value.clone(),
                     name: opt.name.clone(),
                     description: opt.description.clone(),
-                    group: None,
+                    group: Some(group.name.clone()),
                 })
-                .collect(),
-            acp::SessionConfigSelectOptions::Grouped(groups) => groups
-                .iter()
-                .flat_map(|group| {
-                    group.options.iter().map(|opt| ConfigOptionValue {
-                        value: opt.value.clone(),
-                        name: opt.name.clone(),
-                        description: opt.description.clone(),
-                        group: Some(group.name.clone()),
-                    })
-                })
-                .collect(),
-            _ => Vec::new(),
-        },
+            })
+            .collect(),
         _ => Vec::new(),
+    };
+    name_default_option(&mut values);
+    values
+}
+
+/// Agents may offer a "Default" entry that only says in its description which of the other
+/// options it stands for. Shows that option's name, so the one in use is always visible.
+fn name_default_option(options: &mut [ConfigOptionValue]) {
+    let Some(default_ix) = options
+        .iter()
+        .position(|option| option.value.0.as_ref() == "default")
+    else {
+        return;
+    };
+    let Some(description) = options[default_ix].description.as_deref() else {
+        return;
+    };
+    let actual_name = options
+        .iter()
+        .enumerate()
+        .filter(|(ix, option)| {
+            *ix != default_ix
+                && !option.name.is_empty()
+                && description
+                    .strip_prefix(option.name.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        })
+        .map(|(_, option)| &option.name)
+        .max_by_key(|name| name.len());
+    if let Some(name) = actual_name.map(|name| format!("{name} (default)")) {
+        options[default_ix].name = name;
     }
 }
 
@@ -1365,20 +1408,10 @@ fn find_option_name(
     options: &acp::SessionConfigSelectOptions,
     value_id: &acp::SessionConfigValueId,
 ) -> Option<String> {
-    match options {
-        acp::SessionConfigSelectOptions::Ungrouped(opts) => opts
-            .iter()
-            .find(|o| &o.value == value_id)
-            .map(|o| o.name.clone()),
-        acp::SessionConfigSelectOptions::Grouped(groups) => groups.iter().find_map(|group| {
-            group
-                .options
-                .iter()
-                .find(|o| &o.value == value_id)
-                .map(|o| o.name.clone())
-        }),
-        _ => None,
-    }
+    select_option_values(options)
+        .into_iter()
+        .find(|option| &option.value == value_id)
+        .map(|option| option.name)
 }
 
 fn count_config_options(option: &acp::SessionConfigOption) -> usize {
@@ -1403,6 +1436,28 @@ mod tests {
     use parking_lot::Mutex;
     use project::{AgentId, Project};
     use std::{any::Any, cell::RefCell};
+
+    #[test]
+    fn default_option_shows_the_option_it_stands_for() {
+        let name_of_default = |description: &str| {
+            let options = acp::SessionConfigSelectOptions::Ungrouped(vec![
+                acp::SessionConfigSelectOption::new("default", "Default (recommended)")
+                    .description(description.to_string()),
+                acp::SessionConfigSelectOption::new("opus", "Opus 5.6"),
+                acp::SessionConfigSelectOption::new("claude-opus-5", "Opus 5"),
+            ]);
+            find_option_name(&options, &acp::SessionConfigValueId::new("default")).unwrap()
+        };
+
+        assert_eq!(name_of_default("Opus 5.6"), "Opus 5.6 (default)");
+        assert_eq!(
+            name_of_default("Opus 5.6 with 1M context"),
+            "Opus 5.6 (default)"
+        );
+        // A model that isn't in the list must not be shown as another one.
+        assert_eq!(name_of_default("Opus 5.7"), "Default (recommended)");
+        assert_eq!(name_of_default("Asks first"), "Default (recommended)");
+    }
 
     #[test]
     fn composer_uses_the_first_matching_option_for_each_toolbar_control() {
@@ -1972,6 +2027,59 @@ mod tests {
             &[(
                 "fast_mode".to_string(),
                 acp::SessionConfigOptionValue::boolean(true)
+            )]
+        );
+    }
+
+    #[gpui::test]
+    fn speed_list_is_shown_and_toggled_like_fast_mode(cx: &mut TestAppContext) {
+        cx.update(init_test_ui);
+        let agent_server = Rc::new(TestAgentServer::default());
+        let config_options = Rc::new(TestSessionConfigOptions::new(vec![
+            acp::SessionConfigOption::select(
+                "fast-mode",
+                "Speed",
+                "off",
+                vec![
+                    acp::SessionConfigSelectOption::new("off", "Standard"),
+                    acp::SessionConfigSelectOption::new("fast", "Fast"),
+                ],
+            )
+            .category(acp::SessionConfigOptionCategory::Speed),
+        ]));
+        let fs: Arc<dyn Fs> = FakeFs::new(cx.executor());
+        let (composer, cx) = cx.add_window_view({
+            let config_options = config_options.clone();
+            let agent_server = agent_server.clone();
+            move |window, cx| {
+                let options = cx
+                    .new(|cx| ConfigOptionsView::new(config_options, agent_server, fs, window, cx));
+                cx.observe(&options, |_, _, cx| cx.notify()).detach();
+                TestConfigComposer { options }
+            }
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("ICON-Filter").is_none());
+
+        let options = composer.read_with(cx, |composer, _| composer.options.clone());
+        options.read_with(cx, |view, cx| {
+            assert_eq!(view.response_controls(cx).count(), 1);
+        });
+        options.update_in(cx, |view, window, cx| view.toggle_fast_mode(window, cx));
+        cx.run_until_parked();
+
+        assert_eq!(
+            config_options.set_values.borrow().as_slice(),
+            &[(
+                "fast-mode".into(),
+                acp::SessionConfigOptionValue::id("fast")
+            )]
+        );
+        assert_eq!(
+            agent_server.saved_defaults.lock().as_slice(),
+            &[(
+                "fast-mode".to_string(),
+                Some(AgentConfigOptionValue::ValueId("fast".into()))
             )]
         );
     }

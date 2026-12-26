@@ -292,6 +292,17 @@ pub trait AgentConnection {
         None
     }
 
+    /// Whether [`AgentConnection::steer`] works.
+    fn supports_steering(&self) -> bool {
+        false
+    }
+
+    /// Hands a message to the agent while it works, without stopping it. Resolves to
+    /// false if the agent did not take it, for example because it just finished.
+    fn steer(&self, _params: acp_v2::PromptRequest, _cx: &mut App) -> Task<Result<bool>> {
+        Task::ready(Ok(false))
+    }
+
     /// Requests cancellation; success does not establish that execution stopped.
     fn cancel(&self, session_id: &acp_v2::SessionId, cx: &mut App) -> Result<()>;
 
@@ -1075,9 +1086,16 @@ mod test_support {
         close_sessions_on_release: bool,
         supports_set_title: bool,
         supports_truncate: bool,
+        steering: Option<StubSteering>,
         agent_id: AgentId,
         telemetry_id: SharedString,
         prompt_capabilities_rx: watch::Receiver<acp_v2::PromptCapabilities>,
+    }
+
+    #[derive(Clone, Default)]
+    pub struct StubSteering {
+        pub declines: Arc<std::sync::atomic::AtomicBool>,
+        pub messages: Arc<Mutex<Vec<Vec<acp_v2::ContentBlock>>>>,
     }
 
     enum StubPromptUpdate {
@@ -1113,7 +1131,11 @@ mod test_support {
             true
         }
 
-        fn delete_session(&self, session_id: &acp_v2::SessionId, _cx: &mut App) -> Task<Result<()>> {
+        fn delete_session(
+            &self,
+            session_id: &acp_v2::SessionId,
+            _cx: &mut App,
+        ) -> Task<Result<()>> {
             self.0.lock().push(session_id.clone());
             Task::ready(Ok(()))
         }
@@ -1152,6 +1174,7 @@ mod test_support {
                 close_sessions_on_release: true,
                 supports_set_title: true,
                 supports_truncate: true,
+                steering: None,
                 agent_id: AgentId::new("stub"),
                 telemetry_id: "stub".into(),
                 prompt_capabilities_rx: watch::Receiver::constant(
@@ -1331,6 +1354,12 @@ mod test_support {
 
         pub fn with_supports_set_title(mut self, supports_set_title: bool) -> Self {
             self.supports_set_title = supports_set_title;
+            self
+        }
+
+        /// Takes messages while working, unless `declines` is set, and records them.
+        pub fn with_steering(mut self, steering: StubSteering) -> Self {
+            self.steering = Some(steering);
             self
         }
 
@@ -1626,6 +1655,18 @@ mod test_support {
         ) -> Option<Rc<dyn AgentSessionRetry>> {
             self.supports_retry
                 .then(|| Rc::new(StubAgentSessionRetry) as Rc<dyn AgentSessionRetry>)
+        }
+
+        fn supports_steering(&self) -> bool {
+            self.steering.is_some()
+        }
+
+        fn steer(&self, params: acp_v2::PromptRequest, _cx: &mut App) -> Task<Result<bool>> {
+            let accepted = self.steering.as_ref().is_some_and(|steering| {
+                steering.messages.lock().push(params.prompt);
+                !steering.declines.load(Ordering::SeqCst)
+            });
+            Task::ready(Ok(accepted))
         }
 
         fn cancel(&self, session_id: &acp_v2::SessionId, _cx: &mut App) -> Result<()> {

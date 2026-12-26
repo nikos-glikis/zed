@@ -678,8 +678,17 @@ impl SessionBar {
             .cursor
     }
 
+    /// A label's color, as a dot.
+    fn label_dot(group: &SessionGroup, cx: &App) -> Div {
+        div()
+            .flex_none()
+            .size_2()
+            .rounded_full()
+            .bg(Self::label_color(group, cx))
+    }
+
     /// A label as a small colored chip.
-    fn label_chip(group: &SessionGroup, strong: bool, cx: &App) -> Div {
+    fn label_chip(group: &SessionGroup, cx: &App) -> Div {
         let color = Self::label_color(group, cx);
         div()
             .flex_none()
@@ -687,8 +696,8 @@ impl SessionBar {
             .rounded_sm()
             .border_1()
             .border_color(color.opacity(0.6))
-            .bg(color.opacity(if strong { 0.35 } else { 0.12 }))
-            .child(Label::new(group.name.clone()).size(LabelSize::XSmall))
+            .bg(color.opacity(0.12))
+            .child(Label::new(group.name.clone()).size(LabelSize::Small))
     }
 
     fn toggle_label_view(&mut self, cx: &mut Context<Self>) {
@@ -2354,7 +2363,7 @@ impl SessionBar {
                             self.groups
                                 .iter()
                                 .filter(|group| labels.contains(&group.id))
-                                .map(|group| Self::label_chip(group, false, cx)),
+                                .map(|group| Self::label_chip(group, cx)),
                         )
                         .into_any_element(),
                 ),
@@ -2972,8 +2981,8 @@ impl SessionBar {
         .detach();
     }
 
-    /// The menu of an agent row: pin or unpin it; rename, fork, empty or exit
-    /// a thread; its space's labels.
+    /// The menu of an agent row: pin or unpin it; copy its session ID; rename,
+    /// fork, empty or exit a thread; its space's labels.
     fn agent_menu(
         &self,
         id: (&'static str, usize),
@@ -2982,9 +2991,7 @@ impl SessionBar {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pinned = self.agent(key).is_some_and(|agent| self.is_pinned(agent));
-        let has_conversation = self
-            .agent(key)
-            .is_some_and(|agent| agent.conversation.is_some());
+        let conversation = self.agent(key).and_then(|agent| agent.conversation.clone());
         let workspace_id = self.agent(key).map(|agent| agent.workspace_id);
         let labels = workspace_id.map_or_else(Vec::new, |id| self.label_choices(id));
         // An agent running in a terminal moves like a terminal.
@@ -2997,6 +3004,7 @@ impl SessionBar {
             .menu(move |window, cx| {
                 let this = this.clone();
                 let labels = labels.clone();
+                let conversation = conversation.clone();
                 let moves = terminal
                     .clone()
                     .zip(workspace_id)
@@ -3015,6 +3023,14 @@ impl SessionBar {
                                 .update(cx, |this, cx| this.toggle_agent_pin(key, cx))
                                 .ok();
                         });
+                    let has_conversation = conversation.is_some();
+                    if let Some(conversation) = conversation {
+                        menu = menu.entry("Copy Session ID", None, move |_, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                conversation.to_string(),
+                            ))
+                        });
+                    }
                     if let AgentKey::Thread(thread_id) = key {
                         let rename_this = this.clone();
                         let fork_this = this.clone();
@@ -4946,7 +4962,7 @@ impl SessionBar {
                 .child(div().flex_1())
                 .child(
                     Label::new(folder)
-                        .size(LabelSize::XSmall)
+                        .size(LabelSize::Small)
                         .color(Color::Muted),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| this.pick_thread(thread.clone(), cx)))
@@ -5086,14 +5102,14 @@ impl SessionBar {
     }
 
     /// A space's card header. `section` is the label it is shown under in the
-    /// by-label view (`Some(None)`: none), for dragging; `chips` shows its labels.
+    /// by-label view (`Some(None)`: none), for dragging; `dots` shows its labels.
     fn render_session(
         &self,
         session: &Session,
         number: usize,
         active_id: Option<WorkspaceId>,
         section: Option<Option<u64>>,
-        chips: bool,
+        dots: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let workspace_id = session.workspace_id;
@@ -5160,25 +5176,29 @@ impl SessionBar {
                     .gap_1p5()
                     .child(
                         Label::new(session.name.clone())
+                            .size(LabelSize::Small)
                             .weight(gpui::FontWeight::SEMIBOLD)
                             .when(loaded_workspace.is_none(), |label| {
                                 label.color(Color::Muted)
                             })
                             .truncate(),
                     )
-                    .when(!session.folder.is_empty(), |row| {
-                        row.child(
-                            Label::new(session.folder.clone())
-                                .size(LabelSize::Small)
-                                .alpha(0.85)
-                                .truncate(),
-                        )
-                    })
-                    .when(chips, |row| {
+                    .when(
+                        !session.folder.is_empty() && session.folder != session.name,
+                        |row| {
+                            row.child(
+                                Label::new(session.folder.clone())
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted)
+                                    .truncate(),
+                            )
+                        },
+                    )
+                    .when(dots, |row| {
                         row.children(
                             self.space_labels(session)
                                 .into_iter()
-                                .map(|group| Self::label_chip(group, false, cx)),
+                                .map(|group| Self::label_dot(group, cx)),
                         )
                     }),
             );
@@ -5300,6 +5320,15 @@ impl SessionBar {
         }
         let folder = session.folder.clone();
         let name = SharedString::from(session.name.clone());
+        let labels = self
+            .space_labels(session)
+            .into_iter()
+            .map(|group| group.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if !labels.is_empty() {
+            running.push_str(&format!("\nLabels: {labels}"));
+        }
         let tooltip_workspace = loaded_workspace
             .as_ref()
             .map(|workspace| workspace.downgrade());
@@ -5384,14 +5413,15 @@ impl SessionBar {
                     .color(Color::Muted),
             )
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(Label::new(session.name.clone()).truncate()),
+                div().flex_1().min_w_0().child(
+                    Label::new(session.name.clone())
+                        .size(LabelSize::Small)
+                        .truncate(),
+                ),
             )
             .child(
                 Label::new(format!("also under {first}"))
-                    .size(LabelSize::XSmall)
+                    .size(LabelSize::Small)
                     .color(Color::Muted),
             )
             .tooltip(Tooltip::text(
@@ -5409,7 +5439,9 @@ impl SessionBar {
     fn render_label_filter(&self, cx: &mut Context<Self>) -> AnyElement {
         let pinned_chip = Self::filter_chip(
             "pinned-filter".into(),
-            Some(IconName::Pin),
+            Icon::new(IconName::Pin)
+                .size(IconSize::XSmall)
+                .color(Color::Muted),
             "Pinned".into(),
             cx.theme().colors().text,
             self.pinned_only,
@@ -5429,7 +5461,7 @@ impl SessionBar {
                 let picked = self.label_filter.contains(&group_id);
                 Self::filter_chip(
                     ("label-filter", group_id as usize).into(),
-                    None,
+                    Self::label_dot(group, cx),
                     group.name.clone().into(),
                     Self::label_color(group, cx),
                     picked,
@@ -5450,7 +5482,7 @@ impl SessionBar {
     /// when on; the text never dims. None on lists everything.
     fn filter_chip(
         id: ElementId,
-        icon: Option<IconName>,
+        icon: impl IntoElement,
         name: SharedString,
         color: gpui::Hsla,
         picked: bool,
@@ -5458,16 +5490,14 @@ impl SessionBar {
         h_flex()
             .id(id)
             .flex_none()
-            .gap_0p5()
+            .gap_1()
             .px_1()
             .rounded_sm()
             .border_1()
             .cursor_pointer()
             .border_color(color.opacity(if picked { 1. } else { 0.3 }))
-            .when_some(icon, |chip, icon| {
-                chip.child(Icon::new(icon).size(IconSize::XSmall).color(Color::Muted))
-            })
-            .child(Label::new(name).size(LabelSize::XSmall))
+            .child(icon)
+            .child(Label::new(name).size(LabelSize::Small))
     }
 
     fn render_group_header(&self, group: &SessionGroup, cx: &mut Context<Self>) -> AnyElement {
@@ -5504,13 +5534,7 @@ impl SessionBar {
                 .size(IconSize::Small)
                 .color(Color::Muted),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .size_2()
-                    .rounded_full()
-                    .bg(Self::label_color(group, cx)),
-            )
+            .child(Self::label_dot(group, cx))
             .map(|this| {
                 if is_renaming {
                     this.child(div().flex_1().child(self.rename_editor.clone()))
