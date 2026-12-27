@@ -18328,6 +18328,20 @@ pub(crate) mod tests {
         fs.insert_file("/project/b.rs", b"1".to_vec()).await;
         assert_eq!(changed("next", cx), [util::path!("/project/b.rs")]);
         assert_eq!(changed("script", cx).len(), 2);
+
+        let shown = |path: &str, cx: &mut VisualTestContext| {
+            project.read_with(cx, |project, cx| {
+                thread_view::path_in_project(path, project, cx)
+            })
+        };
+        assert_eq!(shown(util::path!("/project/b.rs"), cx), "b.rs");
+        let outside = util::path!("/elsewhere/b.rs");
+        assert_eq!(shown(outside, cx), outside);
+        let label = format!("Read file '{}'", util::path!("/project/tests/b.rs"));
+        let label = project.read_with(cx, |project, cx| {
+            thread_view::shorten_project_paths(&label, project, cx)
+        });
+        assert_eq!(label, format!("Read file '{}'", util::path!("tests/b.rs")));
     }
 
     #[gpui::test]

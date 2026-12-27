@@ -1018,18 +1018,55 @@ fn sum_row_counts(counts: impl Iterator<Item = (u32, u32)>) -> (u32, u32) {
 
 /// What a tool call's line says: the names of the files it edited, or its
 /// first line of text.
-fn tool_call_line_text(tool_call: &ToolCall, cx: &App) -> SharedString {
+fn tool_call_line_text(
+    tool_call: &ToolCall,
+    project: &WeakEntity<Project>,
+    cx: &App,
+) -> SharedString {
     if is_file_edit(tool_call) {
         let files = edited_files(tool_call, cx);
         if !files.is_empty() {
             return files.iter().map(|file| file_name(file)).join(", ").into();
         }
     }
-    tool_call_first_line(tool_call, cx)
+    let text = tool_call_first_line(tool_call, cx);
+    match project.upgrade() {
+        // A command shows as the agent wrote it.
+        Some(project) if *tool_call.kind() != acp_v2::ToolKind::Execute => {
+            shorten_project_paths(&text, project.read(cx), cx).into()
+        }
+        _ => text,
+    }
 }
 
 fn file_name(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// A file's path from the project's folder, with the folder's name if there are
+/// several, or its full path if it is outside of them.
+pub(super) fn path_in_project(path: &str, project: &Project, cx: &App) -> String {
+    project
+        .find_project_path(path, cx)
+        .and_then(|project_path| project.short_full_path_for_project_path(&project_path, cx))
+        .unwrap_or_else(|| path.to_string())
+}
+
+/// Text with the paths in it cut like in `path_in_project`.
+pub(super) fn shorten_project_paths(text: &str, project: &Project, cx: &App) -> String {
+    let separator = project.path_style(cx).primary_separator();
+    let folders = project.visible_worktrees(cx).collect::<Vec<_>>();
+    folders.iter().fold(text.to_string(), |text, folder| {
+        let folder = folder.read(cx);
+        let name = match folders.len() {
+            1 => String::new(),
+            _ => format!("{}{separator}", folder.root_name_str()),
+        };
+        text.replace(
+            &format!("{}{separator}", folder.abs_path().display()),
+            &name,
+        )
+    })
 }
 
 /// Names the first files a command changed and counts the others.
@@ -7925,6 +7962,39 @@ struct ResponseSpeedTooltip {
     supports_fast: bool,
 }
 
+/// The files a line stands for. Stays open under the mouse; a click opens one.
+#[derive(Clone)]
+struct FilesTooltip {
+    /// Each file's path, and the path to show.
+    files: Vec<(SharedString, SharedString)>,
+    workspace: WeakEntity<Workspace>,
+}
+
+impl Render for FilesTooltip {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let files = self.files.iter().enumerate().map(|(ix, (path, shown))| {
+            let path = path.clone();
+            div()
+                .id(ix)
+                .debug_selector(|| format!("tooltip-file-{ix}"))
+                .px_1()
+                .rounded_sm()
+                .cursor_pointer()
+                .hover(|style| style.bg(cx.theme().colors().element_hover))
+                .child(shown.clone())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    open_link(path.clone(), &this.workspace, window, cx);
+                }))
+        });
+        let files = v_flex()
+            .id("files")
+            .max_h_80()
+            .overflow_y_scroll()
+            .children(files);
+        ui::tooltip_container(cx, |container, _| container.occlude().child(files))
+    }
+}
+
 impl Render for ResponseSpeedTooltip {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let enabled = self.speed != Speed::Standard;
@@ -10822,7 +10892,7 @@ impl ThreadView {
             .filter(|_| self.thread.read(cx).status() == ThreadStatus::Generating);
         let latest = running
             .or_else(|| tool_calls.clone().last())
-            .map(|tool_call| tool_call_line_text(tool_call, cx))
+            .map(|tool_call| tool_call_line_text(tool_call, &self.project, cx))
             .unwrap_or_default();
         let running_terminal = running.and_then(|tool_call| {
             tool_call
@@ -10852,6 +10922,18 @@ impl ThreadView {
             Some(tool_call) => edited_files(tool_call, cx),
             None => changed_files,
         };
+        let files_tooltip = self.project.upgrade().filter(|_| !files.is_empty());
+        let files_tooltip = files_tooltip.map(|project| {
+            let project = project.read(cx);
+            let files = files.into_iter().map(|file| {
+                let shown = path_in_project(&file, project, cx);
+                (file.into(), shown.into())
+            });
+            FilesTooltip {
+                files: files.collect(),
+                workspace: self.workspace.clone(),
+            }
+        });
         let edited_rows = edit.and_then(|_| {
             let counts = tool_calls.clone().map(|call| edited_row_counts(call, cx));
             edited_rows_stat(("edit-stat", range.start), sum_row_counts(counts))
@@ -10935,8 +11017,8 @@ impl ThreadView {
                     .color(Color::Error),
                 )
             })
-            .when(!files.is_empty(), |header| {
-                header.tooltip(Tooltip::text(files.join("\n")))
+            .when_some(files_tooltip, |header, tooltip| {
+                header.hoverable_tooltip(move |_, cx| cx.new(|_| tooltip.clone()).into())
             })
             .when_some(elapsed, |header, elapsed| {
                 header.child(
@@ -11019,7 +11101,7 @@ impl ThreadView {
                 }),
             )
             .child(
-                Label::new(tool_call_line_text(tool_call, cx))
+                Label::new(tool_call_line_text(tool_call, &self.project, cx))
                     .size(LabelSize::Small)
                     .buffer_font(cx)
                     .truncate(),
