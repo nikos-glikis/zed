@@ -2124,9 +2124,9 @@ impl AgentPanel {
         let Some(old) = store.read(cx).entry(thread_id).cloned() else {
             return;
         };
-        let Some(session_id) = old.session_id.clone() else {
+        if old.session_id.is_none() {
             return;
-        };
+        }
 
         self.cancel_thread(&thread_id, cx);
         let old_view = self.conversation_view_for_id(&thread_id, cx);
@@ -2179,9 +2179,9 @@ impl AgentPanel {
         let agent = Agent::from(old.agent_id.clone());
         let folders = old.folder_paths().clone();
         self.load_agent_thread(
-            agent.clone(),
+            agent,
             thread_id,
-            Some(folders.clone()),
+            Some(folders),
             None,
             false,
             AgentThreadSource::AgentPanel,
@@ -2189,12 +2189,65 @@ impl AgentPanel {
             cx,
         );
         self.serialize(cx);
+        let old = crate::thread_metadata_store::ThreadMetadata {
+            thread_id: old_thread_id,
+            ..old
+        };
+        self.erase_conversation(old, connection, old_thread, cx)
+            .detach();
+    }
 
+    /// Closes a thread and deletes its conversation for good. One that can't
+    /// be deleted stays in History.
+    pub fn delete_thread(
+        &mut self,
+        thread_id: ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(record) = ThreadMetadataStore::global(cx)
+            .read(cx)
+            .entry(thread_id)
+            .cloned()
+        else {
+            return;
+        };
+        let view = self.conversation_view_for_id(&thread_id, cx);
+        let connection = view.as_ref().and_then(|view| view.read(cx).connection());
+        let thread = view
+            .and_then(|view| view.read(cx).root_thread(cx))
+            .map(|thread| thread.downgrade());
+        self.close_thread(thread_id, window, cx);
+        let erased = self.erase_conversation(record, connection, thread, cx);
+        cx.spawn(async move |this, cx| {
+            erased.await;
+            // Only now: the agent had to delete it.
+            this.update(cx, |this, cx| this.stop_unused_agents(cx)).ok();
+        })
+        .detach();
+    }
+
+    /// Deletes a closed thread's conversation from disk, then its record. If
+    /// its agent can't, both stay and a message says so.
+    fn erase_conversation(
+        &mut self,
+        record: crate::thread_metadata_store::ThreadMetadata,
+        connection: Option<Rc<dyn acp_thread::AgentConnection>>,
+        thread: Option<WeakEntity<AcpThread>>,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        let store = ThreadMetadataStore::global(cx);
+        let Some(session_id) = record.session_id.clone() else {
+            store.update(cx, |store, cx| store.delete(record.thread_id, cx));
+            return Task::ready(());
+        };
         let connection = match connection {
             Some(connection) => Task::ready(Ok(connection)),
             None => {
+                let agent = Agent::from(record.agent_id.clone());
                 let server = agent.server(self.fs.clone(), self.thread_store.clone());
-                let folder = folders
+                let folder = record
+                    .folder_paths()
                     .paths()
                     .first()
                     .map(|path| Arc::from(path.as_path()));
@@ -2211,7 +2264,7 @@ impl AgentPanel {
             // The agent closes the conversation once nothing shows it, and the
             // Zed Agent saves it a last time then, which would bring it back.
             for _ in 0..50 {
-                if old_thread.as_ref().is_none_or(|thread| thread.upgrade().is_none()) {
+                if thread.as_ref().is_none_or(|thread| thread.upgrade().is_none()) {
                     break;
                 }
                 cx.background_executor()
@@ -2230,20 +2283,20 @@ impl AgentPanel {
             }
             .await;
             match deleted {
-                Ok(()) => store.update(cx, |store, cx| store.delete(old_thread_id, cx)),
+                Ok(()) => store.update(cx, |store, cx| store.delete(record.thread_id, cx)),
                 Err(error) => {
-                    log::error!("failed to delete the old conversation: {error:#}");
+                    log::error!("failed to delete the conversation: {error:#}");
                     this.update(cx, |this, cx| {
                         this.workspace.update(cx, |workspace, cx| {
-                            struct OldConversationKept;
+                            struct ConversationKept;
                             workspace.show_toast(
                                 workspace::Toast::new(
                                     workspace::notifications::NotificationId::unique::<
-                                        OldConversationKept,
+                                        ConversationKept,
                                     >(),
                                     format!(
-                                        "The old conversation of \u{201c}{}\u{201d} is still on disk, and in History: {error}",
-                                        old.display_title()
+                                        "The conversation of \u{201c}{}\u{201d} is still on disk, and in History: {error}",
+                                        record.display_title()
                                     ),
                                 ),
                                 cx,
@@ -2255,7 +2308,6 @@ impl AgentPanel {
                 }
             }
         })
-        .detach();
     }
 
     /// Renames a thread. An open thread also tells its agent, when the agent
@@ -3937,6 +3989,12 @@ impl AgentPanel {
     /// Empty new-thread drafts do not count as open. Stops the agent servers
     /// no open thread uses any more.
     pub fn exit_thread(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_thread(id, window, cx);
+        self.stop_unused_agents(cx);
+    }
+
+    /// Closes a thread, leaving its agent's process running.
+    fn close_thread(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
         self.unopened_threads.retain(|thread_id| *thread_id != id);
         self.cancel_thread(&id, cx);
         self.forget_session_terminals(id, cx);
@@ -3986,6 +4044,12 @@ impl AgentPanel {
             }
         }
 
+        self.serialize(cx);
+        cx.emit(AgentPanelEvent::ActiveViewChanged);
+        cx.notify();
+    }
+
+    fn stop_unused_agents(&mut self, cx: &mut Context<Self>) {
         let in_use = self
             .conversation_views()
             .iter()
@@ -3995,10 +4059,6 @@ impl AgentPanel {
         self.connection_store.update(cx, |store, cx| {
             store.stop_unused_connections(&in_use, cx);
         });
-
-        self.serialize(cx);
-        cx.emit(AgentPanelEvent::ActiveViewChanged);
-        cx.notify();
     }
 
     pub fn ephemeral_draft_thread_id(&self, cx: &App) -> Option<ThreadId> {
@@ -14243,6 +14303,55 @@ mod tests {
         again.read_with(cx, |panel, cx| {
             assert_eq!(panel.unopened_thread_ids(cx).count(), 0);
         });
+    }
+
+    #[gpui::test]
+    async fn test_delete_thread(cx: &mut TestAppContext) {
+        delete_thread(true, cx).await;
+    }
+
+    #[gpui::test]
+    async fn test_delete_thread_keeps_an_undeletable_conversation(cx: &mut TestAppContext) {
+        delete_thread(false, cx).await;
+    }
+
+    /// Deleting closes the thread and deletes only its conversation; one its
+    /// agent can't delete stays in History.
+    async fn delete_thread(deletes: bool, cx: &mut TestAppContext) {
+        let (_, panel, mut cx) = setup_workspace_panel(cx).await;
+        let cx = &mut cx;
+        let deleted = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let connection = || match deletes {
+            true => StubAgentConnection::new().with_deleted_sessions(deleted.clone()),
+            false => StubAgentConnection::new(),
+        };
+        open_thread_with_connection(&panel, connection(), cx);
+        send_message(&panel, cx);
+        let other = active_thread_id(&panel, cx);
+        open_thread_with_connection(&panel, connection(), cx);
+        send_message(&panel, cx);
+        let thread_id = active_thread_id(&panel, cx);
+        let session_id = active_session_id(&panel, cx);
+
+        panel.update_in(cx, |panel, window, cx| {
+            panel.delete_thread(thread_id, window, cx)
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(10));
+        cx.run_until_parked();
+
+        assert_eq!(active_thread_id(&panel, cx), other, "the other one shows");
+        cx.update(|_, cx| {
+            let store = ThreadMetadataStore::global(cx).read(cx);
+            assert_eq!(store.entry(thread_id).is_none(), deletes);
+            assert!(store.entry(other).is_some());
+        });
+        let expected = if deletes {
+            vec![session_id]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(*deleted.lock(), expected);
     }
 
     #[gpui::test]

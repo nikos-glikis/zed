@@ -948,6 +948,24 @@ impl SessionBar {
         cx.notify();
     }
 
+    /// A click on a space's line goes to it; on the space the user is already
+    /// in, it minimizes or expands it. Coming from another window counts as
+    /// going to it, and so does a double click.
+    fn click_space(
+        &mut self,
+        workspace_id: WorkspaceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let already_there = self.active_workspace_id(cx) == Some(workspace_id)
+            && self.looked_at.contains(&Looked::Space(workspace_id));
+        if already_there && !self.searching() && !self.pinned_only {
+            self.toggle_minimized(workspace_id, cx);
+        } else {
+            self.activate_session_id(workspace_id, window, cx);
+        }
+    }
+
     /// Creates a session after the active one, on `paths` or the active
     /// session's folders. Without a `name`, starts renaming it.
     fn create_session(
@@ -2979,8 +2997,16 @@ impl SessionBar {
 
     /// Hides or shows a space; whether that changed anything.
     fn set_space_hidden(&mut self, workspace_id: WorkspaceId, hidden: bool) -> bool {
-        self.session_mut(workspace_id)
-            .is_some_and(|session| std::mem::replace(&mut session.hidden, hidden) != hidden)
+        let Some(session) = self.session_mut(workspace_id) else {
+            return false;
+        };
+        if session.hidden == hidden {
+            return false;
+        }
+        session.hidden = hidden;
+        // Among the hidden ones it takes one line, until expanded there.
+        session.minimized = hidden;
+        true
     }
 
     fn toggle_agent_hidden(&mut self, key: AgentKey, cx: &mut Context<Self>) {
@@ -3119,8 +3145,55 @@ impl SessionBar {
         .detach();
     }
 
+    /// Deletes an agent panel thread and its conversation for good, once
+    /// confirmed. Enter cancels: there is no way back.
+    fn delete_agent(&mut self, thread_id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        let key = AgentKey::Thread(thread_id);
+        let Some(agent) = self.agent(key) else {
+            return;
+        };
+        let working = if agent.status == AgentThreadStatus::Running {
+            "It is still working. "
+        } else {
+            ""
+        };
+        let answer = window.prompt(
+            PromptLevel::Critical,
+            &format!("Delete \u{201c}{}\u{201d} for good?", agent.title),
+            Some(&format!(
+                "{working}Delete means delete: the whole conversation is erased from disk. \
+                 It won't be in History or in the agent's own list of sessions, and this \
+                 can't be undone.\n\nThe agent stops and its terminals close. Files it \
+                 changed stay as they are.",
+            )),
+            &["Cancel", "Delete Forever"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await.ok() != Some(1) {
+                return;
+            }
+            this.update_in(cx, |this, window, cx| {
+                let Some(panel) = this
+                    .agent(key)
+                    .and_then(|agent| agent.workspace.upgrade())
+                    .and_then(|workspace| workspace.read(cx).panel::<AgentPanel>(cx))
+                else {
+                    return;
+                };
+                let pin = AgentPin::Thread(thread_id);
+                this.pinned_agents.retain(|other| *other != pin);
+                this.set_agent_hidden(&pin, false);
+                this.serialize(cx);
+                panel.update(cx, |panel, cx| panel.delete_thread(thread_id, window, cx));
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// The menu of an agent row: pin or hide it, or undo that; copy its session ID; rename,
-    /// fork, empty or exit a thread; its space's labels.
+    /// fork, empty, exit or delete a thread; its space's labels.
     fn agent_menu(
         &self,
         id: (&'static str, usize),
@@ -3184,6 +3257,7 @@ impl SessionBar {
                         let fork_this = this.clone();
                         let fresh_this = this.clone();
                         let exit_this = this.clone();
+                        let delete_this = this.clone();
                         menu = menu
                             .entry("Rename", None, move |window, cx| {
                                 rename_this
@@ -3214,6 +3288,15 @@ impl SessionBar {
                                 exit_this
                                     .update(cx, |this, cx| this.exit_agent(key, window, cx))
                                     .ok();
+                            })
+                            .when(has_conversation, |menu| {
+                                menu.entry("Delete\u{2026}", None, move |window, cx| {
+                                    delete_this
+                                        .update(cx, |this, cx| {
+                                            this.delete_agent(thread_id, window, cx)
+                                        })
+                                        .ok();
+                                })
                             });
                     }
                     if let Some((view, workspace_id, moves)) = moves {
@@ -5390,7 +5473,7 @@ impl SessionBar {
                 cx.notify();
             }))
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.activate_session_id(workspace_id, window, cx);
+                this.click_space(workspace_id, window, cx);
             }))
             .action_slot(
                 h_flex()
@@ -6951,7 +7034,8 @@ impl Render for SessionBar {
                 for session in &hidden_spaces {
                     let number = number_of(session.workspace_id);
                     let section = by_label.then(|| self.effective_group(session));
-                    rows.push(session_block(self, session, number, section, cx).into_any_element());
+                    let block = session_block(self, session, number, section, cx);
+                    rows.push(div().pl_3().child(block).into_any_element());
                 }
             }
         }

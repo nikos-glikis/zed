@@ -396,7 +396,12 @@ impl AgentSessionList for AcpSessionList {
         cx.spawn(async move |cx| {
             deleted.await?;
             let project = project.upgrade().context("the project was closed")?;
-            transport::run_to_end(&project, command, cx).await
+            // It says only that it failed; a fork reads its first part from
+            // the original, which Codex keeps while there is one.
+            transport::run_to_end(&project, command, cx).await.context(
+                "Codex didn't delete it. If it has a fork, delete the fork first: \
+                 it uses the original",
+            )
         })
     }
 
@@ -7517,7 +7522,10 @@ mod tests {
                 .update(|cx| session_list.erase_session(&session_id, cx))
                 .await;
             assert_eq!(
-                erased.err().map(|error| error.to_string()).as_deref(),
+                erased
+                    .err()
+                    .map(|error| error.root_cause().to_string())
+                    .as_deref(),
                 error
             );
         }

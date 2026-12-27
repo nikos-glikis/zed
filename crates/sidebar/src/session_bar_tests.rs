@@ -753,8 +753,36 @@ async fn test_minimized_spaces(cx: &mut TestAppContext) {
         bar.restore_serialized_state(&saved, window, cx)
     });
     cx.run_until_parked();
-    restored.read_with(cx, |bar, _| {
+    restored.update(cx, |bar, cx| {
         assert!(bar.minimized(id(1)) && !bar.minimized(id(2)));
+        bar.toggle_space_hidden(id(2), cx);
+        assert!(bar.minimized(id(2)), "hidden, it takes one line");
+        bar.toggle_space_hidden(id(2), cx);
+        assert!(!bar.minimized(id(2)));
+    });
+}
+
+/// A click on the space the user is in minimizes or expands it; one that
+/// goes there, also from another window, does not.
+#[gpui::test]
+async fn test_clicking_a_space(cx: &mut TestAppContext) {
+    let (multi_workspace, bar, _, cx) = setup(cx).await;
+    let active = multi_workspace
+        .read_with(cx, |mw, cx| mw.workspace().read(cx).database_id())
+        .unwrap();
+    bar.update_in(cx, |bar, window, cx| {
+        bar.looked_at.clear();
+        bar.click_space(active, window, cx);
+        assert!(!bar.minimized(active), "came from another window");
+        bar.looked_at.insert(Looked::Space(active));
+        bar.click_space(active, window, cx);
+        assert!(bar.minimized(active));
+        bar.click_space(active, window, cx);
+        assert!(!bar.minimized(active));
+
+        bar.sessions.push(space(2, "b", &[]));
+        bar.click_space(id(2), window, cx);
+        assert!(!bar.minimized(id(2)), "goes to it");
     });
 }
 
@@ -1492,6 +1520,49 @@ async fn test_start_agent_fresh(cx: &mut TestAppContext) {
     open_thread_with_connection(&panel, StubAgentConnection::new(), cx);
     send_message(&panel, cx);
     assert_eq!(row(cx), Some(("scratch".into(), false)), "still listed");
+}
+
+/// "Delete" asks first, then the row and the conversation are gone, with its pin.
+#[gpui::test]
+async fn test_delete_agent(cx: &mut TestAppContext) {
+    use acp_thread::StubAgentConnection;
+    use agent_ui::test_support::{active_thread_id, open_thread_with_connection, send_message};
+
+    let (multi_workspace, bar, fs, cx) = setup(cx).await;
+    cx.update(|_, cx| <dyn fs::Fs>::set_global(fs, cx));
+    let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+    let panel = workspace.update_in(cx, |workspace, window, cx| {
+        let panel = cx.new(|cx| AgentPanel::test_new(workspace, window, cx));
+        workspace.add_panel(panel.clone(), window, cx);
+        panel
+    });
+    let deleted = Arc::default();
+    let connection = StubAgentConnection::new().with_deleted_sessions(Arc::clone(&deleted));
+    open_thread_with_connection(&panel, connection, cx);
+    send_message(&panel, cx);
+    let thread_id = active_thread_id(&panel, cx);
+    bar.update(cx, |bar, cx| {
+        bar.refresh(cx);
+        bar.toggle_agent_pin(AgentKey::Thread(thread_id), cx);
+    });
+
+    for (answer, gone) in [("Cancel", false), ("Delete Forever", true)] {
+        bar.update_in(cx, |bar, window, cx| {
+            bar.delete_agent(thread_id, window, cx)
+        });
+        cx.run_until_parked();
+        cx.simulate_prompt_answer(answer);
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(10));
+        cx.run_until_parked();
+        bar.update(cx, |bar, cx| {
+            bar.refresh(cx);
+            assert_eq!(bar.agent(AgentKey::Thread(thread_id)).is_none(), gone);
+            assert_eq!(bar.pinned_agents.is_empty(), gone);
+        });
+        assert_eq!(deleted.lock().len(), usize::from(gone));
+    }
 }
 
 /// A file row opens the file in its space's agent panel.

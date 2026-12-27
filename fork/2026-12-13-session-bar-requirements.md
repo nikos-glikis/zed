@@ -406,3 +406,7 @@ Fix: `Session::new` no longer writes the id; `WorkspaceDb` writes it in the same
 - Not done, on purpose: hiding for a set time, hiding old ones by itself, hiding plain terminals and files.
 
 **Minimized spaces** (added 2026-12-27). `Session::minimized`, saved. The arrow is last on the line, after the ×, so that the × appearing under the mouse can't take a click meant for the arrow. An agent needing the user doesn't expand the space: its line already shows it.
+- **Click on a space's line** (`click_space`): "if we come from another session or outside, just focus, if we click it again, hide". "Already there" is `looked_at`, renewed once a second, so the click that brings Zed's window to the front, and the second one of a double click on another space, don't minimize.
+- Hiding a space minimizes it, showing it again expands it.
+
+**Delete an agent session** (added 2026-12-27, "i am done with this delete it"). `AgentPanel::delete_thread` closes it, then `erase_conversation` (shared with Start Fresh) deletes the conversation, then the agent stops if nothing else uses it: exiting stops it at once, which would leave nobody to delete. Tested live with Claude, Codex and OpenCode (2026-12-27), looking at their files and database: originals deleted while forked, forks still knew the conversation, then the forks deleted. A Codex fork's file only points at the original (`history_base`), and `codex delete` refuses the original until the fork is gone; the adapter has archived it by then.
