@@ -14623,6 +14623,53 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_link_to_a_folder_can_become_the_space_folder(cx: &mut TestAppContext) {
+        init_test(cx);
+        let folder = tempfile::tempdir().expect("folder");
+        let folder = folder.path().canonicalize().expect("real path");
+        let file = folder.join("file.txt");
+        std::fs::write(&file, "").expect("file");
+        let folder_url = folder.display().to_string();
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        let thread_view = active_thread(&conversation_view, cx);
+        let project = thread_view
+            .read_with(cx, |view, _| view.project.upgrade())
+            .expect("project");
+        let link_folder = |url: &str, cx: &mut VisualTestContext| {
+            project.read_with(cx, |project, cx| thread_view::link_folder(url, project, cx))
+        };
+
+        let uri = |abs_path: PathBuf| MentionUri::Directory { abs_path }.to_uri().to_string();
+        for url in [
+            folder_url.clone(),
+            format!("`{folder_url}/`"),
+            uri(folder.clone()),
+        ] {
+            assert_eq!(link_folder(&url, cx), Some(folder.clone()), "{url}");
+        }
+        for url in [
+            file.display().to_string(),
+            format!("{folder_url}/missing"),
+            "relative/folder".to_string(),
+            "https://one.example/".to_string(),
+        ] {
+            assert_eq!(link_folder(&url, cx), None, "{url}");
+        }
+
+        // Not offered for the folder that the space has already.
+        let fs = project.read_with(cx, |project, _| project.fs().clone());
+        fs.as_fake().insert_tree(&folder, json!({})).await;
+        project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree(&folder, true, cx)
+            })
+            .await
+            .expect("worktree");
+        assert_eq!(link_folder(&folder_url, cx), None);
+    }
+
+    #[gpui::test]
     async fn test_message_context_menu_uses_clicked_content(cx: &mut TestAppContext) {
         init_test(cx);
         let acp_v1::ContentBlock::Image(image) = png_image() else {
@@ -18202,6 +18249,85 @@ pub(crate) mod tests {
         let command_line = height("tool-call-group-read", cx);
         assert_eq!(height("tool-call-group-edit", cx), command_line);
         assert_eq!(height("tool-call-group-test", cx), command_line);
+    }
+
+    #[gpui::test]
+    async fn test_files_changed_while_a_command_runs(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+        let project = thread.read_with(cx, |thread, _| thread.project().clone());
+        let fs = project.read_with(cx, |project, _| project.fs().clone());
+        let fs = fs.as_fake();
+        // Not a git repository.
+        fs.insert_tree(
+            "/project",
+            json!({ ".gitignore": "built", "a.rs": "", "b.rs": "", "c.rs": "", "built": "" }),
+        )
+        .await;
+        project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree("/project", true, cx)
+            })
+            .await
+            .expect("worktree");
+        cx.run_until_parked();
+
+        let run = |id: &'static str, status, cx: &mut VisualTestContext| {
+            thread.update(cx, |thread, cx| {
+                thread
+                    .upsert_wire_tool_call(
+                        acp_v2::ToolCallUpdate::new(id)
+                            .title("python3")
+                            .kind(acp_v2::ToolKind::Execute)
+                            .status(status),
+                        cx,
+                    )
+                    .expect("tool call");
+            });
+            cx.run_until_parked();
+        };
+        let changed = |id: &'static str, cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            thread_view.read_with(cx, |view, _| {
+                view.files_changed_by_commands
+                    .get(&acp_v2::ToolCallId::new(id))
+                    .cloned()
+                    .unwrap_or_default()
+            })
+        };
+
+        // The user's own changes while the agent is idle don't count.
+        run("before", acp_v2::ToolCallStatus::Completed, cx);
+        fs.insert_file("/project/a.rs", b"0".to_vec()).await;
+        assert!(changed("before", cx).is_empty());
+
+        message_editor(&conversation_view, cx).update_in(cx, |editor, window, cx| {
+            editor.set_text("Go", window, cx);
+        });
+        thread_view.update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+
+        run("script", acp_v2::ToolCallStatus::InProgress, cx);
+        for file in ["/project/a.rs", "/project/built", "/project/a.rs"] {
+            fs.insert_file(file, b"1".to_vec()).await;
+        }
+        assert_eq!(changed("script", cx), [util::path!("/project/a.rs")]);
+        // One that is noticed right after the command ended still counts.
+        run("script", acp_v2::ToolCallStatus::Completed, cx);
+        fs.insert_file("/project/new.rs", b"1".to_vec()).await;
+        assert_eq!(
+            changed("script", cx),
+            [util::path!("/project/a.rs"), util::path!("/project/new.rs")]
+        );
+
+        run("next", acp_v2::ToolCallStatus::InProgress, cx);
+        fs.insert_file("/project/b.rs", b"1".to_vec()).await;
+        assert_eq!(changed("next", cx), [util::path!("/project/b.rs")]);
+        assert_eq!(changed("script", cx).len(), 2);
     }
 
     #[gpui::test]

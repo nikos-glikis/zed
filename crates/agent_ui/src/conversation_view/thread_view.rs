@@ -44,7 +44,7 @@ use language_model::{
     LanguageModelProvider, LanguageModelProviderId, LanguageModelRegistry, Speed,
 };
 use notifications::status_toast::StatusToast;
-use project::ResolvedPath;
+use project::{PathChange, ResolvedPath, UpdatedEntriesSet, WorktreeId};
 use settings::update_settings_file_with_completion;
 use ui::{
     ButtonLike, CalloutBorderPosition, Checkbox, Indicator, SpinnerLabel, SpinnerVariant,
@@ -764,6 +764,8 @@ pub struct ThreadView {
     pub expanded_tool_call_raw_inputs: HashSet<acp_v2::ToolCallId>,
     /// Open tool call groups, by the ID of their first tool call.
     expanded_tool_call_groups: HashSet<acp_v2::ToolCallId>,
+    /// Paths of the project's files that changed while each command ran.
+    pub(super) files_changed_by_commands: HashMap<acp_v2::ToolCallId, Vec<String>>,
     /// The user message a text selection began in, copied on release with `copy_on_select`.
     selecting_in: Option<gpui::EntityId>,
     collapsed_sandbox_authorization_details: HashSet<acp_v2::ToolCallId>,
@@ -1020,14 +1022,25 @@ fn tool_call_line_text(tool_call: &ToolCall, cx: &App) -> SharedString {
     if is_file_edit(tool_call) {
         let files = edited_files(tool_call, cx);
         if !files.is_empty() {
-            return files
-                .iter()
-                .map(|file| file.rsplit(['/', '\\']).next().unwrap_or(file))
-                .join(", ")
-                .into();
+            return files.iter().map(|file| file_name(file)).join(", ").into();
         }
     }
     tool_call_first_line(tool_call, cx)
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// Names the first files a command changed and counts the others.
+fn changed_files_label(files: &[String]) -> Option<String> {
+    let shown = files.len().min(2);
+    let names = files[..shown].iter().map(|file| file_name(file)).join(", ");
+    match files.len() - shown {
+        _ if files.is_empty() => None,
+        0 => Some(format!("· changed {names}")),
+        more => Some(format!("· changed {names} +{more}")),
+    }
 }
 
 fn edited_rows_stat(
@@ -1397,7 +1410,10 @@ impl ThreadView {
         if let Some(project) = project.upgrade() {
             subscriptions.push(cx.subscribe(&project, {
                 let resolver = code_span_resolver.clone();
-                move |_this: &mut Self, _project, event: &project::Event, cx| {
+                move |this: &mut Self, project, event: &project::Event, cx| {
+                    if let project::Event::WorktreeUpdatedEntries(worktree_id, changes) = event {
+                        this.record_files_changed_by_commands(&project, *worktree_id, changes, cx);
+                    }
                     if matches!(
                         event,
                         project::Event::WorktreeAdded(_)
@@ -1579,6 +1595,7 @@ impl ThreadView {
             thread_feedback: Default::default(),
             expanded_tool_call_raw_inputs: HashSet::default(),
             expanded_tool_call_groups: HashSet::default(),
+            files_changed_by_commands: HashMap::default(),
             selecting_in: None,
             collapsed_sandbox_authorization_details: HashSet::default(),
             collapsed_sandbox_network_details: HashSet::default(),
@@ -10004,13 +10021,33 @@ impl ThreadView {
                             }
                         });
 
+                    // Agents also write paths as plain text, to select.
+                    let folder = context_menu_link.as_ref().or(selected_text.as_ref());
+                    let folder = folder.and_then(|path| {
+                        let project = workspace.upgrade()?.read(cx).project().clone();
+                        link_folder(path.trim(), project.read(cx), cx)
+                    });
+                    let has_link_entries = context_menu_link.is_some() || folder.is_some();
+
                     menu.when_some(focus, |menu, focus| menu.context(focus))
                         .when_some(context_menu_link, |menu, url| {
                             menu.entry("Copy Link", None, move |_, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(url.to_string()));
                             })
-                            .separator()
                         })
+                        .when_some(folder, |menu, folder| {
+                            let workspace = workspace.clone();
+                            menu.entry("Use as This Space's Folder", None, move |window, cx| {
+                                workspace
+                                    .update(cx, |workspace, cx| {
+                                        workspace
+                                            .replace_folders(vec![folder.clone()], window, cx)
+                                            .detach_and_log_err(cx);
+                                    })
+                                    .log_err();
+                            })
+                        })
+                        .when(has_link_entries, |menu| menu.separator())
                         .when_some(selected_text, |menu, selected_text| {
                             menu.entry("Copy", Some(Box::new(markdown::Copy)), move |_, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(
@@ -10704,6 +10741,64 @@ impl ThreadView {
             })
     }
 
+    /// Notes the files that change while the agent runs a command, which it may
+    /// edit with a script that reports no edits. It goes by time only: changes
+    /// that others make meanwhile count too.
+    fn record_files_changed_by_commands(
+        &mut self,
+        project: &Entity<Project>,
+        worktree_id: WorktreeId,
+        changes: &UpdatedEntriesSet,
+        cx: &App,
+    ) {
+        let thread = self.thread.read(cx);
+        if thread.status() != ThreadStatus::Generating {
+            return;
+        }
+        let is_command = |tool_call: &&ToolCall| *tool_call.kind() == acp_v2::ToolKind::Execute;
+        let commands = thread
+            .entries()
+            .iter()
+            .filter_map(as_tool_call)
+            .filter(is_command);
+        let mut commands = commands
+            .filter(|tool_call| is_tool_call_running(tool_call))
+            .collect::<Vec<_>>();
+        // A short command is over by the time its changes are noticed.
+        if commands.is_empty() {
+            let last = thread.entries().last().and_then(as_tool_call);
+            commands.extend(last.filter(is_command));
+        }
+        if commands.is_empty() {
+            return;
+        }
+        let Some(worktree) = project.read(cx).worktree_for_id(worktree_id, cx) else {
+            return;
+        };
+        let worktree = worktree.read(cx);
+        let changed = changes
+            .iter()
+            .filter(|(_, _, change)| !matches!(change, PathChange::Loaded | PathChange::Removed))
+            .filter_map(|(_, entry_id, _)| worktree.entry_for_id(*entry_id))
+            .filter(|entry| entry.is_file() && !entry.is_ignored)
+            .map(|entry| worktree.absolutize(&entry.path).display().to_string())
+            .collect::<Vec<_>>();
+        if changed.is_empty() {
+            return;
+        }
+        for command in commands {
+            let files = self
+                .files_changed_by_commands
+                .entry(command.id.clone())
+                .or_default();
+            for file in &changed {
+                if !files.contains(file) {
+                    files.push(file.clone());
+                }
+            }
+        }
+    }
+
     fn render_tool_call_group_header(
         &self,
         range: Range<usize>,
@@ -10745,7 +10840,18 @@ impl ThreadView {
             .cloned();
         let count = tool_calls.clone().count();
         let edit = tool_calls.clone().next().filter(|call| is_file_edit(call));
-        let files = edit.map_or_else(Vec::new, |tool_call| edited_files(tool_call, cx));
+        let changed_files = tool_calls
+            .clone()
+            .filter_map(|tool_call| self.files_changed_by_commands.get(&tool_call.id))
+            .flatten()
+            .unique()
+            .cloned()
+            .collect::<Vec<_>>();
+        let changed_label = changed_files_label(&changed_files);
+        let files = match edit {
+            Some(tool_call) => edited_files(tool_call, cx),
+            None => changed_files,
+        };
         let edited_rows = edit.and_then(|_| {
             let counts = tool_calls.clone().map(|call| edited_row_counts(call, cx));
             edited_rows_stat(("edit-stat", range.start), sum_row_counts(counts))
@@ -10812,6 +10918,12 @@ impl ThreadView {
                 )
             })
             .children(edited_rows)
+            .children(changed_label.map(|label| {
+                Label::new(label)
+                    .size(LabelSize::Small)
+                    .color(Color::Muted)
+                    .flex_none()
+            }))
             .when(failed > 0 && edit.is_some(), |header| {
                 header.child(
                     Label::new(if count > 1 {
@@ -15946,6 +16058,42 @@ fn file_link_parts(input: &str, path_style: PathStyle) -> Option<(&str, Option<&
         return None;
     }
     Some((path, fragment))
+}
+
+/// The folder on this computer that a link in a message leads to, unless it is
+/// the project's only folder already.
+pub(super) fn link_folder(url: &str, project: &Project, cx: &App) -> Option<PathBuf> {
+    if !project.is_local() {
+        return None;
+    }
+    let path_style = project.path_style(cx);
+    let url = url.trim_matches('`');
+    let paths = match file_link_parts(url, path_style) {
+        Some((path, _)) => file_link_candidates(path, None, path_style)
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect(),
+        // A path in backticks is linked as a `file://` URL.
+        None => {
+            let mention = MentionUri::parse_hyperlink(url, path_style).ok()?;
+            vec![mention.abs_path()?.to_path_buf()]
+        }
+    };
+    let folder = paths
+        .into_iter()
+        .map(|path| match path.strip_prefix("~") {
+            Ok(rest) => util::paths::home_dir().join(rest),
+            Err(_) => path,
+        })
+        // Components drop a trailing slash.
+        .map(|path| path.components().collect::<PathBuf>())
+        .find(|path| path.is_absolute() && path.is_dir())?;
+    let mut open_folders = project.visible_worktrees(cx);
+    let is_open_alone = open_folders
+        .next()
+        .is_some_and(|worktree| worktree.read(cx).abs_path().as_ref() == folder)
+        && open_folders.next().is_none();
+    (!is_open_alone).then_some(folder)
 }
 
 fn file_link_candidates(
