@@ -1075,8 +1075,8 @@ fn changed_files_label(files: &[String]) -> Option<String> {
     let names = files[..shown].iter().map(|file| file_name(file)).join(", ");
     match files.len() - shown {
         _ if files.is_empty() => None,
-        0 => Some(format!("· changed {names}")),
-        more => Some(format!("· changed {names} +{more}")),
+        0 => Some(format!("changed {names}")),
+        more => Some(format!("changed {names} +{more}")),
     }
 }
 
@@ -7962,39 +7962,6 @@ struct ResponseSpeedTooltip {
     supports_fast: bool,
 }
 
-/// The files a line stands for. Stays open under the mouse; a click opens one.
-#[derive(Clone)]
-struct FilesTooltip {
-    /// Each file's path, and the path to show.
-    files: Vec<(SharedString, SharedString)>,
-    workspace: WeakEntity<Workspace>,
-}
-
-impl Render for FilesTooltip {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let files = self.files.iter().enumerate().map(|(ix, (path, shown))| {
-            let path = path.clone();
-            div()
-                .id(ix)
-                .debug_selector(|| format!("tooltip-file-{ix}"))
-                .px_1()
-                .rounded_sm()
-                .cursor_pointer()
-                .hover(|style| style.bg(cx.theme().colors().element_hover))
-                .child(shown.clone())
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    open_link(path.clone(), &this.workspace, window, cx);
-                }))
-        });
-        let files = v_flex()
-            .id("files")
-            .max_h_80()
-            .overflow_y_scroll()
-            .children(files);
-        ui::tooltip_container(cx, |container, _| container.occlude().child(files))
-    }
-}
-
 impl Render for ResponseSpeedTooltip {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let enabled = self.speed != Speed::Standard;
@@ -10917,23 +10884,49 @@ impl ThreadView {
             .unique()
             .cloned()
             .collect::<Vec<_>>();
-        let changed_label = changed_files_label(&changed_files);
-        let files = match edit {
-            Some(tool_call) => edited_files(tool_call, cx),
-            None => changed_files,
-        };
-        let files_tooltip = self.project.upgrade().filter(|_| !files.is_empty());
-        let files_tooltip = files_tooltip.map(|project| {
-            let project = project.read(cx);
-            let files = files.into_iter().map(|file| {
-                let shown = path_in_project(&file, project, cx);
-                (file.into(), shown.into())
-            });
-            FilesTooltip {
-                files: files.collect(),
-                workspace: self.workspace.clone(),
-            }
+        let changed_menu = changed_files_label(&changed_files).map(|label| {
+            let project = self.project.clone();
+            let workspace = self.workspace.clone();
+            // The line's own click opens its commands.
+            div()
+                .id(("changed-files", range.start))
+                .flex_none()
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(
+                    PopoverMenu::new(("changed-files-menu", range.start))
+                        .trigger(
+                            Button::new(("changed-files-button", range.start), label)
+                                .label_size(LabelSize::Small)
+                                .color(Color::Muted),
+                        )
+                        .menu(move |window, cx| {
+                            let project = project.upgrade()?;
+                            let files = changed_files.iter().map(|file| {
+                                let shown = path_in_project(file, project.read(cx), cx);
+                                (SharedString::from(file), shown)
+                            });
+                            let files = files.collect::<Vec<_>>();
+                            let workspace = workspace.clone();
+                            Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                                files.into_iter().fold(menu, |menu, (file, shown)| {
+                                    let workspace = workspace.clone();
+                                    menu.entry(shown, None, move |window, cx| {
+                                        open_link(file.clone(), &workspace, window, cx);
+                                    })
+                                })
+                            }))
+                        }),
+                )
         });
+        let edited_paths = edit
+            .zip(self.project.upgrade())
+            .map(|(tool_call, project)| {
+                let files = edited_files(tool_call, cx);
+                let mut paths = files
+                    .iter()
+                    .map(|file| path_in_project(file, project.read(cx), cx));
+                paths.join("\n")
+            });
         let edited_rows = edit.and_then(|_| {
             let counts = tool_calls.clone().map(|call| edited_row_counts(call, cx));
             edited_rows_stat(("edit-stat", range.start), sum_row_counts(counts))
@@ -11000,12 +10993,7 @@ impl ThreadView {
                 )
             })
             .children(edited_rows)
-            .children(changed_label.map(|label| {
-                Label::new(label)
-                    .size(LabelSize::Small)
-                    .color(Color::Muted)
-                    .flex_none()
-            }))
+            .children(changed_menu)
             .when(failed > 0 && edit.is_some(), |header| {
                 header.child(
                     Label::new(if count > 1 {
@@ -11017,9 +11005,10 @@ impl ThreadView {
                     .color(Color::Error),
                 )
             })
-            .when_some(files_tooltip, |header, tooltip| {
-                header.hoverable_tooltip(move |_, cx| cx.new(|_| tooltip.clone()).into())
-            })
+            .when_some(
+                edited_paths.filter(|paths| !paths.is_empty()),
+                |header, paths| header.tooltip(Tooltip::text(paths)),
+            )
             .when_some(elapsed, |header, elapsed| {
                 header.child(
                     Label::new(format!("({})", duration_alt_display(elapsed)))
