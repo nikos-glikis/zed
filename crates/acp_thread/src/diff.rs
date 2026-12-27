@@ -8,7 +8,7 @@ use gpui::{App, AppContext, AsyncApp, Context, Entity, SharedString, Subscriptio
 use itertools::Itertools;
 use language::{
     Anchor, Buffer, Capability, LanguageRegistry, LineEnding, OffsetRangeExt as _, Point,
-    TextBuffer,
+    TextBuffer, line_diff,
 };
 use markdown::Markdown;
 use multi_buffer::{MultiBuffer, PathKey, excerpt_context_lines};
@@ -36,10 +36,25 @@ pub struct DiffPatchFile {
     pub hunks: Vec<DiffPatchHunk>,
 }
 
+/// Lines added and removed between two texts.
+fn changed_row_counts(old_text: &str, new_text: &str) -> (u32, u32) {
+    line_diff(old_text, new_text).into_iter().fold(
+        (0, 0),
+        |(added, removed), (old_rows, new_rows)| {
+            (
+                added + new_rows.len() as u32,
+                removed + old_rows.len() as u32,
+            )
+        },
+    )
+}
+
 #[derive(Debug)]
 pub struct DiffPatchHunk {
     pub header: SharedString,
     pub buffer: Entity<MultiBuffer>,
+    /// Lines added and removed.
+    pub changed_row_counts: (u32, u32),
     _update_diff: Task<()>,
 }
 
@@ -221,6 +236,7 @@ impl DiffPatchHunk {
             range_label(hunk.new_start, hunk.new_count),
         )
         .into();
+        let changed_row_counts = changed_row_counts(&hunk.old_text, &hunk.new_text);
         let new_buffer = cx.new(|cx| {
             let mut buffer = Buffer::local(hunk.new_text, cx);
             buffer.set_capability(Capability::ReadOnly, cx);
@@ -264,9 +280,16 @@ impl DiffPatchHunk {
         Self {
             header,
             buffer: multibuffer,
+            changed_row_counts,
             _update_diff: task,
         }
     }
+}
+
+/// The file a change leaves behind, or the one it deleted.
+pub fn diff_change_path(change: &acp_v2::DiffChange) -> Option<&Path> {
+    let (old, new) = diff_change_paths(change)?;
+    new.or(old)
 }
 
 fn diff_change_paths(change: &acp_v2::DiffChange) -> Option<(Option<&Path>, Option<&Path>)> {
@@ -323,6 +346,7 @@ impl Diff {
             path,
             base_text: Arc::from(old_text.unwrap_or_default()),
             base_text_exists,
+            changed_row_counts: OnceCell::new(),
             state: FinalizedDiffState::Deferred(DeferredSource {
                 new_text,
                 language_registry,
@@ -473,6 +497,25 @@ impl Diff {
         }
     }
 
+    /// Lines added and removed. A finalized diff counts them once, when asked.
+    pub fn changed_row_counts(&self, cx: &App) -> (u32, u32) {
+        match self {
+            Self::Pending(PendingDiff { diff, .. }) => diff.read(cx).changed_row_counts(),
+            Self::Finalized(finalized) => *finalized.changed_row_counts.get_or_init(|| {
+                let new_text = match &finalized.state {
+                    FinalizedDiffState::Deferred(deferred) => deferred.new_text.clone(),
+                    FinalizedDiffState::Resolved(resolved) => resolved.new_buffer.read(cx).text(),
+                };
+                finalized
+                    .normalized_changed_text(new_text)
+                    .map_or((0, 0), |new_text| {
+                        let base_text = LineEnding::normalize_arc(finalized.base_text.clone());
+                        changed_row_counts(&base_text, &new_text)
+                    })
+            }),
+        }
+    }
+
     pub fn needs_update(&self, old_text: &str, new_text: &str, cx: &App) -> bool {
         match self {
             Self::Pending(PendingDiff {
@@ -610,6 +653,7 @@ impl PendingDiff {
             path,
             base_text: self.base_text.clone(),
             base_text_exists: true,
+            changed_row_counts: OnceCell::new(),
             state: FinalizedDiffState::Resolved(ResolvedFinalized {
                 new_buffer: self.new_buffer.clone(),
                 multibuffer: self.multibuffer.clone(),
@@ -678,6 +722,7 @@ pub struct FinalizedDiff {
     path: String,
     base_text: Arc<str>,
     base_text_exists: bool,
+    changed_row_counts: OnceCell<(u32, u32)>,
     state: FinalizedDiffState,
 }
 
@@ -1209,6 +1254,34 @@ mod tests {
             }),
             ["HELLO!"]
         );
+    }
+
+    #[gpui::test]
+    async fn test_finalized_diff_counts_changed_rows(cx: &mut TestAppContext) {
+        let registry = Arc::new(LanguageRegistry::test(cx.executor()));
+        for (old, new, counts) in [
+            (Some("a\nb\nc\n"), "a\nB\nB2\nc\n", (2, 1)),
+            (Some("a\r\nb\r\n"), "a\nb\n", (0, 0)),
+            (None, "a\nb\n", (2, 0)),
+            (Some("a\nb\n"), "", (0, 2)),
+        ] {
+            for opened in [false, true] {
+                let diff = cx.new(|_| {
+                    Diff::finalized(
+                        "file.rs".into(),
+                        old.map(str::to_string),
+                        new.into(),
+                        registry.clone(),
+                    )
+                });
+                if opened {
+                    diff.update(cx, |diff, cx| diff.multibuffer(cx));
+                }
+                cx.run_until_parked();
+                let counted = diff.read_with(cx, |diff, cx| diff.changed_row_counts(cx));
+                assert_eq!(counted, counts, "{old:?} -> {new:?}, opened: {opened}");
+            }
+        }
     }
 
     #[gpui::test]

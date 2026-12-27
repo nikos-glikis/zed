@@ -12,7 +12,7 @@ use acp_thread::{
     Elicitation, ElicitationEntryId, ElicitationStatus, ForegroundActivity, OutputTokensUpdate,
     SandboxAuthorizationDetails, SandboxFallbackAuthorizationDetails, SandboxNotAppliedReason,
     SessionMessageSide, SubmissionId, SubmissionResponse, SubmissionState, ToolCallLocation,
-    decode_path_escapes,
+    decode_path_escapes, diff_change_path,
 };
 use agent::{
     SandboxStatusKey, SandboxStatusRefresh, SkillLoadingIssue, SkillLoadingIssueKind,
@@ -932,6 +932,112 @@ fn is_group_member(entry: &AgentThreadEntry, cx: &App) -> bool {
     }
 }
 
+fn as_tool_call(entry: &AgentThreadEntry) -> Option<&ToolCall> {
+    match entry {
+        AgentThreadEntry::ToolCall(tool_call) => Some(tool_call),
+        _ => None,
+    }
+}
+
+fn is_file_edit(tool_call: &ToolCall) -> bool {
+    matches!(
+        tool_call.kind(),
+        acp_v2::ToolKind::Edit | acp_v2::ToolKind::Delete | acp_v2::ToolKind::Move
+    ) || tool_call.content().iter().any(|content| {
+        matches!(
+            content,
+            ToolCallContent::Diff(_)
+                | ToolCallContent::LegacyDiff { .. }
+                | ToolCallContent::DiffPatch { .. }
+        )
+    })
+}
+
+fn edits_same_files(a: &ToolCall, b: &ToolCall, cx: &App) -> bool {
+    let files = edited_files(a, cx);
+    is_file_edit(a)
+        && is_file_edit(b)
+        && a.kind() == b.kind()
+        && !files.is_empty()
+        && files == edited_files(b, cx)
+}
+
+/// The paths of the files a tool call edited.
+fn edited_files(tool_call: &ToolCall, cx: &App) -> Vec<String> {
+    let mut files = Vec::new();
+    for content in tool_call.content() {
+        match content {
+            ToolCallContent::Diff(diff) | ToolCallContent::LegacyDiff { diff, .. } => {
+                files.extend(diff.read(cx).file_path(cx));
+            }
+            ToolCallContent::DiffPatch { source, .. } => {
+                let paths = source.changes.iter().filter_map(diff_change_path);
+                files.extend(paths.map(|path| path.display().to_string()));
+            }
+            _ => {}
+        }
+    }
+    // Some agents report no diff, such as OpenCode for a new file.
+    if files.is_empty() {
+        let paths = tool_call.locations.iter().map(|location| &location.path);
+        files.extend(paths.map(|path| path.display().to_string()));
+    }
+    files.into_iter().unique().collect()
+}
+
+/// The lines a tool call added and removed, none if it failed.
+fn edited_row_counts(tool_call: &ToolCall, cx: &App) -> (u32, u32) {
+    if tool_call.status() == ToolCallStatus::Failed {
+        return (0, 0);
+    }
+    let counts = tool_call
+        .content()
+        .iter()
+        .flat_map(|content| match content {
+            ToolCallContent::Diff(diff) | ToolCallContent::LegacyDiff { diff, .. } => {
+                vec![diff.read(cx).changed_row_counts(cx)]
+            }
+            ToolCallContent::DiffPatch { render, .. } => render
+                .files
+                .iter()
+                .flat_map(|file| &file.hunks)
+                .map(|hunk| hunk.changed_row_counts)
+                .collect(),
+            _ => Vec::new(),
+        });
+    sum_row_counts(counts)
+}
+
+fn sum_row_counts(counts: impl Iterator<Item = (u32, u32)>) -> (u32, u32) {
+    counts.fold((0, 0), |sum, (added, removed)| {
+        (sum.0 + added, sum.1 + removed)
+    })
+}
+
+/// What a tool call's line says: the names of the files it edited, or its
+/// first line of text.
+fn tool_call_line_text(tool_call: &ToolCall, cx: &App) -> SharedString {
+    if is_file_edit(tool_call) {
+        let files = edited_files(tool_call, cx);
+        if !files.is_empty() {
+            return files
+                .iter()
+                .map(|file| file.rsplit(['/', '\\']).next().unwrap_or(file))
+                .join(", ")
+                .into();
+        }
+    }
+    tool_call_first_line(tool_call, cx)
+}
+
+fn edited_rows_stat(
+    id: impl Into<ElementId>,
+    (added, removed): (u32, u32),
+) -> Option<impl IntoElement> {
+    (added + removed > 0)
+        .then(|| DiffStat::new(id, added as usize, removed as usize).label_size(LabelSize::Small))
+}
+
 fn is_tool_call_running(tool_call: &ToolCall) -> bool {
     matches!(
         tool_call.status(),
@@ -979,6 +1085,21 @@ pub(super) fn tool_call_group(
     if !(start..end).contains(&entry_ix) {
         return None;
     }
+    // File edits stay in sight on lines of their own, one for each run of edits
+    // to the same file.
+    let starts_line = |ix: &usize| {
+        let mut tool_calls = entries[start..=*ix].iter().rev().filter_map(as_tool_call);
+        is_tool_call(ix)
+            && match (tool_calls.next(), tool_calls.next()) {
+                (Some(tool_call), Some(previous)) => {
+                    (is_file_edit(tool_call) || is_file_edit(previous))
+                        && !edits_same_files(tool_call, previous, cx)
+                }
+                _ => false,
+            }
+    };
+    let end = (entry_ix + 1..end).find(starts_line).unwrap_or(end);
+    let start = (start..=entry_ix).rfind(starts_line).unwrap_or(start);
     let AgentThreadEntry::ToolCall(first) = &entries[start] else {
         return None;
     };
@@ -10606,7 +10727,7 @@ impl ThreadView {
             .filter(|_| self.thread.read(cx).status() == ThreadStatus::Generating);
         let latest = running
             .or_else(|| tool_calls.clone().last())
-            .map(|tool_call| tool_call_first_line(tool_call, cx))
+            .map(|tool_call| tool_call_line_text(tool_call, cx))
             .unwrap_or_default();
         let running_terminal = running.and_then(|tool_call| {
             tool_call
@@ -10623,6 +10744,12 @@ impl ThreadView {
             })
             .cloned();
         let count = tool_calls.clone().count();
+        let edit = tool_calls.clone().next().filter(|call| is_file_edit(call));
+        let files = edit.map_or_else(Vec::new, |tool_call| edited_files(tool_call, cx));
+        let edited_rows = edit.and_then(|_| {
+            let counts = tool_calls.clone().map(|call| edited_row_counts(call, cx));
+            edited_rows_stat(("edit-stat", range.start), sum_row_counts(counts))
+        });
         let failed = tool_calls
             .filter(|tool_call| tool_call_failed(tool_call, cx))
             .count();
@@ -10649,16 +10776,26 @@ impl ThreadView {
                 .size(IconSize::Small)
                 .color(Color::Muted),
             )
-            .child(
-                Label::new(format!("{count} {}", pluralize(noun, count)))
-                    .size(LabelSize::Small)
+            .map(|header| match edit {
+                Some(tool_call) => header.child(
+                    Icon::new(tool_kind_icon(match tool_call.kind() {
+                        kind @ (acp_v2::ToolKind::Delete | acp_v2::ToolKind::Move) => kind,
+                        _ => &acp_v2::ToolKind::Edit,
+                    }))
+                    .size(IconSize::Small)
                     .color(Color::Muted),
-            )
-            .when(failed > 0, |header| {
+                ),
+                None => header.child(
+                    Label::new(format!("{count} {}", pluralize(noun, count)))
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                ),
+            })
+            .when(failed > 0 && edit.is_none(), |header| {
                 header.child(
                     Label::new(format!("· {failed} failed"))
                         .size(LabelSize::Small)
-                        .color(Color::Error),
+                        .color(Color::Muted),
                 )
             })
             .child(
@@ -10667,6 +10804,28 @@ impl ThreadView {
                     .buffer_font(cx)
                     .truncate(),
             )
+            .when(edit.is_some() && count > 1, |header| {
+                header.child(
+                    Label::new(format!("· {count} edits"))
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                )
+            })
+            .children(edited_rows)
+            .when(failed > 0 && edit.is_some(), |header| {
+                header.child(
+                    Label::new(if count > 1 {
+                        format!("· {failed} failed")
+                    } else {
+                        "· failed".to_string()
+                    })
+                    .size(LabelSize::Small)
+                    .color(Color::Error),
+                )
+            })
+            .when(!files.is_empty(), |header| {
+                header.tooltip(Tooltip::text(files.join("\n")))
+            })
             .when_some(elapsed, |header, elapsed| {
                 header.child(
                     Label::new(format!("({})", duration_alt_display(elapsed)))
@@ -10748,11 +10907,15 @@ impl ThreadView {
                 }),
             )
             .child(
-                Label::new(tool_call_first_line(tool_call, cx))
+                Label::new(tool_call_line_text(tool_call, cx))
                     .size(LabelSize::Small)
                     .buffer_font(cx)
                     .truncate(),
             )
+            .children(edited_rows_stat(
+                ("grouped-edit-stat", entry_ix),
+                edited_row_counts(tool_call, cx),
+            ))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.entry_view_state.update(cx, |state, _cx| {
                     state.expand_tool_call(id.clone());

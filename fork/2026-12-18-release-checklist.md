@@ -115,6 +115,7 @@ Use a copy of your data for the first run of a new build: `zed --user-data-dir <
 - [ ] Space menu → New Center Terminal opens a full-size tab; New Agent Terminal opens in the panel.
 - [ ] Wide bottom dock (`ctrl-alt-shift-j`): the session's terminals move into it and back, and nothing restarts.
 - [ ] Have an agent write a sentence, then run `sleep 5` five times, one by one: the sentence moves up once and then stays put. The line shows the running command, and clicking it opens it (2026-12-26).
+- [ ] Have Claude, Codex and OpenCode each run a command, edit a file and run another command: the edit stays in the chat as its own line, with the file name and the lines added and removed; two edits in a row to one file share a line (2026-12-27).
 - [ ] Tool call groups fold and unfold. "N commands running" shows for background commands.
 - [ ] A background command and a subagent together show "1 command, 1 subagent running". Clicking opens both cards, and the subagent leaves the count when it ends (2026-12-24).
 - [ ] Kill Zed while a background command runs, then start it again: the command doesn't show as running (2026-12-24).

@@ -18146,6 +18146,65 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_file_edits_keep_their_own_lines(cx: &mut TestAppContext) {
+        use itertools::Itertools as _;
+        init_test(cx);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+        for (id, kind, file) in [
+            ("read", acp_v2::ToolKind::Read, "a.rs"),
+            ("run", acp_v2::ToolKind::Execute, "a.rs"),
+            ("edit", acp_v2::ToolKind::Edit, "a.rs"),
+            ("edit-again", acp_v2::ToolKind::Edit, "a.rs"),
+            ("edit-other", acp_v2::ToolKind::Edit, "b.rs"),
+            ("delete-other", acp_v2::ToolKind::Delete, "b.rs"),
+            ("test", acp_v2::ToolKind::Execute, "b.rs"),
+            ("build", acp_v2::ToolKind::Execute, "b.rs"),
+        ] {
+            thread.update(cx, |thread, cx| {
+                thread
+                    .upsert_wire_tool_call(
+                        acp_v2::ToolCallUpdate::new(id)
+                            .title(id)
+                            .kind(kind)
+                            .locations(vec![acp_v2::ToolCallLocation::new(file)])
+                            .status(acp_v2::ToolCallStatus::Completed),
+                        cx,
+                    )
+                    .expect("tool call");
+            });
+        }
+        let groups = thread.read_with(cx, |thread, cx| {
+            (0..thread.entries().len())
+                .filter_map(|ix| thread_view::tool_call_group(thread.entries(), ix, cx))
+                .map(|(range, id)| (range, id.0.to_string()))
+                .dedup()
+                .collect::<Vec<_>>()
+        });
+        // Edits in a row to one file share a line.
+        assert_eq!(
+            groups,
+            [
+                (0..2, "read".to_string()),
+                (2..4, "edit".to_string()),
+                (4..5, "edit-other".to_string()),
+                (5..6, "delete-other".to_string()),
+                (6..8, "test".to_string()),
+            ]
+        );
+        cx.run_until_parked();
+        let height = |id: &'static str, cx: &mut VisualTestContext| {
+            cx.debug_bounds(id).expect("the line").size.height
+        };
+        let command_line = height("tool-call-group-read", cx);
+        assert_eq!(height("tool-call-group-edit", cx), command_line);
+        assert_eq!(height("tool-call-group-test", cx), command_line);
+    }
+
+    #[gpui::test]
     async fn test_a_single_command_opens_with_its_line(cx: &mut TestAppContext) {
         init_test(cx);
         let (conversation_view, cx) =
