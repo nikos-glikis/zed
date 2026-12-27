@@ -77,6 +77,7 @@ fn space(value: i64, name: &str, labels: &[u64]) -> Session {
         labels: labels.to_vec(),
         group: None,
         files: Vec::new(),
+        hidden: false,
     }
 }
 
@@ -633,6 +634,81 @@ async fn test_agent_order_and_pins(cx: &mut TestAppContext) {
         assert!(saved.contains(&serde_json::to_string(&AgentPin::Thread(fourth)).unwrap()));
         bar.toggle_agent_pin(AgentKey::Thread(fourth), cx);
         assert!(bar.pinned_agents.is_empty());
+    });
+}
+
+/// Hidden agent sessions and spaces leave the lists but not the search, and
+/// stay hidden across a restart. One that finishes or needs the user comes
+/// back with its space, unless the user is looking at it.
+#[gpui::test]
+async fn test_hidden_agent_sessions_and_spaces(cx: &mut TestAppContext) {
+    let (multi_workspace, bar, _, cx) = setup(cx).await;
+    let (quiet, worker) = (ThreadId::new(), ThreadId::new());
+    let saved = bar.update(cx, |bar, cx| {
+        bar.sessions = vec![space(1, "a", &[]), space(2, "b", &[]), space(3, "c", &[])];
+        let mut agents = vec![
+            agent(1, quiet, "quiet", "claude-work"),
+            AgentEntry {
+                status: AgentThreadStatus::Running,
+                ..agent(2, worker, "worker", "claude-work")
+            },
+        ];
+        bar.track_agents(&agents);
+        bar.agents = agents.clone();
+        let listed = |bar: &SessionBar| {
+            bar.agents
+                .iter()
+                .filter(|agent| bar.listed_in_agents(agent))
+                .map(|agent| agent.title.to_string())
+                .collect::<Vec<_>>()
+        };
+
+        bar.toggle_agent_hidden(AgentKey::Thread(quiet), cx);
+        assert_eq!(listed(bar), vec!["worker"]);
+        assert!(bar.row_hidden(SpaceRow::Agent(0)));
+        bar.toggle_agent_hidden(AgentKey::Thread(worker), cx);
+        bar.toggle_space_hidden(id(2), cx);
+        assert!(listed(bar).is_empty());
+        assert_eq!(
+            bar.display_order(),
+            vec![id(1), id(3), id(2)],
+            "the other spaces' numbers close the gap"
+        );
+        bar.filter = "quiet".into();
+        assert_eq!(listed(bar), vec!["quiet"], "a search finds it");
+        bar.filter.clear();
+        let saved = bar.serialized_state(cx).expect("saves");
+
+        // Finishing on screen leaves it hidden; out of sight it comes back.
+        bar.looked_at
+            .insert(Looked::Agent(AgentKey::Thread(worker)));
+        agents[1].status = AgentThreadStatus::Completed;
+        assert!(!bar.track_agents(&agents));
+        bar.agents = agents.clone();
+        assert!(bar.space_hidden(id(2)));
+        bar.looked_at.clear();
+        agents[1].status = AgentThreadStatus::WaitingForConfirmation;
+        assert!(bar.track_agents(&agents), "what is hidden changed: save");
+        bar.agents = agents.clone();
+        assert_eq!(listed(bar), vec!["worker"]);
+        assert_eq!(bar.display_order(), vec![id(1), id(2), id(3)]);
+
+        // Hidden while it waits, it stays hidden.
+        bar.toggle_agent_hidden(AgentKey::Thread(worker), cx);
+        assert!(!bar.track_agents(&agents));
+        assert!(listed(bar).is_empty());
+        saved
+    });
+
+    let restored =
+        cx.update(|window, cx| cx.new(|cx| SessionBar::new(multi_workspace.clone(), window, cx)));
+    restored.update_in(cx, |bar, window, cx| {
+        bar.restore_serialized_state(&saved, window, cx)
+    });
+    cx.run_until_parked();
+    restored.read_with(cx, |bar, _| {
+        assert!(bar.space_hidden(id(2)) && !bar.space_hidden(id(1)));
+        assert!(bar.hidden_agents == vec![AgentPin::Thread(quiet), AgentPin::Thread(worker)]);
     });
 }
 

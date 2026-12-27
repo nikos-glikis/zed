@@ -203,6 +203,9 @@ struct Session {
     /// Files dropped on it, listed under it: a click opens one in it.
     #[serde(default)]
     files: Vec<PathBuf>,
+    /// Put away under the bar's "hidden spaces" line, still running.
+    #[serde(default)]
+    hidden: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -306,6 +309,8 @@ struct SerializedSessionBar {
     groups: Vec<SessionGroup>,
     #[serde(default)]
     pinned_agents: Vec<AgentPin>,
+    #[serde(default)]
+    hidden_agents: Vec<AgentPin>,
     #[serde(default)]
     view: ViewFilter,
     #[serde(default)]
@@ -499,6 +504,13 @@ pub struct SessionBar {
     selected_agent: Option<AgentKey>,
     /// Pinned agents come first in the lists, and closing one asks first.
     pinned_agents: Vec<AgentPin>,
+    /// Agent sessions put away under their space's "hidden" line, still
+    /// running. One that needs the user comes back.
+    hidden_agents: Vec<AgentPin>,
+    /// Spaces whose "hidden" line is unfolded.
+    unfolded_hidden: HashSet<WorkspaceId>,
+    /// The "hidden spaces" line is unfolded.
+    hidden_spaces_unfolded: bool,
     /// Thread history, shown in place of the session list while open.
     history: Option<(Entity<ThreadsArchiveView>, Subscription)>,
     /// A thread picked in history, waiting for the user to choose its session.
@@ -611,6 +623,9 @@ impl SessionBar {
             agents_finished: Vec::new(),
             selected_agent: None,
             pinned_agents: Vec::new(),
+            hidden_agents: Vec::new(),
+            unfolded_hidden: HashSet::default(),
+            hidden_spaces_unfolded: false,
             history: None,
             thread_to_place: None,
             thread_open_outside: None,
@@ -646,6 +661,7 @@ impl SessionBar {
 
     /// Spaces in the order the bar numbers them: the unlabeled first, then
     /// each label's; a space with several labels where it first appears.
+    /// Hidden ones come last.
     fn display_order(&self) -> Vec<WorkspaceId> {
         let mut order = self
             .sessions
@@ -660,6 +676,7 @@ impl SessionBar {
                 }
             }
         }
+        order.sort_by_key(|workspace_id| self.space_hidden(*workspace_id));
         order
     }
 
@@ -802,6 +819,7 @@ impl SessionBar {
                         labels: Vec::new(),
                         group: None,
                         files: Vec::new(),
+                        hidden: false,
                     });
                     changed = true;
                 }
@@ -811,6 +829,9 @@ impl SessionBar {
             let bell = live_status(workspace, cx).bell;
             if bell && self.belled.insert(workspace_id) {
                 self.attention.insert(workspace_id);
+                if Some(workspace_id) != active_id {
+                    changed |= self.set_space_hidden(workspace_id, false);
+                }
             }
             if !bell {
                 self.belled.remove(&workspace_id);
@@ -831,7 +852,8 @@ impl SessionBar {
     /// Notes what changed in the agents since the last refresh: which
     /// finished (they want the user's attention, and a finished terminal
     /// agent an OS notification), and pins of terminal agents that now have a
-    /// conversation. Whether a pin changed.
+    /// conversation. A hidden one that finished or needs the user, while not
+    /// on screen, shows again. Whether a pin or what is hidden changed.
     fn track_agents(&mut self, agents: &[AgentEntry]) -> bool {
         let mut changed = false;
         for agent in agents {
@@ -845,6 +867,18 @@ impl SessionBar {
                 || agent.status == AgentThreadStatus::WaitingForConfirmation
             {
                 self.agents_attention.insert(agent.key);
+            }
+            let started_to_need_user = matches!(
+                agent.status,
+                AgentThreadStatus::WaitingForConfirmation | AgentThreadStatus::Error
+            ) && self
+                .agent(agent.key)
+                .is_some_and(|before| before.status != agent.status);
+            if ((was_running && !is_running) || started_to_need_user)
+                && !self.looked_at.contains(&Looked::Agent(agent.key))
+            {
+                changed |= self.set_agent_hidden(&agent.pin(), false);
+                changed |= self.set_space_hidden(agent.workspace_id, false);
             }
             // The agent panel notifies for its own threads and terminals.
             if was_running && !is_running && matches!(agent.target, AgentTarget::Terminal(_)) {
@@ -862,17 +896,21 @@ impl SessionBar {
                 self.agents_order.push(agent.key);
             }
         }
-        // A pinned agent CLI that now has a conversation keeps its pin by it.
+        // A pinned or hidden agent CLI that now has a conversation stays so by it.
         for agent in agents {
             if let (AgentKey::Terminal(_), Some(conversation), Some(lasting_id)) =
                 (agent.key, &agent.conversation, agent.lasting_id)
-                && let Some(pin) = self
+            {
+                let by_terminal = AgentPin::Terminal(agent.workspace_id, lasting_id);
+                for pin in self
                     .pinned_agents
                     .iter_mut()
-                    .find(|pin| **pin == AgentPin::Terminal(agent.workspace_id, lasting_id))
-            {
-                *pin = AgentPin::Conversation(conversation.to_string());
-                changed = true;
+                    .chain(&mut self.hidden_agents)
+                    .filter(|pin| **pin == by_terminal)
+                {
+                    *pin = AgentPin::Conversation(conversation.to_string());
+                    changed = true;
+                }
             }
         }
         changed
@@ -1020,10 +1058,12 @@ impl SessionBar {
         };
         let order = self.display_order();
         let index = order.iter().position(|id| *id == workspace_id);
+        // A hidden space only when no other is left.
         let neighbor = index.and_then(|index| {
-            order
-                .get(index + 1)
+            let next = order.get(index + 1);
+            next.filter(|next| !self.space_hidden(**next))
                 .or_else(|| index.checked_sub(1).and_then(|index| order.get(index)))
+                .or(next)
                 .copied()
         });
         let is_active = self.active_workspace_id(cx) == Some(workspace_id);
@@ -1070,15 +1110,16 @@ impl SessionBar {
         else {
             return;
         };
-        let group = self.effective_group(&self.sessions[index]);
+        let section = |session: &Session| (session.hidden, self.effective_group(session));
+        let own_section = section(&self.sessions[index]);
         let swap_with = if up {
             self.sessions[..index]
                 .iter()
-                .rposition(|session| self.effective_group(session) == group)
+                .rposition(|session| section(session) == own_section)
         } else {
             self.sessions[index + 1..]
                 .iter()
-                .position(|session| self.effective_group(session) == group)
+                .position(|session| section(session) == own_section)
                 .map(|offset| index + 1 + offset)
         };
         if let Some(other) = swap_with {
@@ -1181,6 +1222,20 @@ impl SessionBar {
         let Some(name) = name else {
             return;
         };
+        // The rename box shows in the row, so a folded one unfolds.
+        let agent = match target {
+            RenameTarget::Thread(thread_id, _) => self.agent(AgentKey::Thread(thread_id)),
+            _ => None,
+        };
+        let hidden_in = agent
+            .filter(|agent| self.is_hidden(agent))
+            .map(|agent| agent.workspace_id);
+        let space = match target {
+            RenameTarget::Session(workspace_id) => Some(workspace_id),
+            _ => agent.map(|agent| agent.workspace_id),
+        };
+        self.unfolded_hidden.extend(hidden_in);
+        self.hidden_spaces_unfolded |= space.is_some_and(|space| self.space_hidden(space));
         self.rename_target = Some(target);
         self.rename_editor.update(cx, |editor, cx| {
             editor.set_text(name, window, cx);
@@ -1694,6 +1749,10 @@ impl SessionBar {
         self.history = None;
         if self.search_open {
             self.toggle_search(window, cx);
+        }
+        // Opened again, it shows, even if it was closed while hidden.
+        if self.set_agent_hidden(&AgentPin::Thread(thread.thread_id), false) {
+            self.serialize(cx);
         }
         cx.notify();
         let store = ThreadMetadataStore::global(cx);
@@ -2881,6 +2940,50 @@ impl SessionBar {
         self.serialize(cx);
     }
 
+    fn is_hidden(&self, agent: &AgentEntry) -> bool {
+        self.hidden_agents.contains(&agent.pin())
+    }
+
+    fn space_hidden(&self, workspace_id: WorkspaceId) -> bool {
+        self.session(workspace_id)
+            .is_some_and(|session| session.hidden)
+    }
+
+    /// Hides or shows an agent session; whether that changed anything.
+    fn set_agent_hidden(&mut self, pin: &AgentPin, hidden: bool) -> bool {
+        let was_hidden = self.hidden_agents.contains(pin);
+        if hidden && !was_hidden {
+            self.hidden_agents.push(pin.clone());
+        } else if !hidden {
+            self.hidden_agents.retain(|other| other != pin);
+        }
+        was_hidden != hidden
+    }
+
+    /// Hides or shows a space; whether that changed anything.
+    fn set_space_hidden(&mut self, workspace_id: WorkspaceId, hidden: bool) -> bool {
+        self.session_mut(workspace_id)
+            .is_some_and(|session| std::mem::replace(&mut session.hidden, hidden) != hidden)
+    }
+
+    fn toggle_agent_hidden(&mut self, key: AgentKey, cx: &mut Context<Self>) {
+        let Some(agent) = self.agent(key) else {
+            return;
+        };
+        let (pin, hide) = (agent.pin(), !self.is_hidden(agent));
+        self.set_agent_hidden(&pin, hide);
+        if hide {
+            // Nothing out of sight keeps marking its space.
+            self.agents_attention.remove(&key);
+        }
+        self.serialize(cx);
+    }
+
+    fn toggle_space_hidden(&mut self, workspace_id: WorkspaceId, cx: &mut Context<Self>) {
+        self.set_space_hidden(workspace_id, !self.space_hidden(workspace_id));
+        self.serialize(cx);
+    }
+
     /// Exits an agent panel thread: stops it and closes it, keeping it in
     /// History. A pinned one asks first, and loses its pin.
     fn exit_agent(&mut self, key: AgentKey, window: &mut Window, cx: &mut Context<Self>) {
@@ -2894,6 +2997,7 @@ impl SessionBar {
         let exit = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
             this.pinned_agents
                 .retain(|pin| *pin != AgentPin::Thread(thread_id));
+            this.set_agent_hidden(&AgentPin::Thread(thread_id), false);
             this.serialize(cx);
             if let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx) {
                 panel.update(cx, |panel, cx| {
@@ -2981,7 +3085,7 @@ impl SessionBar {
         .detach();
     }
 
-    /// The menu of an agent row: pin or unpin it; copy its session ID; rename,
+    /// The menu of an agent row: pin or hide it, or undo that; copy its session ID; rename,
     /// fork, empty or exit a thread; its space's labels.
     fn agent_menu(
         &self,
@@ -2991,6 +3095,7 @@ impl SessionBar {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pinned = self.agent(key).is_some_and(|agent| self.is_pinned(agent));
+        let hidden = self.agent(key).is_some_and(|agent| self.is_hidden(agent));
         let conversation = self.agent(key).and_then(|agent| agent.conversation.clone());
         let workspace_id = self.agent(key).map(|agent| agent.workspace_id);
         let labels = workspace_id.map_or_else(Vec::new, |id| self.label_choices(id));
@@ -3016,13 +3121,22 @@ impl SessionBar {
                         (view, workspace_id, moves)
                     });
                 track_menu(this.clone(), window, cx, move |menu, _, _| {
-                    let pin_this = this.clone();
-                    let mut menu =
-                        menu.entry(if pinned { "Unpin" } else { "Pin" }, None, move |_, cx| {
+                    let (pin_this, hide_this) = (this.clone(), this.clone());
+                    let mut menu = menu
+                        .entry(if pinned { "Unpin" } else { "Pin" }, None, move |_, cx| {
                             pin_this
                                 .update(cx, |this, cx| this.toggle_agent_pin(key, cx))
                                 .ok();
-                        });
+                        })
+                        .entry(
+                            if hidden { "Unhide" } else { "Hide" },
+                            None,
+                            move |_, cx| {
+                                hide_this
+                                    .update(cx, |this, cx| this.toggle_agent_hidden(key, cx))
+                                    .ok();
+                            },
+                        );
                     let has_conversation = conversation.is_some();
                     if let Some(conversation) = conversation {
                         menu = menu.entry("Copy Session ID", None, move |_, cx| {
@@ -4273,10 +4387,11 @@ impl SessionBar {
 
     /// One compact row per agent of this session, shown under the session.
     /// A space's agent sessions, files and terminals, in their order, with a
-    /// gap where two meet.
+    /// gap where two meet; then a line that unfolds the hidden agent sessions,
+    /// with their terminals. A search finds those in their places.
     fn render_session_rows(&self, session: &Session, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let workspace_id = session.workspace_id;
-        let rows = self
+        let (hidden, rows): (Vec<_>, Vec<_>) = self
             .space_rows(session)
             .into_iter()
             .filter(|row| match *row {
@@ -4284,21 +4399,97 @@ impl SessionBar {
                 SpaceRow::File(index) => self.shows_file(workspace_id, &session.files[index]),
                 SpaceRow::Terminal(index) => self.shows_terminal(&self.terminals[index]),
             })
-            .collect::<Vec<_>>();
+            .partition(|row| !self.searching() && self.row_hidden(*row));
+        let render_row = |row: SpaceRow, cx: &mut Context<Self>| match row {
+            SpaceRow::Agent(index) => self.render_session_agent(index, &self.agents[index], cx),
+            SpaceRow::File(index) => {
+                self.render_session_file(workspace_id, index, &session.files[index], cx)
+            }
+            SpaceRow::Terminal(index) => self.render_session_terminal(index, cx),
+        };
         let pin_at = |position: usize| rows.get(position).map(|row| self.row_pin(session, *row));
         let mut elements = vec![self.render_row_gap(workspace_id, 0, pin_at(0), cx)];
         for (position, row) in rows.iter().enumerate() {
-            elements.push(match *row {
-                SpaceRow::Agent(index) => self.render_session_agent(index, &self.agents[index], cx),
-                SpaceRow::File(index) => {
-                    self.render_session_file(workspace_id, index, &session.files[index], cx)
-                }
-                SpaceRow::Terminal(index) => self.render_session_terminal(index, cx),
-            });
+            elements.push(render_row(*row, cx));
             let next = position + 1;
             elements.push(self.render_row_gap(workspace_id, next, pin_at(next), cx));
         }
+        let hidden_agents = hidden
+            .iter()
+            .filter_map(|row| match *row {
+                SpaceRow::Agent(index) => Some(&self.agents[index]),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if !hidden_agents.is_empty() {
+            let unfolded = self.unfolded_hidden.contains(&workspace_id);
+            let holds_selected = hidden_agents
+                .iter()
+                .any(|agent| self.is_agent_selected(agent, cx));
+            elements.push(
+                Self::hidden_line(
+                    SharedString::from(format!("hidden-agents-{}", i64::from(workspace_id))),
+                    format!("{} hidden", hidden_agents.len()),
+                    unfolded,
+                    holds_selected,
+                    cx,
+                )
+                .pl_6()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.unfolded_hidden.remove(&workspace_id) {
+                        this.unfolded_hidden.insert(workspace_id);
+                    }
+                    cx.notify();
+                }))
+                .into_any_element(),
+            );
+            if unfolded {
+                elements.extend(hidden.iter().map(|row| render_row(*row, cx)));
+            }
+        }
         elements
+    }
+
+    /// A hidden agent session, or a terminal under one.
+    fn row_hidden(&self, row: SpaceRow) -> bool {
+        match row {
+            SpaceRow::Agent(index) => self.is_hidden(&self.agents[index]),
+            SpaceRow::Terminal(index) => self.terminals[index]
+                .under
+                .and_then(|owner| self.agent(AgentKey::Thread(owner)))
+                .is_some_and(|owner| self.is_hidden(owner)),
+            SpaceRow::File(_) => false,
+        }
+    }
+
+    /// A line that folds and unfolds what is hidden, outlined while folded
+    /// over what is selected.
+    fn hidden_line(
+        id: SharedString,
+        text: String,
+        unfolded: bool,
+        holds_selected: bool,
+        cx: &App,
+    ) -> Stateful<Div> {
+        let row = h_flex()
+            .id(id)
+            .gap_1p5()
+            .pr_2()
+            .py_0p5()
+            .rounded_sm()
+            .cursor_pointer()
+            .hover(|style| style.bg(cx.theme().colors().element_hover))
+            .child(
+                Icon::new(if unfolded {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .size(IconSize::XSmall)
+                .color(Color::Muted),
+            )
+            .child(Label::new(text).size(LabelSize::Small).color(Color::Muted));
+        Self::selection_style(row, holds_selected && !unfolded, cx)
     }
 
     /// Where two rows of a space meet, over the bottom of the upper one:
@@ -4625,11 +4816,19 @@ impl SessionBar {
             .into_any_element()
     }
 
+    /// Whether the list of all agent sessions has it: not while it, or its
+    /// space, is hidden, unless searching.
+    fn listed_in_agents(&self, agent: &AgentEntry) -> bool {
+        self.shows_agent(agent)
+            && (self.searching()
+                || !self.is_hidden(agent) && !self.space_hidden(agent.workspace_id))
+    }
+
     fn render_agents(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let agents = self
             .sorted_agents()
             .into_iter()
-            .filter(|(_, agent)| self.shows_agent(agent))
+            .filter(|(_, agent)| self.listed_in_agents(agent))
             .collect::<Vec<_>>();
 
         v_flex()
@@ -5205,6 +5404,7 @@ impl SessionBar {
         }
 
         let groups = self.label_choices(workspace_id);
+        let hidden = session.hidden;
         let dragged = DraggedSession {
             workspace_id,
             name: session.name.clone().into(),
@@ -5272,13 +5472,19 @@ impl SessionBar {
                             entry(&this, |this, id, _, cx| this.move_session(id, false, cx)),
                         );
                     menu = with_space_labels(menu, "Labels", &this, workspace_id, &groups);
-                    menu.separator().entry(
-                        "Close Space",
-                        None,
-                        entry(&this, |this, id, window, cx| {
-                            this.close_session(id, window, cx)
-                        }),
-                    )
+                    menu.separator()
+                        .entry(
+                            if hidden { "Unhide Space" } else { "Hide Space" },
+                            None,
+                            entry(&this, |this, id, _, cx| this.toggle_space_hidden(id, cx)),
+                        )
+                        .entry(
+                            "Close Space",
+                            None,
+                            entry(&this, |this, id, window, cx| {
+                                this.close_session(id, window, cx)
+                            }),
+                        )
                 })
             });
 
@@ -6347,13 +6553,13 @@ impl WorkspaceSidebar for SessionBar {
     }
 
     fn cycle_project(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let order = self.display_order();
+        let active = self.active_workspace_id(cx);
+        let mut order = self.display_order();
+        order.retain(|id| Some(*id) == active || !self.space_hidden(*id));
         if order.is_empty() {
             return;
         }
-        let current = self
-            .active_workspace_id(cx)
-            .and_then(|active| order.iter().position(|id| *id == active));
+        let current = active.and_then(|active| order.iter().position(|id| *id == active));
         let next = match current {
             Some(index) if forward => (index + 1) % order.len(),
             Some(index) => (index + order.len() - 1) % order.len(),
@@ -6442,6 +6648,12 @@ impl WorkspaceSidebar for SessionBar {
                 .filter(|pin| !matches!(pin, AgentPin::Terminal(..)))
                 .cloned()
                 .collect(),
+            hidden_agents: self
+                .hidden_agents
+                .iter()
+                .filter(|pin| !matches!(pin, AgentPin::Terminal(..)))
+                .cloned()
+                .collect(),
             view: self.view.clone(),
             search: self.search.clone(),
             label_view: self.label_view,
@@ -6483,6 +6695,7 @@ impl WorkspaceSidebar for SessionBar {
             }
         }
         self.pinned_agents = serialized.pinned_agents;
+        self.hidden_agents = serialized.hidden_agents;
         self.view = serialized.view;
         self.search = serialized.search;
         self.label_view = serialized.label_view;
@@ -6527,6 +6740,8 @@ impl Render for SessionBar {
         let mut rows: Vec<AnyElement> = Vec::new();
         let filtering = self.searching();
         let by_label = self.label_view == LabelView::ByLabel;
+        // A search finds hidden spaces in their places.
+        let put_away = |session: &Session| session.hidden && !filtering;
         // A space, its agent sessions and terminals form one shaded card; the
         // active one is shaded more and has an accent bar down its left side.
         let accent = cx.theme().colors().text_accent;
@@ -6555,7 +6770,7 @@ impl Render for SessionBar {
                 .sessions
                 .iter()
                 .filter(|session| self.effective_group(session).is_none())
-                .filter(|session| self.shows_session(session.workspace_id))
+                .filter(|session| !put_away(session) && self.shows_session(session.workspace_id))
                 .cloned()
                 .collect::<Vec<_>>();
             for session in &ungrouped {
@@ -6571,7 +6786,9 @@ impl Render for SessionBar {
                     .sessions
                     .iter()
                     .filter(|session| session.labels.contains(&group.id))
-                    .filter(|session| self.shows_session(session.workspace_id))
+                    .filter(|session| {
+                        !put_away(session) && self.shows_session(session.workspace_id)
+                    })
                     .cloned()
                     .collect::<Vec<_>>();
                 if filtering && sessions.is_empty() {
@@ -6605,11 +6822,48 @@ impl Render for SessionBar {
                 let Some(session) = self.session(workspace_id).cloned() else {
                     continue;
                 };
-                if !self.listed_in_all_spaces(&session) {
+                if put_away(&session) || !self.listed_in_all_spaces(&session) {
                     continue;
                 }
                 let number = number_of(workspace_id);
                 rows.push(session_block(self, &session, number, None, cx).into_any_element());
+            }
+        }
+        let hidden_spaces = order
+            .iter()
+            .filter_map(|workspace_id| self.session(*workspace_id))
+            .filter(|session| put_away(session) && (by_label || self.listed_in_all_spaces(session)))
+            .cloned()
+            .collect::<Vec<_>>();
+        if !hidden_spaces.is_empty() {
+            let unfolded = self.hidden_spaces_unfolded;
+            rows.push(
+                Self::hidden_line(
+                    "hidden-spaces".into(),
+                    match hidden_spaces.len() {
+                        1 => "1 hidden space".to_string(),
+                        n => format!("{n} hidden spaces"),
+                    },
+                    unfolded,
+                    hidden_spaces
+                        .iter()
+                        .any(|session| active_id == Some(session.workspace_id)),
+                    cx,
+                )
+                .mx_1()
+                .pl_2()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.hidden_spaces_unfolded = !this.hidden_spaces_unfolded;
+                    cx.notify();
+                }))
+                .into_any_element(),
+            );
+            if unfolded {
+                for session in &hidden_spaces {
+                    let number = number_of(session.workspace_id);
+                    let section = by_label.then(|| self.effective_group(session));
+                    rows.push(session_block(self, session, number, section, cx).into_any_element());
+                }
             }
         }
 
@@ -6698,7 +6952,7 @@ impl Render for SessionBar {
                     ),
             })
             .when(
-                self.agents.iter().any(|agent| self.shows_agent(agent)),
+                self.agents.iter().any(|agent| self.listed_in_agents(agent)),
                 |this| this.child(self.render_agents(cx)),
             )
             .child(self.render_bottom_bar(cx))

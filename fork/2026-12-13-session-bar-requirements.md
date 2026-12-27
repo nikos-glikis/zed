@@ -398,3 +398,9 @@ Fix: `Session::new` no longer writes the id; `WorkspaceDb` writes it in the same
 - **When it was read** is not reported by any of the three, so it is inferred (`show_read_steered_messages`): the agent writes, thinks or starts a tool call after one finished (with none still running), or writes a message with another ID.
 - **On interrupt it is always sent again:** Claude forgets a message it had not read, Codex and OpenCode keep it and may see it twice. All waiting ones go together.
 - Tested live on the test copy with Claude, Codex and OpenCode: a message during the first of two commands was read before the second, which still ran; a second Enter stopped the command and the message was answered; `ctrl-alt-enter` waited for the end (Claude only).
+
+**Hidden agent sessions and spaces** (added 2026-12-27). Asked for as "do not disappear for ever, but temporarily hide, easily accessible without filling the lines". `hidden_agents` (saved like `pinned_agents`) and `Session::hidden`; which lines are unfolded is not saved.
+- `track_agents` shows one again when it stops running, or starts to wait or fail, unless it was on screen (`looked_at`). Only the change counts, so one hidden while it waits stays hidden.
+- Exiting a hidden agent session, or opening it from History, shows it again.
+- `display_order` puts hidden spaces last, so the numbers of the others close the gap; next/previous space skips them.
+- Not done, on purpose: hiding for a set time, hiding old ones by itself, hiding plain terminals and files.
