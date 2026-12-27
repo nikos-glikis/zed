@@ -206,6 +206,9 @@ struct Session {
     /// Put away under the bar's "hidden spaces" line, still running.
     #[serde(default)]
     hidden: bool,
+    /// Shows only its own line, not what is in it.
+    #[serde(default)]
+    minimized: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -820,6 +823,7 @@ impl SessionBar {
                         group: None,
                         files: Vec::new(),
                         hidden: false,
+                        minimized: false,
                     });
                     changed = true;
                 }
@@ -1222,7 +1226,7 @@ impl SessionBar {
         let Some(name) = name else {
             return;
         };
-        // The rename box shows in the row, so a folded one unfolds.
+        // The rename box shows in the row, so what folds it away unfolds.
         let agent = match target {
             RenameTarget::Thread(thread_id, _) => self.agent(AgentKey::Thread(thread_id)),
             _ => None,
@@ -1230,10 +1234,23 @@ impl SessionBar {
         let hidden_in = agent
             .filter(|agent| self.is_hidden(agent))
             .map(|agent| agent.workspace_id);
-        let space = match target {
-            RenameTarget::Session(workspace_id) => Some(workspace_id),
+        let row_in = match target {
+            RenameTarget::Terminal(entity) => self
+                .terminals
+                .iter()
+                .find(|terminal| terminal.view.entity_id() == entity)
+                .map(|terminal| terminal.workspace_id),
             _ => agent.map(|agent| agent.workspace_id),
         };
+        let space = match target {
+            RenameTarget::Session(workspace_id) => Some(workspace_id),
+            _ => row_in,
+        };
+        if let Some(space) = row_in
+            && self.minimized(space)
+        {
+            self.toggle_minimized(space, cx);
+        }
         self.unfolded_hidden.extend(hidden_in);
         self.hidden_spaces_unfolded |= space.is_some_and(|space| self.space_hidden(space));
         self.rename_target = Some(target);
@@ -2984,6 +3001,23 @@ impl SessionBar {
         self.serialize(cx);
     }
 
+    /// Whether a space shows only its own line. A search, and the Pinned chip,
+    /// show what they find in it.
+    fn minimized(&self, workspace_id: WorkspaceId) -> bool {
+        !self.searching()
+            && !self.pinned_only
+            && self
+                .session(workspace_id)
+                .is_some_and(|session| session.minimized)
+    }
+
+    fn toggle_minimized(&mut self, workspace_id: WorkspaceId, cx: &mut Context<Self>) {
+        if let Some(session) = self.session_mut(workspace_id) {
+            session.minimized = !session.minimized;
+            self.serialize(cx);
+        }
+    }
+
     /// Exits an agent panel thread: stops it and closes it, keeping it in
     /// History. A pinned one asks first, and loses its pin.
     fn exit_agent(&mut self, key: AgentKey, window: &mut Window, cx: &mut Context<Self>) {
@@ -4391,6 +4425,9 @@ impl SessionBar {
     /// with their terminals. A search finds those in their places.
     fn render_session_rows(&self, session: &Session, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let workspace_id = session.workspace_id;
+        if self.minimized(workspace_id) {
+            return Vec::new();
+        }
         let (hidden, rows): (Vec<_>, Vec<_>) = self
             .space_rows(session)
             .into_iter()
@@ -5329,12 +5366,19 @@ impl SessionBar {
         };
         let is_renaming = self.rename_target == Some(RenameTarget::Session(workspace_id));
         let hovered = self.hovered == Some(workspace_id);
+        let minimized = self.minimized(workspace_id);
+        let agent_count = self
+            .agents
+            .iter()
+            .filter(|agent| agent.workspace_id == workspace_id)
+            .count();
         let this = cx.weak_entity();
 
         let mut item = ThreadItem::new(("session", number), session.name.clone())
             .status(status)
             .notified(notified)
-            .hovered(hovered)
+            // Minimized, it keeps its arrow in sight.
+            .hovered(hovered || minimized)
             .base_bg(card_color(active_id == Some(workspace_id), cx))
             .rounded(true)
             .on_hover(cx.listener(move |this, is_hovered: &bool, _window, cx| {
@@ -5349,15 +5393,51 @@ impl SessionBar {
                 this.activate_session_id(workspace_id, window, cx);
             }))
             .action_slot(
-                IconButton::new(("close-session", number), IconName::Close)
-                    .icon_size(IconSize::Small)
-                    .tooltip(Tooltip::text(
-                        "Close Space: stop its agent sessions and terminals",
-                    ))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.close_session(workspace_id, window, cx);
-                    })),
+                h_flex()
+                    .when(hovered, |slot| {
+                        slot.child(
+                            IconButton::new(("close-session", number), IconName::Close)
+                                .icon_size(IconSize::Small)
+                                .tooltip(Tooltip::text(
+                                    "Close Space: stop its agent sessions and terminals",
+                                ))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.close_session(workspace_id, window, cx);
+                                })),
+                        )
+                    })
+                    // Last, so it stays in place under the mouse when the ×
+                    // appears.
+                    .child(
+                        ButtonLike::new(("minimize-session", number))
+                            .size(ButtonSize::Compact)
+                            .when(minimized && agent_count > 0, |button| {
+                                button.child(
+                                    Label::new(agent_count.to_string())
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted),
+                                )
+                            })
+                            .child(
+                                Icon::new(if minimized {
+                                    IconName::ChevronRight
+                                } else {
+                                    IconName::ChevronDown
+                                })
+                                .size(IconSize::Small)
+                                .color(Color::Muted),
+                            )
+                            .tooltip(Tooltip::text(if minimized {
+                                "Expand Space"
+                            } else {
+                                "Minimize Space"
+                            }))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_minimized(workspace_id, cx);
+                            })),
+                    ),
             );
         item = if number < 9 {
             item.icon_char((number + 1).to_string())
@@ -5404,7 +5484,7 @@ impl SessionBar {
         }
 
         let groups = self.label_choices(workspace_id);
-        let hidden = session.hidden;
+        let (hidden, is_minimized) = (session.hidden, session.minimized);
         let dragged = DraggedSession {
             workspace_id,
             name: session.name.clone().into(),
@@ -5473,6 +5553,15 @@ impl SessionBar {
                         );
                     menu = with_space_labels(menu, "Labels", &this, workspace_id, &groups);
                     menu.separator()
+                        .entry(
+                            if is_minimized {
+                                "Expand Space"
+                            } else {
+                                "Minimize Space"
+                            },
+                            None,
+                            entry(&this, |this, id, _, cx| this.toggle_minimized(id, cx)),
+                        )
                         .entry(
                             if hidden { "Unhide Space" } else { "Hide Space" },
                             None,

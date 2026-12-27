@@ -404,3 +404,5 @@ Fix: `Session::new` no longer writes the id; `WorkspaceDb` writes it in the same
 - Exiting a hidden agent session, or opening it from History, shows it again.
 - `display_order` puts hidden spaces last, so the numbers of the others close the gap; next/previous space skips them.
 - Not done, on purpose: hiding for a set time, hiding old ones by itself, hiding plain terminals and files.
+
+**Minimized spaces** (added 2026-12-27). `Session::minimized`, saved. The arrow is last on the line, after the ×, so that the × appearing under the mouse can't take a click meant for the arrow. An agent needing the user doesn't expand the space: its line already shows it.

@@ -78,6 +78,7 @@ fn space(value: i64, name: &str, labels: &[u64]) -> Session {
         group: None,
         files: Vec::new(),
         hidden: false,
+        minimized: false,
     }
 }
 
@@ -709,6 +710,51 @@ async fn test_hidden_agent_sessions_and_spaces(cx: &mut TestAppContext) {
     restored.read_with(cx, |bar, _| {
         assert!(bar.space_hidden(id(2)) && !bar.space_hidden(id(1)));
         assert!(bar.hidden_agents == vec![AgentPin::Thread(quiet), AgentPin::Thread(worker)]);
+    });
+}
+
+/// A minimized space shows only its line, in its place, across a restart. A
+/// search, the Pinned chip and renaming something in it show what is in it.
+#[gpui::test]
+async fn test_minimized_spaces(cx: &mut TestAppContext) {
+    let (multi_workspace, bar, _, cx) = setup(cx).await;
+    let thread_id = ThreadId::new();
+    let saved = bar.update_in(cx, |bar, window, cx| {
+        bar.sessions = vec![space(1, "a", &[]), space(2, "b", &[])];
+        bar.agents = vec![agent(1, thread_id, "worker", "claude-work")];
+        bar.toggle_minimized(id(1), cx);
+        let session = bar.session(id(1)).unwrap().clone();
+        assert!(bar.render_session_rows(&session, cx).is_empty());
+        assert_eq!(bar.display_order(), vec![id(1), id(2)]);
+        let saved = bar.serialized_state(cx).expect("saves");
+
+        bar.filter = "worker".into();
+        assert!(!bar.render_session_rows(&session, cx).is_empty());
+        bar.filter.clear();
+        bar.pinned_only = true;
+        assert!(!bar.minimized(id(1)));
+        bar.pinned_only = false;
+        assert!(bar.minimized(id(1)));
+
+        bar.start_rename(RenameTarget::Session(id(1)), window, cx);
+        assert!(bar.minimized(id(1)), "its own line shows");
+        bar.start_rename(
+            RenameTarget::Thread(thread_id, "session-agent-menu"),
+            window,
+            cx,
+        );
+        assert!(!bar.minimized(id(1)));
+        saved
+    });
+
+    let restored =
+        cx.update(|window, cx| cx.new(|cx| SessionBar::new(multi_workspace.clone(), window, cx)));
+    restored.update_in(cx, |bar, window, cx| {
+        bar.restore_serialized_state(&saved, window, cx)
+    });
+    cx.run_until_parked();
+    restored.read_with(cx, |bar, _| {
+        assert!(bar.minimized(id(1)) && !bar.minimized(id(2)));
     });
 }
 
