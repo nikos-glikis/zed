@@ -684,9 +684,9 @@ async fn test_hidden_agent_sessions_and_spaces(cx: &mut TestAppContext) {
         bar.looked_at
             .insert(Looked::Agent(AgentKey::Thread(worker)));
         agents[1].status = AgentThreadStatus::Completed;
-        assert!(!bar.track_agents(&agents));
+        bar.track_agents(&agents);
         bar.agents = agents.clone();
-        assert!(bar.space_hidden(id(2)));
+        assert!(bar.space_hidden(id(2)) && bar.is_hidden(&agents[1]));
         bar.looked_at.clear();
         agents[1].status = AgentThreadStatus::WaitingForConfirmation;
         assert!(bar.track_agents(&agents), "what is hidden changed: save");
@@ -837,6 +837,53 @@ async fn test_agents_list_by_use(cx: &mut TestAppContext) {
         bar.restore_serialized_state(&saved, window, cx);
         assert!(bar.recent_agents == vec![AgentPin::Thread(ids[2]), AgentPin::Thread(ids[1])]);
     });
+}
+
+/// An agent's last active time is when it last worked, not when it was
+/// opened, and is saved.
+#[gpui::test]
+async fn test_last_active(cx: &mut TestAppContext) {
+    let (_, bar, _, cx) = setup(cx).await;
+    let thread_id = ThreadId::new();
+    bar.update(cx, |bar, cx| {
+        let mut agents = vec![agent(1, thread_id, "one", "claude-work")];
+        bar.track_agents(&agents);
+        bar.agents = agents.clone();
+        bar.note_used(AgentKey::Thread(thread_id), cx);
+        assert!(bar.last_active.is_empty(), "only opened");
+
+        for status in [AgentThreadStatus::Running, AgentThreadStatus::Completed] {
+            agents[0].status = status;
+            let before = Utc::now();
+            assert!(bar.track_agents(&agents), "save");
+            assert!(!bar.track_agents(&agents), "nothing new");
+            let [(pin, at)] = bar.last_active.as_slice() else {
+                panic!("one entry");
+            };
+            assert!(*pin == AgentPin::Thread(thread_id) && *at >= before);
+        }
+        let saved = bar.serialized_state(cx).expect("saves");
+        let saved = serde_json::from_str::<SerializedSessionBar>(&saved).unwrap();
+        assert!(saved.last_active == bar.last_active);
+    });
+}
+
+#[test]
+fn test_time_ago() {
+    let at = |day, hour, minute| {
+        Utc.with_ymd_and_hms(2026, 12, day, hour, minute, 0)
+            .unwrap()
+    };
+    let now = at(28, 12, 45);
+    for (then, expected) in [
+        (at(28, 12, 45), "just now (today 12:45)"),
+        (at(28, 12, 44), "1 minute ago (today 12:44)"),
+        (at(28, 10, 42), "2 hours ago (today 10:42)"),
+        (at(27, 23, 5), "13 hours ago (yesterday 23:05)"),
+        (at(26, 9, 0), "2 days ago (26 Dec 2026 09:00)"),
+    ] {
+        assert_eq!(time_ago(then, now), expected);
+    }
 }
 
 fn picks(bar: &SessionBar, cx: &App) -> Vec<String> {

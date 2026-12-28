@@ -8,6 +8,7 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::Context as _;
+use chrono::{DateTime, Local, TimeZone, Utc};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
@@ -329,6 +330,8 @@ struct SerializedSessionBar {
     agent_order: Vec<AgentPin>,
     #[serde(default)]
     recent_agents: Vec<AgentPin>,
+    #[serde(default)]
+    last_active: Vec<(AgentPin, DateTime<Utc>)>,
 }
 
 /// What the bar always leaves out, until changed.
@@ -499,6 +502,9 @@ pub struct SessionBar {
     /// Agent sessions the user was last in, latest first: the order of the
     /// agents list.
     recent_agents: Vec<AgentPin>,
+    /// When each agent last worked, the latest last. Zed's own `updated_at` of
+    /// a thread also changes when it is only opened.
+    last_active: Vec<(AgentPin, DateTime<Utc>)>,
     /// Agents that were running at the last refresh.
     agents_running: HashSet<AgentKey>,
     /// Agents that finished or need input while not being looked at.
@@ -628,6 +634,7 @@ impl SessionBar {
             agents_order: Vec::new(),
             agent_order: Vec::new(),
             recent_agents: Vec::new(),
+            last_active: Vec::new(),
             agents_running: HashSet::default(),
             agents_attention: HashSet::default(),
             looked_at: HashSet::default(),
@@ -865,8 +872,8 @@ impl SessionBar {
     /// Notes what changed in the agents since the last refresh: which
     /// finished (they want the user's attention, and a finished terminal
     /// agent an OS notification), and pins of terminal agents that now have a
-    /// conversation. A hidden one that finished or needs the user, while not
-    /// on screen, shows again. Whether a pin or what is hidden changed.
+    /// conversation. Notes when they worked. A hidden one that finished or needs the user, while not
+    /// on screen, shows again. Whether anything saved changed.
     fn track_agents(&mut self, agents: &[AgentEntry]) -> bool {
         let mut changed = false;
         for agent in agents {
@@ -876,6 +883,16 @@ impl SessionBar {
             } else {
                 self.agents_running.remove(&agent.key)
             };
+            // Its start and its end, not every second in between.
+            if was_running != is_running {
+                let pin = agent.pin();
+                self.last_active.retain(|(other, _)| *other != pin);
+                self.last_active.push((pin, Utc::now()));
+                // Closed ones stay a while, as they may be opened again.
+                let excess = self.last_active.len().saturating_sub(500);
+                self.last_active.drain(..excess);
+                changed = true;
+            }
             if (was_running && !is_running)
                 || agent.status == AgentThreadStatus::WaitingForConfirmation
             {
@@ -920,6 +937,7 @@ impl SessionBar {
                     .iter_mut()
                     .chain(&mut self.hidden_agents)
                     .chain(&mut self.recent_agents)
+                    .chain(self.last_active.iter_mut().map(|(pin, _)| pin))
                     .filter(|pin| **pin == by_terminal)
                 {
                     *pin = AgentPin::Conversation(conversation.to_string());
@@ -3346,6 +3364,34 @@ impl SessionBar {
         }
     }
 
+    /// An agent row's tooltip: its profile and login, where it works, and when
+    /// it last did.
+    fn agent_tooltip(
+        &self,
+        agent: &AgentEntry,
+        title: SharedString,
+    ) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + use<> {
+        let profile = agent.agent.clone();
+        let (dirs, dir) = (agent.agent_dirs.clone(), agent.dir.clone());
+        let working = agent.status == AgentThreadStatus::Running;
+        let pin = agent.pin();
+        let last_active = self
+            .last_active
+            .iter()
+            .find(|(other, _)| *other == pin)
+            .map(|(_, at)| *at);
+        move |_, cx| {
+            let mut meta = with_dir(profile_meta(&profile, &dirs, cx), &dir);
+            if working {
+                meta = format!("{meta}\nWorking now").into();
+            } else if let Some(at) = last_active {
+                let ago = time_ago(at.with_timezone(&Local), Local::now());
+                meta = format!("{meta}\nLast active {ago}").into();
+            }
+            Tooltip::with_meta(title.clone(), None, meta, cx)
+        }
+    }
+
     fn pin_icon(&self, agent: &AgentEntry) -> Option<Icon> {
         self.is_pinned(agent).then(|| {
             Icon::new(IconName::Pin)
@@ -4735,12 +4781,7 @@ impl SessionBar {
             .map(|row| Self::selection_style(row, self.is_agent_selected(agent, cx), cx))
             .hover(|style| style.bg(cx.theme().colors().element_hover))
             .when(!self.menu_open, |row| {
-                let (title, profile) = (agent.title.clone(), agent.agent.clone());
-                let (dirs, dir) = (agent.agent_dirs.clone(), agent.dir.clone());
-                row.tooltip(move |_, cx| {
-                    let meta = with_dir(profile_meta(&profile, &dirs, cx), &dir);
-                    Tooltip::with_meta(title.clone(), None, meta, cx)
-                })
+                row.tooltip(self.agent_tooltip(agent, agent.title.clone()))
             })
             .child(self.agent_icon(agent, cx))
             .children(self.pin_icon(agent))
@@ -5089,13 +5130,8 @@ impl SessionBar {
             .map(|row| Self::selection_style(row, self.is_agent_selected(agent, cx), cx))
             .hover(|style| style.bg(cx.theme().colors().element_hover))
             .when(!self.menu_open, |row| {
-                let title = SharedString::from(format!("{session_name} · {}", agent.title));
-                let profile = agent.agent.clone();
-                let (dirs, dir) = (agent.agent_dirs.clone(), agent.dir.clone());
-                row.tooltip(move |_, cx| {
-                    let meta = with_dir(profile_meta(&profile, &dirs, cx), &dir);
-                    Tooltip::with_meta(title.clone(), None, meta, cx)
-                })
+                let title = format!("{session_name} · {}", agent.title).into();
+                row.tooltip(self.agent_tooltip(agent, title))
             })
             .child(self.agent_icon(agent, cx))
             .children(self.pin_icon(agent))
@@ -6441,6 +6477,33 @@ fn with_dir(meta: SharedString, dir: &str) -> SharedString {
     }
 }
 
+/// How long ago, and when: "2 hours ago (today 10:42)".
+fn time_ago<Tz: TimeZone>(at: DateTime<Tz>, now: DateTime<Tz>) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let elapsed = now.clone() - at.clone();
+    let count = |n: i64, unit: &str| match n {
+        1 => format!("1 {unit} ago"),
+        n => format!("{n} {unit}s ago"),
+    };
+    let ago = if elapsed.num_minutes() < 1 {
+        "just now".to_string()
+    } else if elapsed.num_hours() < 1 {
+        count(elapsed.num_minutes(), "minute")
+    } else if elapsed.num_days() < 1 {
+        count(elapsed.num_hours(), "hour")
+    } else {
+        count(elapsed.num_days(), "day")
+    };
+    let day = match (now.date_naive() - at.date_naive()).num_days() {
+        0 => "today".to_string(),
+        1 => "yesterday".to_string(),
+        _ => at.format("%-d %b %Y").to_string(),
+    };
+    format!("{ago} ({day} {})", at.format("%H:%M"))
+}
+
 fn profile_meta(profile: &SharedString, dirs: &[(String, String)], cx: &App) -> SharedString {
     match agent_ui::agent_connection_store::agent_account(profile, dirs, cx) {
         Some(account) => {
@@ -6930,6 +6993,7 @@ impl WorkspaceSidebar for SessionBar {
             new_agent: self.new_agent.clone(),
             agent_order: self.agent_order.clone(),
             recent_agents: self.recent_agents.clone(),
+            last_active: self.last_active.clone(),
         })
         .log_err()
     }
@@ -6973,6 +7037,7 @@ impl WorkspaceSidebar for SessionBar {
         self.new_agent = serialized.new_agent;
         self.agent_order = serialized.agent_order;
         self.recent_agents = serialized.recent_agents;
+        self.last_active = serialized.last_active;
         // Called while the MultiWorkspace is being updated, which `refresh` reads.
         cx.defer_in(window, |this, window, cx| {
             this.refresh(cx);

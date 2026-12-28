@@ -87,6 +87,7 @@ Use a copy of your data for the first run of a new build: `zed --user-data-dir <
 - [ ] Space tooltip: folders with git branches, what runs in it.
 - [ ] Hide an agent session and a space (right-click): "N hidden" and "N hidden spaces" lines, unfolding, Unhide; search finds them; still hidden after a restart; a hidden agent session that finishes while another is on screen comes back (2026-12-27).
 - [ ] The agents list: the one you open goes first, one that finishes on its own doesn't; its "N hidden" line; same order after a restart (2026-12-28).
+- [ ] Hover an agent session: "Working now" while it works, then "Last active …"; opening another one doesn't give it a time; still there after a restart (2026-12-28).
 - [ ] Minimize and expand a space with its arrow and from its menu; the count; a working and a finished agent show on its line; still minimized after a restart (2026-12-27).
 - [ ] Click another space (goes there), click it again (minimizes), and again (expands) (2026-12-27).
 - [ ] Delete… with Claude, Codex and OpenCode: Enter cancels; Delete Forever removes the conversation from disk; deleting a fork leaves the original, and the other way round (2026-12-27).
