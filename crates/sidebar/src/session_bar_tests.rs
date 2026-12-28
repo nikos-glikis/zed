@@ -845,7 +845,7 @@ async fn test_agents_list_by_use(cx: &mut TestAppContext) {
 async fn test_last_active(cx: &mut TestAppContext) {
     let (_, bar, _, cx) = setup(cx).await;
     let thread_id = ThreadId::new();
-    bar.update(cx, |bar, cx| {
+    let saved = bar.update(cx, |bar, cx| {
         let mut agents = vec![agent(1, thread_id, "one", "claude-work")];
         bar.track_agents(&agents);
         bar.agents = agents.clone();
@@ -863,8 +863,23 @@ async fn test_last_active(cx: &mut TestAppContext) {
             assert!(*pin == AgentPin::Thread(thread_id) && *at >= before);
         }
         let saved = bar.serialized_state(cx).expect("saves");
-        let saved = serde_json::from_str::<SerializedSessionBar>(&saved).unwrap();
-        assert!(saved.last_active == bar.last_active);
+        let restored = serde_json::from_str::<SerializedSessionBar>(&saved).unwrap();
+        assert!(restored.last_active == bar.last_active);
+
+        // The agent's own record counts only when it is later.
+        let pin = AgentPin::Thread(thread_id);
+        let (_, at) = bar.last_active[0].clone();
+        assert!(!bar.note_active(pin.clone(), at - chrono::Duration::hours(1)));
+        assert!(bar.note_active(pin.clone(), at + chrono::Duration::hours(1)));
+        let latest = [(pin, at + chrono::Duration::hours(1))];
+        assert!(bar.last_active == latest);
+        saved
+    });
+    // A record read before the saved state is loaded stays, as it is later.
+    bar.update_in(cx, |bar, window, cx| {
+        let read = bar.last_active.clone();
+        bar.restore_serialized_state(&saved, window, cx);
+        assert!(bar.last_active == read);
     });
 }
 

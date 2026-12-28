@@ -8,6 +8,7 @@ use acp_thread::{AgentConnection, LoadError};
 use agent_servers::{AcpConnection, AcpDebugMessage, AcpV2Connection};
 use agent_servers::{AgentServer, AgentServerDelegate};
 use anyhow::Result;
+use chrono::{DateTime, Utc};
 use collections::{HashMap, HashSet};
 use futures::{FutureExt, future::Shared};
 use gpui::{App, AppContext, Context, Entity, EventEmitter, SharedString, Subscription, Task};
@@ -709,16 +710,7 @@ pub fn agent_account(agent: &str, running: &[(String, String)], cx: &App) -> Opt
             .map(|first| first.to_uppercase().chain(chars).collect())
             .unwrap_or_default()
     };
-    // Which CLI it is: from the running agent's folders, else the agent server's
-    // command, environment or name.
-    let logo = if running.iter().any(|(name, _)| name == "CLAUDE_CONFIG_DIR") {
-        Some(IconName::AiClaude)
-    } else if running.iter().any(|(name, _)| name == "CODEX_HOME") {
-        Some(IconName::AiOpenAi)
-    } else {
-        agent_servers::agent_logo(&AgentId::new(agent.to_string()), cx)
-    };
-
+    let logo = agent_cli_logo(agent, running, cx);
     if logo == Some(IconName::AiClaude) {
         let api_login = [
             "ANTHROPIC_API_KEY",
@@ -767,12 +759,126 @@ pub fn agent_account(agent: &str, running: &[(String, String)], cx: &App) -> Opt
     None
 }
 
+/// Which CLI an agent is: from the running agent's folders, else the agent
+/// server's command, environment or name.
+fn agent_cli_logo(agent: &str, running: &[(String, String)], cx: &App) -> Option<IconName> {
+    if running.iter().any(|(name, _)| name == "CLAUDE_CONFIG_DIR") {
+        Some(IconName::AiClaude)
+    } else if running.iter().any(|(name, _)| name == "CODEX_HOME") {
+        Some(IconName::AiOpenAi)
+    } else {
+        agent_servers::agent_logo(&AgentId::new(agent.to_string()), cx)
+    }
+}
+
+/// When the last message of a conversation was written, as Claude or Codex
+/// recorded it. Not the time of its file, which opening it changes. `agent` and
+/// `running` as for [`agent_account`]. None for other agents.
+pub fn last_message_time(
+    agent: &str,
+    running: &[(String, String)],
+    session_id: &str,
+    cx: &App,
+) -> Task<Option<DateTime<Utc>>> {
+    let folder = |variable: &str, default: &str| {
+        agent_folder(agent, running, variable, cx)
+            .unwrap_or_else(|| util::paths::home_dir().join(default))
+    };
+    // How many folders deep the conversations are.
+    let (folder, depth) = match agent_cli_logo(agent, running, cx) {
+        Some(IconName::AiClaude) => (folder("CLAUDE_CONFIG_DIR", ".claude").join("projects"), 1),
+        Some(IconName::AiOpenAi) => (folder("CODEX_HOME", ".codex").join("sessions"), 3),
+        _ => return Task::ready(None),
+    };
+    let file_end = format!("{session_id}.jsonl");
+    cx.background_spawn(async move {
+        let mut folders = vec![folder];
+        for _ in 0..depth {
+            folders = folders.iter().flat_map(|folder| entries(folder)).collect();
+        }
+        let file = folders
+            .iter()
+            .flat_map(|folder| entries(folder))
+            .find(|file| {
+                file.file_name()
+                    .is_some_and(|name| name.to_string_lossy().ends_with(&file_end))
+            })?;
+        read_last_message_time(&file)
+    })
+}
+
+fn entries(folder: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .collect()
+}
+
+fn read_last_message_time(file: &Path) -> Option<DateTime<Utc>> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    #[derive(serde::Deserialize)]
+    struct Record {
+        r#type: String,
+        timestamp: DateTime<Utc>,
+    }
+
+    let mut file = std::fs::File::open(file).ok()?;
+    // These files can be huge, and the last message is near the end.
+    let start = file.metadata().ok()?.len().saturating_sub(1024 * 1024);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut end = Vec::new();
+    file.read_to_end(&mut end).ok()?;
+    end.rsplit(|byte| *byte == b'\n')
+        .filter_map(|line| serde_json::from_slice::<Record>(line).ok())
+        // Claude's messages, and Codex's.
+        .find(|record| {
+            matches!(
+                record.r#type.as_str(),
+                "user" | "assistant" | "response_item"
+            )
+        })
+        .map(|record| record.timestamp)
+}
+
 #[cfg(test)]
 mod account_tests {
     use super::*;
     use crate::conversation_view::tests::init_test;
     use base64::Engine as _;
     use gpui::TestAppContext;
+
+    #[test]
+    fn test_read_last_message_time() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("conversation.jsonl");
+        for (records, expected) in [
+            // Claude adds records without a time when it opens one.
+            (
+                r#"{"type":"user","timestamp":"2026-12-27T10:00:00.000Z"}
+{"type":"assistant","timestamp":"2026-12-27T10:42:00.000Z","message":{}}
+{"type":"derived-from"}
+"#,
+                Some("2026-12-27T10:42:00Z"),
+            ),
+            // Codex adds its settings, with the time of opening.
+            (
+                r#"{"type":"response_item","timestamp":"2026-11-28T12:40:03.000Z","payload":{}}
+{"type":"event_msg","timestamp":"2026-12-28T09:22:23.000Z","payload":{}}
+"#,
+                Some("2026-11-28T12:40:03Z"),
+            ),
+            ("", None),
+        ] {
+            std::fs::write(&file, records).unwrap();
+            assert_eq!(
+                read_last_message_time(&file),
+                expected.map(|time| time.parse().unwrap())
+            );
+        }
+    }
 
     /// The environment of a running agent, with the API-login variables set
     /// empty so the test machine's own environment doesn't count.

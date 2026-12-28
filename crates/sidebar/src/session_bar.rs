@@ -505,6 +505,8 @@ pub struct SessionBar {
     /// When each agent last worked, the latest last. Zed's own `updated_at` of
     /// a thread also changes when it is only opened.
     last_active: Vec<(AgentPin, DateTime<Utc>)>,
+    /// Agents whose own record of when they last worked was read.
+    records_read: HashSet<AgentKey>,
     /// Agents that were running at the last refresh.
     agents_running: HashSet<AgentKey>,
     /// Agents that finished or need input while not being looked at.
@@ -635,6 +637,7 @@ impl SessionBar {
             agent_order: Vec::new(),
             recent_agents: Vec::new(),
             last_active: Vec::new(),
+            records_read: HashSet::default(),
             agents_running: HashSet::default(),
             agents_attention: HashSet::default(),
             looked_at: HashSet::default(),
@@ -859,6 +862,7 @@ impl SessionBar {
         }
 
         changed |= self.track_agents(&agents);
+        self.read_agent_records(&agents, cx);
         self.agents = agents;
         self.terminals = terminals;
 
@@ -866,6 +870,56 @@ impl SessionBar {
             self.serialize(cx);
         } else {
             cx.notify();
+        }
+    }
+
+    /// Notes that an agent worked at `at`, unless it did later too. Whether that
+    /// is new.
+    fn note_active(&mut self, pin: AgentPin, at: DateTime<Utc>) -> bool {
+        if self
+            .last_active
+            .iter()
+            .any(|(other, last)| *other == pin && *last >= at)
+        {
+            return false;
+        }
+        self.last_active.retain(|(other, _)| *other != pin);
+        self.last_active.push((pin, at));
+        self.last_active.sort_by_key(|(_, at)| *at);
+        // Closed ones stay a while, as they may be opened again.
+        let excess = self.last_active.len().saturating_sub(500);
+        self.last_active.drain(..excess);
+        true
+    }
+
+    /// Reads when agents last worked from their own records, once for each: they
+    /// may have worked before this was noted, or outside Zed.
+    fn read_agent_records(&mut self, agents: &[AgentEntry], cx: &mut Context<Self>) {
+        for agent in agents {
+            let Some(conversation) = &agent.conversation else {
+                continue;
+            };
+            if !self.records_read.insert(agent.key) {
+                continue;
+            }
+            let pin = agent.pin();
+            let time = agent_ui::agent_connection_store::last_message_time(
+                &agent.agent,
+                &agent.agent_dirs,
+                conversation,
+                cx,
+            );
+            cx.spawn(async move |this, cx| {
+                if let Some(at) = time.await {
+                    this.update(cx, |this, cx| {
+                        if this.note_active(pin, at) {
+                            this.serialize(cx);
+                        }
+                    })
+                    .ok();
+                }
+            })
+            .detach();
         }
     }
 
@@ -885,13 +939,7 @@ impl SessionBar {
             };
             // Its start and its end, not every second in between.
             if was_running != is_running {
-                let pin = agent.pin();
-                self.last_active.retain(|(other, _)| *other != pin);
-                self.last_active.push((pin, Utc::now()));
-                // Closed ones stay a while, as they may be opened again.
-                let excess = self.last_active.len().saturating_sub(500);
-                self.last_active.drain(..excess);
-                changed = true;
+                changed |= self.note_active(agent.pin(), Utc::now());
             }
             if (was_running && !is_running)
                 || agent.status == AgentThreadStatus::WaitingForConfirmation
@@ -7037,7 +7085,10 @@ impl WorkspaceSidebar for SessionBar {
         self.new_agent = serialized.new_agent;
         self.agent_order = serialized.agent_order;
         self.recent_agents = serialized.recent_agents;
-        self.last_active = serialized.last_active;
+        // The agents' own records may have been read already.
+        for (pin, at) in serialized.last_active {
+            self.note_active(pin, at);
+        }
         // Called while the MultiWorkspace is being updated, which `refresh` reads.
         cx.defer_in(window, |this, window, cx| {
             this.refresh(cx);
