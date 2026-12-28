@@ -786,6 +786,59 @@ async fn test_clicking_a_space(cx: &mut TestAppContext) {
     });
 }
 
+/// The agents list has the last used first, pinned ones before them; what an
+/// agent does on its own changes nothing. The order survives a restart.
+#[gpui::test]
+async fn test_agents_list_by_use(cx: &mut TestAppContext) {
+    let (multi_workspace, bar, _, cx) = setup(cx).await;
+    let ids = [ThreadId::new(), ThreadId::new(), ThreadId::new()];
+    let titles = |bar: &SessionBar, cx: &App| {
+        bar.agents_by_use(cx)
+            .into_iter()
+            .map(|(_, agent)| agent.title.to_string())
+            .collect::<Vec<_>>()
+    };
+    let saved = bar.update(cx, |bar, cx| {
+        bar.sessions = vec![space(1, "a", &[])];
+        bar.agents = ["one", "two", "three"]
+            .into_iter()
+            .zip(ids)
+            .map(|(title, id)| agent(1, id, title, "claude-work"))
+            .collect();
+        bar.track_agents(&bar.agents.clone());
+        assert_eq!(titles(bar, cx), vec!["one", "two", "three"]);
+
+        bar.note_used(AgentKey::Thread(ids[1]), cx);
+        bar.note_used(AgentKey::Thread(ids[2]), cx);
+        assert_eq!(titles(bar, cx), vec!["three", "two", "one"]);
+        let in_space = bar
+            .sorted_agents()
+            .into_iter()
+            .map(|(_, agent)| agent.title.to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(in_space, vec!["one", "two", "three"], "spaces keep theirs");
+
+        for status in [AgentThreadStatus::Running, AgentThreadStatus::Completed] {
+            let mut agents = bar.agents.clone();
+            agents[0].status = status;
+            bar.track_agents(&agents);
+            bar.agents = agents;
+        }
+        assert_eq!(titles(bar, cx), vec!["three", "two", "one"]);
+
+        bar.toggle_agent_pin(AgentKey::Thread(ids[0]), cx);
+        assert_eq!(titles(bar, cx), vec!["one", "three", "two"]);
+        bar.serialized_state(cx).expect("saves")
+    });
+
+    let restored =
+        cx.update(|window, cx| cx.new(|cx| SessionBar::new(multi_workspace.clone(), window, cx)));
+    restored.update_in(cx, |bar, window, cx| {
+        bar.restore_serialized_state(&saved, window, cx);
+        assert!(bar.recent_agents == vec![AgentPin::Thread(ids[2]), AgentPin::Thread(ids[1])]);
+    });
+}
+
 fn picks(bar: &SessionBar, cx: &App) -> Vec<String> {
     bar.new_rows(cx)
         .iter()

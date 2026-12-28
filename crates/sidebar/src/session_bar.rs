@@ -327,6 +327,8 @@ struct SerializedSessionBar {
     /// Agent sessions in the order they were dragged into.
     #[serde(default)]
     agent_order: Vec<AgentPin>,
+    #[serde(default)]
+    recent_agents: Vec<AgentPin>,
 }
 
 /// What the bar always leaves out, until changed.
@@ -494,6 +496,9 @@ pub struct SessionBar {
     /// Agent sessions in the order they were dragged into; others follow,
     /// in the order they first appeared.
     agent_order: Vec<AgentPin>,
+    /// Agent sessions the user was last in, latest first: the order of the
+    /// agents list.
+    recent_agents: Vec<AgentPin>,
     /// Agents that were running at the last refresh.
     agents_running: HashSet<AgentKey>,
     /// Agents that finished or need input while not being looked at.
@@ -514,6 +519,8 @@ pub struct SessionBar {
     unfolded_hidden: HashSet<WorkspaceId>,
     /// The "hidden spaces" line is unfolded.
     hidden_spaces_unfolded: bool,
+    /// The agents list's "hidden" line is unfolded.
+    hidden_agents_unfolded: bool,
     /// Thread history, shown in place of the session list while open.
     history: Option<(Entity<ThreadsArchiveView>, Subscription)>,
     /// A thread picked in history, waiting for the user to choose its session.
@@ -620,6 +627,7 @@ impl SessionBar {
             terminals: Vec::new(),
             agents_order: Vec::new(),
             agent_order: Vec::new(),
+            recent_agents: Vec::new(),
             agents_running: HashSet::default(),
             agents_attention: HashSet::default(),
             looked_at: HashSet::default(),
@@ -629,6 +637,7 @@ impl SessionBar {
             hidden_agents: Vec::new(),
             unfolded_hidden: HashSet::default(),
             hidden_spaces_unfolded: false,
+            hidden_agents_unfolded: false,
             history: None,
             thread_to_place: None,
             thread_open_outside: None,
@@ -910,6 +919,7 @@ impl SessionBar {
                     .pinned_agents
                     .iter_mut()
                     .chain(&mut self.hidden_agents)
+                    .chain(&mut self.recent_agents)
                     .filter(|pin| **pin == by_terminal)
                 {
                     *pin = AgentPin::Conversation(conversation.to_string());
@@ -3383,6 +3393,7 @@ impl SessionBar {
             return;
         };
         self.selected_agent = Some(agent.key);
+        self.note_used(agent.key, cx);
         self.focus_target(&multi_workspace, workspace, agent.target, window, cx);
     }
 
@@ -3592,8 +3603,15 @@ impl SessionBar {
 
     /// Clears the marks of what has been on screen, with the window focused,
     /// for two ticks in a row: a glance while switching doesn't count.
-    fn mark_seen(&mut self, window: &Window, cx: &App) {
+    /// The agent the user is in, for as long, counts as used.
+    fn mark_seen(&mut self, window: &Window, cx: &mut Context<Self>) {
         let looking = self.on_screen(window, cx);
+        if let Some(key) = self.selected_agent
+            && looking.contains(&Looked::Agent(key))
+            && self.looked_at.contains(&Looked::Agent(key))
+        {
+            self.note_used(key, cx);
+        }
         for looked in looking.intersection(&self.looked_at) {
             match looked {
                 Looked::Agent(key) => self.agents_attention.remove(key),
@@ -3601,6 +3619,21 @@ impl SessionBar {
             };
         }
         self.looked_at = looking;
+    }
+
+    /// Puts an agent session first among the recently used.
+    fn note_used(&mut self, key: AgentKey, cx: &mut Context<Self>) {
+        let Some(pin) = self.agent(key).map(AgentEntry::pin) else {
+            return;
+        };
+        if self.recent_agents.first() == Some(&pin) {
+            return;
+        }
+        self.recent_agents.retain(|other| *other != pin);
+        self.recent_agents.insert(0, pin);
+        // Closed ones stay a while, as they may be opened again.
+        self.recent_agents.truncate(200);
+        self.serialize(cx);
     }
 
     /// The active space and the agents showing, when the window is focused.
@@ -3739,13 +3772,40 @@ impl SessionBar {
         agents
     }
 
+    /// Agents as the agents list has them: pinned ones first, then the last
+    /// used first. Those not used since this order is kept follow, the last
+    /// updated first.
+    fn agents_by_use(&self, cx: &App) -> Vec<(usize, &AgentEntry)> {
+        let store = ThreadMetadataStore::try_global(cx);
+        let mut agents = self.sorted_agents();
+        agents.sort_by_cached_key(|(_, agent)| {
+            let pin = agent.pin();
+            let used = self.recent_agents.iter().position(|other| *other == pin);
+            let updated = match agent.key {
+                AgentKey::Thread(thread_id) => store
+                    .as_ref()
+                    .and_then(|store| store.read(cx).entry(thread_id))
+                    .map(|thread| thread.updated_at),
+                AgentKey::Terminal(_) => None,
+            };
+            (
+                !self.is_pinned(agent),
+                used.unwrap_or(usize::MAX),
+                std::cmp::Reverse(updated),
+            )
+        });
+        agents
+    }
+
     /// Makes an agent row draggable, a place to drop another before it, one
     /// to drop files on for the agent, and for a panel session, one to drop a
-    /// terminal on to put it under the session.
+    /// terminal on to put it under the session. Without `reorders`, as in the
+    /// agents list, which has its own order, no agent drops on it.
     fn agent_drag_and_drop(
         &self,
         row: Stateful<Div>,
         agent: &AgentEntry,
+        reorders: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let dragged = DraggedAgent {
@@ -3768,16 +3828,18 @@ impl SessionBar {
             cx,
         );
         row.on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
-            .drag_over::<DraggedAgent>(move |style, _, _, _| {
-                style.border_t_2().border_color(border_focused)
+            .when(reorders, |row| {
+                row.drag_over::<DraggedAgent>(move |style, _, _, _| {
+                    style.border_t_2().border_color(border_focused)
+                })
+                .on_drop(cx.listener(
+                    move |this, dragged: &DraggedAgent, window, cx| {
+                        // Not also onto the space around it.
+                        cx.stop_propagation();
+                        this.drop_agent(dragged, workspace_id, Some(target.clone()), window, cx)
+                    },
+                ))
             })
-            .on_drop(
-                cx.listener(move |this, dragged: &DraggedAgent, window, cx| {
-                    // Not also onto the space around it.
-                    cx.stop_propagation();
-                    this.drop_agent(dragged, workspace_id, Some(target.clone()), window, cx)
-                }),
-            )
     }
 
     /// An agent session dropped on a space's row: into another space it moves
@@ -4688,7 +4750,7 @@ impl SessionBar {
             .on_click(
                 cx.listener(move |this, _, window, cx| this.activate_agent(index, window, cx)),
             );
-        let row = self.agent_drag_and_drop(row, agent, cx);
+        let row = self.agent_drag_and_drop(row, agent, true, cx);
         self.agent_menu(("session-agent-menu", index), agent.key, row, cx)
     }
 
@@ -4945,11 +5007,29 @@ impl SessionBar {
     }
 
     fn render_agents(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let agents = self
-            .sorted_agents()
+        let (agents, hidden): (Vec<_>, Vec<_>) = self
+            .agents_by_use(cx)
             .into_iter()
-            .filter(|(_, agent)| self.listed_in_agents(agent))
-            .collect::<Vec<_>>();
+            .filter(|(_, agent)| self.shows_agent(agent))
+            .partition(|(_, agent)| self.listed_in_agents(agent));
+        let unfolded = self.hidden_agents_unfolded;
+        let hidden_line = (!hidden.is_empty()).then(|| {
+            let holds_selected = hidden
+                .iter()
+                .any(|(_, agent)| self.is_agent_selected(agent, cx));
+            Self::hidden_line(
+                "hidden-agents".into(),
+                format!("{} hidden", hidden.len()),
+                unfolded,
+                holds_selected,
+                cx,
+            )
+            .pl_2()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.hidden_agents_unfolded = !this.hidden_agents_unfolded;
+                cx.notify();
+            }))
+        });
 
         v_flex()
             .border_t_1()
@@ -4971,49 +5051,66 @@ impl SessionBar {
                     .max_h(px(240.))
                     .overflow_y_scroll()
                     .p_1()
-                    .children(agents.into_iter().map(|(index, agent)| {
-                        let session_name = self
-                            .session(agent.workspace_id)
-                            .map(|session| session.name.clone())
-                            .unwrap_or_else(|| agent.folder.to_string());
-                        let row = h_flex()
-                            .id(("session-bar-agent", index))
-                            .group("session-bar-agent")
-                            .gap_2()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .map(|row| {
-                                Self::selection_style(row, self.is_agent_selected(agent, cx), cx)
-                            })
-                            .hover(|style| style.bg(cx.theme().colors().element_hover))
-                            .when(!self.menu_open, |row| {
-                                let title =
-                                    SharedString::from(format!("{session_name} · {}", agent.title));
-                                let profile = agent.agent.clone();
-                                let (dirs, dir) = (agent.agent_dirs.clone(), agent.dir.clone());
-                                row.tooltip(move |_, cx| {
-                                    let meta = with_dir(profile_meta(&profile, &dirs, cx), &dir);
-                                    Tooltip::with_meta(title.clone(), None, meta, cx)
-                                })
-                            })
-                            .child(self.agent_icon(agent, cx))
-                            .children(self.pin_icon(agent))
-                            .child(self.agent_label(
-                                agent,
-                                "session-bar-agent-menu",
-                                format!("{session_name} · {}", agent.title).into(),
-                            ))
-                            .child(div().flex_1())
-                            .children(self.exit_agent_button(index, "session-bar-agent", cx))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.activate_agent(index, window, cx)
-                            }));
-                        let row = self.agent_drag_and_drop(row, agent, cx);
-                        self.agent_menu(("session-bar-agent-menu", index), agent.key, row, cx)
-                    })),
+                    .children(
+                        agents
+                            .iter()
+                            .map(|(index, agent)| self.render_listed_agent(*index, agent, cx)),
+                    )
+                    .children(hidden_line)
+                    .when(unfolded, |list| {
+                        list.children(
+                            hidden
+                                .iter()
+                                .map(|(index, agent)| self.render_listed_agent(*index, agent, cx)),
+                        )
+                    }),
             )
+    }
+
+    /// An agent session's row in the list of all of them, with its space.
+    fn render_listed_agent(
+        &self,
+        index: usize,
+        agent: &AgentEntry,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let session_name = self
+            .session(agent.workspace_id)
+            .map(|session| session.name.clone())
+            .unwrap_or_else(|| agent.folder.to_string());
+        let row = h_flex()
+            .id(("session-bar-agent", index))
+            .group("session-bar-agent")
+            .gap_2()
+            .px_2()
+            .py_0p5()
+            .rounded_sm()
+            .cursor_pointer()
+            .map(|row| Self::selection_style(row, self.is_agent_selected(agent, cx), cx))
+            .hover(|style| style.bg(cx.theme().colors().element_hover))
+            .when(!self.menu_open, |row| {
+                let title = SharedString::from(format!("{session_name} · {}", agent.title));
+                let profile = agent.agent.clone();
+                let (dirs, dir) = (agent.agent_dirs.clone(), agent.dir.clone());
+                row.tooltip(move |_, cx| {
+                    let meta = with_dir(profile_meta(&profile, &dirs, cx), &dir);
+                    Tooltip::with_meta(title.clone(), None, meta, cx)
+                })
+            })
+            .child(self.agent_icon(agent, cx))
+            .children(self.pin_icon(agent))
+            .child(self.agent_label(
+                agent,
+                "session-bar-agent-menu",
+                format!("{session_name} · {}", agent.title).into(),
+            ))
+            .child(div().flex_1())
+            .children(self.exit_agent_button(index, "session-bar-agent", cx))
+            .on_click(
+                cx.listener(move |this, _, window, cx| this.activate_agent(index, window, cx)),
+            );
+        let row = self.agent_drag_and_drop(row, agent, false, cx);
+        self.agent_menu(("session-bar-agent-menu", index), agent.key, row, cx)
     }
 
     /// The filter box over the session list.
@@ -6832,6 +6929,7 @@ impl WorkspaceSidebar for SessionBar {
             new_what: self.new_what,
             new_agent: self.new_agent.clone(),
             agent_order: self.agent_order.clone(),
+            recent_agents: self.recent_agents.clone(),
         })
         .log_err()
     }
@@ -6874,6 +6972,7 @@ impl WorkspaceSidebar for SessionBar {
         self.new_what = serialized.new_what;
         self.new_agent = serialized.new_agent;
         self.agent_order = serialized.agent_order;
+        self.recent_agents = serialized.recent_agents;
         // Called while the MultiWorkspace is being updated, which `refresh` reads.
         cx.defer_in(window, |this, window, cx| {
             this.refresh(cx);
@@ -7125,7 +7224,7 @@ impl Render for SessionBar {
                     ),
             })
             .when(
-                self.agents.iter().any(|agent| self.listed_in_agents(agent)),
+                self.agents.iter().any(|agent| self.shows_agent(agent)),
                 |this| this.child(self.render_agents(cx)),
             )
             .child(self.render_bottom_bar(cx))
