@@ -18192,6 +18192,91 @@ pub(crate) mod tests {
         }
     }
 
+    /// A long output scrolls in a box: from its end for a command, else from
+    /// its start. The thread scrolls once the box can't, and a button or a
+    /// search shows all of it.
+    #[gpui::test]
+    async fn test_long_tool_output_scrolls_in_a_box(cx: &mut TestAppContext) {
+        init_test(cx);
+        let text = (0..200)
+            .map(|n| format!("line {n}\n\n"))
+            .collect::<String>();
+        for (kind, from_end) in [
+            (acp_v2::ToolKind::Read, false),
+            (acp_v2::ToolKind::Execute, true),
+        ] {
+            let (conversation_view, cx) =
+                setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+            add_to_workspace_with_size(conversation_view.clone(), true, cx);
+            let thread_view = active_thread(&conversation_view, cx);
+            let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+            thread.update(cx, |thread, cx| {
+                thread
+                    .upsert_wire_tool_call(
+                        acp_v2::ToolCallUpdate::new("call")
+                            .title("call")
+                            .kind(kind)
+                            .content(vec![text.clone().into()])
+                            .status(acp_v2::ToolCallStatus::Completed),
+                        cx,
+                    )
+                    .expect("tool call");
+            });
+            thread_view.update(cx, |view, cx| {
+                view.entry_view_state
+                    .update(cx, |state, _| state.expand_tool_call("call".into()));
+                cx.notify();
+            });
+            for _ in 0..3 {
+                thread_view.update(cx, |_, cx| cx.notify());
+                cx.run_until_parked();
+            }
+
+            let output = |cx: &mut VisualTestContext| {
+                cx.debug_bounds("tool-call-call-standalone")
+                    .expect("the open tool call")
+            };
+            let handle = thread_view.read_with(cx, |view, _| {
+                let handles = view.tool_output_scroll_handles.borrow();
+                handles.values().next().expect("a scroll handle").clone()
+            });
+            let end = -handle.max_offset().y;
+            assert!(end < px(-300.), "clipped");
+            assert_eq!(handle.offset().y, if from_end { end } else { px(0.) });
+
+            let mut scroll = |delta: f32, cx: &mut VisualTestContext| {
+                let position = cx.debug_bounds("tool-output-box").expect("box").center();
+                cx.simulate_event(gpui::ScrollEvent {
+                    position,
+                    delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(delta))),
+                    modifiers: gpui::Modifiers::default(),
+                    touch_phase: gpui::TouchPhase::Moved,
+                    source: gpui::ScrollSource::Pointer,
+                });
+                cx.run_until_parked();
+            };
+            let top = output(cx).top();
+            let (inward, outward) = if from_end { (50., -50.) } else { (-50., 50.) };
+            let start = handle.offset().y;
+            scroll(inward, cx);
+            assert_eq!(handle.offset().y, start + px(inward));
+            assert_eq!(output(cx).top(), top, "only the box scrolls");
+            scroll(outward, cx);
+            assert_eq!(handle.offset().y, start);
+
+            let short = output(cx).size.height;
+            thread_view.update(cx, |view, cx| {
+                view.thread_search_visible = true;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert!(
+                output(cx).size.height > short + px(300.),
+                "search shows all"
+            );
+        }
+    }
+
     #[gpui::test]
     async fn test_file_edits_keep_their_own_lines(cx: &mut TestAppContext) {
         use itertools::Itertools as _;

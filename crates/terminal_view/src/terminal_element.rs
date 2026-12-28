@@ -1095,11 +1095,23 @@ impl TerminalElement {
                 move |e, window, cx| {
                     terminal_view
                         .update(cx, |terminal_view, cx| {
-                            if matches!(terminal_view.mode, TerminalMode::Standalone)
+                            let is_standalone =
+                                matches!(terminal_view.mode, TerminalMode::Standalone);
+                            // An embedded one scrolls until its end, then what it is in does.
+                            let delta = e.delta.pixel_delta(px(1.)).y;
+                            let terminal = terminal_view.terminal.read(cx);
+                            let scrolls = !is_standalone
+                                && ((delta > px(0.) && !terminal.scrolled_to_top())
+                                    || (delta < px(0.) && !terminal.scrolled_to_bottom()));
+                            if is_standalone
+                                || scrolls
                                 || terminal_view.focus_handle.is_focused(window)
                             {
                                 terminal_view.scroll_wheel(e, cx);
                                 cx.notify();
+                            }
+                            if scrolls {
+                                cx.stop_propagation();
                             }
                         })
                         .ok();

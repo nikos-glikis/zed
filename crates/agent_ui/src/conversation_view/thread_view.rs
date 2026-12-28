@@ -47,8 +47,8 @@ use notifications::status_toast::StatusToast;
 use project::{PathChange, ResolvedPath, UpdatedEntriesSet, WorktreeId};
 use settings::update_settings_file_with_completion;
 use ui::{
-    ButtonLike, CalloutBorderPosition, Checkbox, Indicator, SpinnerLabel, SpinnerVariant,
-    SplitButton, SplitButtonStyle, Tab, ToggleState,
+    ButtonLike, CalloutBorderPosition, Checkbox, Indicator, ScrollAxes, Scrollbars, SpinnerLabel,
+    SpinnerVariant, SplitButton, SplitButtonStyle, Tab, ToggleState,
 };
 use url::Url;
 use util::markdown::source_position_from_fragment;
@@ -417,6 +417,87 @@ fn parse_cat_numbered_line(line: &str) -> Option<(u32, &str)> {
     Some((number.parse().ok()?, text))
 }
 
+/// The output of a tool call in a box that scrolls when it is long, so the
+/// line that closes it stays near. A button shows all of it instead.
+#[derive(IntoElement)]
+struct ToolOutput {
+    id: ElementId,
+    scroll_handle: ScrollHandle,
+    show_all: bool,
+    /// Whether it starts at its end, and stays there as it grows.
+    follow_end: bool,
+    on_toggle_all: Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
+    content: AnyElement,
+}
+
+impl RenderOnce for ToolOutput {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let scroll_handle = self.scroll_handle;
+        let group = SharedString::from(format!("tool-output-{}", self.id));
+        let is_long = scroll_handle.max_offset().y > px(0.);
+        let (icon, label) = if self.show_all {
+            (IconName::Minimize, "Show Less")
+        } else {
+            (IconName::Maximize, "Show All")
+        };
+        let button = (self.show_all || is_long).then(|| {
+            div()
+                .absolute()
+                .top_1()
+                .right_3()
+                .visible_on_hover(group.clone())
+                .child(
+                    IconButton::new("toggle-all", icon)
+                        .icon_size(IconSize::XSmall)
+                        .style(ButtonStyle::Filled)
+                        .tooltip(Tooltip::text(label))
+                        .on_click(self.on_toggle_all),
+                )
+        });
+        let output = div().id(self.id.clone()).group(group).relative().w_full();
+        if self.show_all {
+            return output.child(self.content).children(button);
+        }
+        if self.follow_end && scroll_handle.offset().y <= px(1.) - scroll_handle.max_offset().y {
+            scroll_handle.scroll_to_bottom();
+        }
+        output
+            .child(
+                div()
+                    .id("scroll")
+                    .debug_selector(|| "tool-output-box".into())
+                    .max_h(rems(18.))
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll_handle)
+                    .on_scroll({
+                        let scroll_handle = scroll_handle.clone();
+                        move |event, window, cx| {
+                            if window.secondary_scroll_zooms() && event.modifiers.secondary(cx) {
+                                return;
+                            }
+                            // The box has already moved. Past its ends the thread scrolls.
+                            let delta = event.delta.pixel_delta(window.line_height()).y;
+                            let before = scroll_handle.offset().y - delta;
+                            if (delta > px(0.) && before < px(0.))
+                                || (delta < px(0.) && before > -scroll_handle.max_offset().y)
+                            {
+                                cx.stop_propagation();
+                            }
+                        }
+                    })
+                    .child(self.content),
+            )
+            .children(button)
+            .custom_scrollbars(
+                Scrollbars::new(ScrollAxes::Vertical)
+                    .id(self.id)
+                    .tracked_scroll_handle(&scroll_handle),
+                window,
+                cx,
+            )
+    }
+}
+
 #[derive(IntoElement)]
 struct CatNumberedCodeBlock {
     markdown: Entity<Markdown>,
@@ -764,6 +845,10 @@ pub struct ThreadView {
     pub expanded_tool_call_raw_inputs: HashSet<acp_v2::ToolCallId>,
     /// Open tool call groups, by the ID of their first tool call.
     expanded_tool_call_groups: HashSet<acp_v2::ToolCallId>,
+    /// How far the output of each open tool call is scrolled.
+    pub(super) tool_output_scroll_handles: RefCell<HashMap<ElementId, ScrollHandle>>,
+    /// Outputs shown at their full length.
+    full_tool_outputs: HashSet<ElementId>,
     /// Paths of the project's files that changed while each command ran.
     pub(super) files_changed_by_commands: HashMap<acp_v2::ToolCallId, Vec<String>>,
     /// The user message a text selection began in, copied on release with `copy_on_select`.
@@ -1632,6 +1717,8 @@ impl ThreadView {
             thread_feedback: Default::default(),
             expanded_tool_call_raw_inputs: HashSet::default(),
             expanded_tool_call_groups: HashSet::default(),
+            tool_output_scroll_handles: RefCell::new(HashMap::default()),
+            full_tool_outputs: HashSet::default(),
             files_changed_by_commands: HashMap::default(),
             selecting_in: None,
             collapsed_sandbox_authorization_details: HashSet::default(),
@@ -10611,8 +10698,15 @@ impl ThreadView {
                     .h(rems(18. + TERMINAL_CONTENT_TOP_PADDING))
                     .child(terminal_view)
                     .into_any_element()
-            } else {
+            } else if layout == ToolCallLayout::Floating {
                 terminal_view.into_any_element()
+            } else {
+                self.render_tool_output(
+                    ("terminal-output", terminal.entity_id()),
+                    true,
+                    terminal_view.into_any_element(),
+                    cx,
+                )
             };
 
             div()
@@ -10677,6 +10771,40 @@ impl ThreadView {
                 generic_permissions.filter(|_| tool_call.terminals().next() == Some(terminal)),
             )
             .into_any()
+    }
+
+    fn render_tool_output(
+        &self,
+        id: impl Into<ElementId>,
+        follow_end: bool,
+        content: AnyElement,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let id = id.into();
+        let scroll_handle = self
+            .tool_output_scroll_handles
+            .borrow_mut()
+            .entry(id.clone())
+            .or_default()
+            .clone();
+        ToolOutput {
+            scroll_handle,
+            // Search scrolls the thread to a match, which a box could keep out of view.
+            show_all: self.thread_search_visible || self.full_tool_outputs.contains(&id),
+            follow_end,
+            on_toggle_all: Box::new(cx.listener({
+                let id = id.clone();
+                move |this, _, _, cx| {
+                    if !this.full_tool_outputs.remove(&id) {
+                        this.full_tool_outputs.insert(id.clone());
+                    }
+                    cx.notify();
+                }
+            })),
+            id,
+            content,
+        }
+        .into_any_element()
     }
 
     fn sandbox_not_applied_warning(
@@ -11388,70 +11516,91 @@ impl ThreadView {
                 | ToolCallStatus::Paused
                 | ToolCallStatus::Completed
                 | ToolCallStatus::Failed
-                | ToolCallStatus::Canceled => v_flex()
-                    .when(should_show_raw_input, |this| {
-                        this.mt_1p5().w_full().child(
-                            v_flex()
-                                .ml(rems(0.4))
-                                .px_3p5()
-                                .pb_1()
-                                .gap_1()
-                                .border_l_1()
-                                .border_color(self.tool_card_border_color(cx))
-                                .child(input_output_header("Raw Input:".into()))
-                                .children(tool_call.raw_input_markdown.clone().map(|input| {
-                                    div().id(("tool-call-raw-input-markdown", entry_ix)).child(
-                                        self.render_markdown(
-                                            input,
-                                            MarkdownStyle::themed(MarkdownFont::Agent, window, cx),
-                                            cx,
-                                        ),
-                                    )
-                                }))
-                                .child(input_output_header("Output:".into())),
-                        )
-                    })
-                    .children(tool_call.content().iter().enumerate().map(
-                        |(content_ix, content)| {
-                            let output_id = SharedString::from(format!(
-                                "tool-call-output-{entry_ix}-{content_ix}"
+                | ToolCallStatus::Canceled => {
+                    let output = v_flex()
+                        .when(should_show_raw_input, |this| {
+                            this.mt_1p5().w_full().child(
+                                v_flex()
+                                    .ml(rems(0.4))
+                                    .px_3p5()
+                                    .pb_1()
+                                    .gap_1()
+                                    .border_l_1()
+                                    .border_color(self.tool_card_border_color(cx))
+                                    .child(input_output_header("Raw Input:".into()))
+                                    .children(tool_call.raw_input_markdown.clone().map(|input| {
+                                        div().id(("tool-call-raw-input-markdown", entry_ix)).child(
+                                            self.render_markdown(
+                                                input,
+                                                MarkdownStyle::themed(
+                                                    MarkdownFont::Agent,
+                                                    window,
+                                                    cx,
+                                                ),
+                                                cx,
+                                            ),
+                                        )
+                                    }))
+                                    .child(input_output_header("Output:".into())),
+                            )
+                        })
+                        .children(tool_call.content().iter().enumerate().map(
+                            |(content_ix, content)| {
+                                let output_id = SharedString::from(format!(
+                                    "tool-call-output-{entry_ix}-{content_ix}"
+                                ));
+                                div()
+                                    .id(output_id.clone())
+                                    .debug_selector(move || output_id.to_string())
+                                    .child(self.render_tool_call_content(
+                                        active_session_id,
+                                        entry_ix,
+                                        content,
+                                        content_ix,
+                                        tool_call,
+                                        use_card_layout,
+                                        failed_or_canceled,
+                                        focus_handle,
+                                        window,
+                                        cx,
+                                    ))
+                            },
+                        ));
+                    // Diffs and images show whole, and the floating row scrolls itself.
+                    let output =
+                        if is_edit || has_image_content || layout == ToolCallLayout::Floating {
+                            output.into_any_element()
+                        } else {
+                            self.render_tool_output(
+                                SharedString::from(format!("tool-output-{}", tool_call.id.0)),
+                                is_terminal_tool,
+                                output.into_any_element(),
+                                cx,
+                            )
+                        };
+                    v_flex()
+                        .child(output)
+                        .when(!use_card_layout, |this| {
+                            let button_id = SharedString::from(format!(
+                                "tool_output-collapse-{:?}",
+                                tool_call.id
                             ));
-                            div()
-                                .id(output_id.clone())
-                                .debug_selector(move || output_id.to_string())
-                                .child(self.render_tool_call_content(
-                                    active_session_id,
-                                    entry_ix,
-                                    content,
-                                    content_ix,
-                                    tool_call,
-                                    use_card_layout,
-                                    failed_or_canceled,
-                                    focus_handle,
-                                    window,
-                                    cx,
-                                ))
-                        },
-                    ))
-                    .when(!use_card_layout, |this| {
-                        let button_id =
-                            SharedString::from(format!("tool_output-collapse-{:?}", tool_call.id));
-                        let tool_call_id = tool_call.id.clone();
+                            let tool_call_id = tool_call.id.clone();
 
-                        this.child(
-                            div()
-                                .ml(rems(0.4))
-                                .px_3p5()
-                                .pt_2()
-                                .border_l_1()
-                                .border_color(self.tool_card_border_color(cx))
-                                .child(
-                                    IconButton::new(button_id, IconName::ChevronUp)
-                                        .full_width()
-                                        .style(ButtonStyle::Outlined)
-                                        .icon_color(Color::Muted)
-                                        .on_click(cx.listener({
-                                            move |this: &mut Self,
+                            this.child(
+                                div()
+                                    .ml(rems(0.4))
+                                    .px_3p5()
+                                    .pt_2()
+                                    .border_l_1()
+                                    .border_color(self.tool_card_border_color(cx))
+                                    .child(
+                                        IconButton::new(button_id, IconName::ChevronUp)
+                                            .full_width()
+                                            .style(ButtonStyle::Outlined)
+                                            .icon_color(Color::Muted)
+                                            .on_click(cx.listener({
+                                                move |this: &mut Self,
                                                   _,
                                                   window,
                                                   cx: &mut Context<Self>| {
@@ -11461,11 +11610,12 @@ impl ThreadView {
                                                 this.refresh_thread_search(window, cx);
                                                 cx.notify();
                                             }
-                                        })),
-                                ),
-                        )
-                    })
-                    .into_any(),
+                                            })),
+                                    ),
+                            )
+                        })
+                        .into_any()
+                }
                 ToolCallStatus::Rejected => Empty.into_any(),
             }
             .into()
