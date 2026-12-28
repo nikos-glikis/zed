@@ -10512,11 +10512,28 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.entry_view_state
-            .update(cx, |state, _cx| state.toggle_tool_call_expansion(id));
+        let is_open = self.entry_view_state.update(cx, |state, _cx| {
+            state.toggle_tool_call_expansion(id);
+            state.is_tool_call_expanded(id)
+        });
+        if !is_open {
+            self.close_group_of_one(entry_ix, cx);
+        }
         self.materialize_tool_call_views(entry_ix, window, cx);
         self.refresh_thread_search(window, cx);
         cx.notify();
+    }
+
+    /// Closes a closed tool call's group too when it holds nothing else: open, it
+    /// would show the same line twice.
+    fn close_group_of_one(&mut self, entry_ix: usize, cx: &App) {
+        let entries = self.thread.read(cx).entries();
+        if let Some((range, group_id)) = tool_call_group(entries, entry_ix, cx)
+            && self.tool_calls_in(&range, cx).count() == 1
+        {
+            self.expanded_tool_call_groups.remove(&group_id);
+            self.list_state.remeasure_items(range);
+        }
     }
 
     /// Makes a tool call card's header toggle the card wherever it is clicked,
@@ -10943,7 +10960,7 @@ impl ThreadView {
 
     /// Whether a tool call group shows its tool calls. A single one also does
     /// when its own card is open, as the settings can have it from the start.
-    fn is_tool_call_group_open(
+    pub(super) fn is_tool_call_group_open(
         &self,
         range: &Range<usize>,
         group_id: &acp_v2::ToolCallId,
@@ -11671,6 +11688,7 @@ impl ThreadView {
                                                 this.entry_view_state.update(cx, |state, _cx| {
                                                     state.collapse_tool_call(&tool_call_id);
                                                 });
+                                                this.close_group_of_one(entry_ix, cx);
                                                 this.refresh_thread_search(window, cx);
                                                 cx.notify();
                                             }

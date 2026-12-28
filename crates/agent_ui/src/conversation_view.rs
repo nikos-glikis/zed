@@ -18216,11 +18216,8 @@ pub(crate) mod tests {
                 thread.upsert_wire_tool_call(call, cx).expect("tool call");
             });
             let open = |cx: &mut VisualTestContext| {
-                thread_view.update(cx, |view, cx| {
-                    view.entry_view_state
-                        .update(cx, |state, _| state.expand_tool_call("call".into()));
-                    cx.notify();
-                });
+                let line = cx.debug_bounds("tool-call-group-call").expect("line");
+                cx.simulate_click(line.center(), gpui::Modifiers::default());
                 cx.run_until_parked();
                 cx.debug_bounds("tool-call-header").expect("a header")
             };
@@ -18236,6 +18233,14 @@ pub(crate) mod tests {
             let right = point(header.right() - px(20.), header.center().y);
             cx.simulate_click(right, gpui::Modifiers::default());
             assert!(!is_open(cx), "the header's empty part");
+            thread_view.read_with(cx, |view, cx| {
+                let entries = view.thread.read(cx).entries();
+                let (range, id) = tool_call_group(entries, 0, cx).expect("a group");
+                assert!(
+                    !view.is_tool_call_group_open(&range, &id, cx),
+                    "one line is left"
+                );
+            });
 
             let header = open(cx);
             let arrow = point(header.left() + px(10.), header.center().y);
