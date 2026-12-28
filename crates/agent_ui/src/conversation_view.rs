@@ -26,10 +26,10 @@ use editor::{
 use file_icons::FileIcons;
 use futures::FutureExt as _;
 use gpui::{
-    Action, Animation, AnimationExt, App, ClickEvent, ClipboardItem, CursorStyle, ElementId, Empty,
-    Entity, EventEmitter, FocusHandle, Focusable, Hsla, ListOffset, ListState, ObjectFit,
-    ScrollHandle, SharedString, StyledText, Subscription, Task, TextRun, TextStyle, WeakEntity,
-    Window, div, ease_in_out, img, linear_color_stop, linear_gradient, list, pulsating_between,
+    Action, Animation, AnimationExt, App, ClickEvent, ClipboardItem, ElementId, Empty, Entity,
+    EventEmitter, FocusHandle, Focusable, Hsla, ListOffset, ListState, ObjectFit, ScrollHandle,
+    SharedString, StyledText, Subscription, Task, TextRun, TextStyle, WeakEntity, Window, div,
+    ease_in_out, img, linear_color_stop, linear_gradient, list, pulsating_between,
 };
 use language::{Buffer, Language};
 use language_model::{
@@ -18192,6 +18192,65 @@ pub(crate) mod tests {
         }
     }
 
+    /// The whole header of a tool call's card closes it, but the file name in it
+    /// opens the file.
+    #[gpui::test]
+    async fn test_tool_call_header_closes_the_card(cx: &mut TestAppContext) {
+        init_test(cx);
+        for kind in [acp_v2::ToolKind::Read, acp_v2::ToolKind::Execute] {
+            let (conversation_view, cx) =
+                setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+            add_to_workspace_with_size(conversation_view.clone(), true, cx);
+            let thread_view = active_thread(&conversation_view, cx);
+            let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+            let is_read = kind == acp_v2::ToolKind::Read;
+            thread.update(cx, |thread, cx| {
+                let mut call = acp_v2::ToolCallUpdate::new("call")
+                    .title("call")
+                    .kind(kind)
+                    .content(vec!["output".into()])
+                    .status(acp_v2::ToolCallStatus::Completed);
+                if is_read {
+                    call = call.locations(vec![acp_v2::ToolCallLocation::new("a.rs")]);
+                }
+                thread.upsert_wire_tool_call(call, cx).expect("tool call");
+            });
+            let open = |cx: &mut VisualTestContext| {
+                thread_view.update(cx, |view, cx| {
+                    view.entry_view_state
+                        .update(cx, |state, _| state.expand_tool_call("call".into()));
+                    cx.notify();
+                });
+                cx.run_until_parked();
+                cx.debug_bounds("tool-call-header").expect("a header")
+            };
+            let is_open = |cx: &mut VisualTestContext| {
+                thread_view.read_with(cx, |view, cx| {
+                    view.entry_view_state
+                        .read(cx)
+                        .is_tool_call_expanded(&"call".into())
+                })
+            };
+
+            let header = open(cx);
+            let right = point(header.right() - px(20.), header.center().y);
+            cx.simulate_click(right, gpui::Modifiers::default());
+            assert!(!is_open(cx), "the header's empty part");
+
+            let header = open(cx);
+            let arrow = point(header.left() + px(10.), header.center().y);
+            cx.simulate_click(arrow, gpui::Modifiers::default());
+            assert!(!is_open(cx), "the arrow");
+
+            if is_read {
+                open(cx);
+                let name = cx.debug_bounds("open-tool-call-location").expect("name");
+                cx.simulate_click(name.center(), gpui::Modifiers::default());
+                assert!(is_open(cx), "the file name");
+            }
+        }
+    }
+
     #[gpui::test]
     async fn test_scroll_to_latest_button(cx: &mut TestAppContext) {
         init_test(cx);
@@ -18200,7 +18259,7 @@ pub(crate) mod tests {
         add_to_workspace_with_size(conversation_view.clone(), true, cx);
         let thread_view = active_thread(&conversation_view, cx);
         let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
-        let mut say = |lines: usize, cx: &mut VisualTestContext| {
+        let say = |lines: usize, cx: &mut VisualTestContext| {
             thread.update(cx, |thread, cx| {
                 thread
                     .handle_session_update(
@@ -18297,7 +18356,7 @@ pub(crate) mod tests {
             assert!(end < px(-300.), "clipped");
             assert_eq!(handle.offset().y, if from_end { end } else { px(0.) });
 
-            let mut scroll = |delta: f32, cx: &mut VisualTestContext| {
+            let scroll = |delta: f32, cx: &mut VisualTestContext| {
                 let position = cx.debug_bounds("tool-output-box").expect("box").center();
                 cx.simulate_event(gpui::ScrollEvent {
                     position,

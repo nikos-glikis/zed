@@ -10505,10 +10505,50 @@ impl ThreadView {
         })
     }
 
+    fn toggle_tool_call(
+        &mut self,
+        id: &acp_v2::ToolCallId,
+        entry_ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.entry_view_state
+            .update(cx, |state, _cx| state.toggle_tool_call_expansion(id));
+        self.materialize_tool_call_views(entry_ix, window, cx);
+        self.refresh_thread_search(window, cx);
+        cx.notify();
+    }
+
+    /// Makes a tool call card's header toggle the card wherever it is clicked,
+    /// with an arrow on its left.
+    fn toggles_tool_call(
+        &self,
+        header: Stateful<Div>,
+        tool_call: &ToolCall,
+        entry_ix: usize,
+        is_open: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let toggle = |id: acp_v2::ToolCallId| {
+            cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.toggle_tool_call(&id, entry_ix, window, cx)
+            })
+        };
+        header
+            .debug_selector(|| "tool-call-header".into())
+            .cursor_pointer()
+            .hover(|style| style.bg(cx.theme().colors().element_hover))
+            .on_click(toggle(tool_call.id.clone()))
+            .child(
+                Disclosure::new(("expand-output", entry_ix), is_open)
+                    .on_click(toggle(tool_call.id.clone())),
+            )
+    }
+
     fn render_collapsible_command(
         &self,
         group: SharedString,
-        is_preview: bool,
+        header: Option<AnyElement>,
         command: Entity<Markdown>,
         window: &Window,
         cx: &Context<Self>,
@@ -10534,18 +10574,6 @@ impl ThreadView {
         // line (wrapped or not) is padded consistently.
         style.code_block_overflow_x_scroll = false;
 
-        let run_command_label = if is_preview {
-            Some(
-                h_flex().h_6().child(
-                    Label::new("Run Command")
-                        .buffer_font(cx)
-                        .size(LabelSize::XSmall)
-                        .color(Color::Muted),
-                ),
-            )
-        } else {
-            None
-        };
         // Suppress the code block's built-in copy button so we don't stack two
         // copy buttons on top of each other; the outer button below is the one
         // we want, because it copies the unfenced command text.
@@ -10565,7 +10593,7 @@ impl ThreadView {
             .group(group)
             .relative()
             .p_1p5()
-            .when(is_preview, |this| this.pt_1().children(run_command_label))
+            .when_some(header, |this, header| this.pt_1().child(header))
             .child(markdown_element)
             .child(div().absolute().top_1().right_1().child(copy_button))
     }
@@ -10644,7 +10672,7 @@ impl ThreadView {
         let command_element = self
             .render_collapsible_command(
                 header_group.clone(),
-                false,
+                None,
                 tool_call.label.clone(),
                 window,
                 cx,
@@ -10699,14 +10727,7 @@ impl ThreadView {
         .running(!command_finished && !needs_confirmation)
         .on_toggle_expand(cx.listener({
             let id = tool_call.id.clone();
-            move |this, _event, window, cx| {
-                this.entry_view_state.update(cx, |state, _cx| {
-                    state.toggle_tool_call_expansion(&id);
-                });
-                this.materialize_tool_call_views(entry_ix, window, cx);
-                this.refresh_thread_search(window, cx);
-                cx.notify();
-            }
+            move |this, _event, window, cx| this.toggle_tool_call(&id, entry_ix, window, cx)
         }))
         .when(
             terminal_data.is_process_backed() || terminal_data.can_cancel(),
@@ -11686,10 +11707,24 @@ impl ThreadView {
         let body = v_flex()
             .map(|this| {
                 if is_terminal_tool {
+                    let header = h_flex()
+                        .id("run-command-header")
+                        .h_6()
+                        .gap_1()
+                        .rounded_sm()
+                        .when(is_collapsible, |header| {
+                            self.toggles_tool_call(header, tool_call, entry_ix, is_open, cx)
+                        })
+                        .child(
+                            Label::new("Run Command")
+                                .buffer_font(cx)
+                                .size(LabelSize::XSmall)
+                                .color(Color::Muted),
+                        );
                     this.child(
                         self.render_collapsible_command(
                             card_header_id.clone(),
-                            true,
+                            Some(header.into_any_element()),
                             tool_call.label.clone(),
                             window,
                             cx,
@@ -11699,7 +11734,7 @@ impl ThreadView {
                 } else {
                     this.child(
                         h_flex()
-                            .group(&card_header_id)
+                            .id("tool-call-header")
                             .relative()
                             .w_full()
                             .justify_between()
@@ -11708,6 +11743,9 @@ impl ThreadView {
                                     .rounded_t(rems_from_px(5_f32))
                                     .bg(self.tool_card_header_bg(cx))
                             })
+                            .when(is_collapsible, |header| {
+                                self.toggles_tool_call(header, tool_call, entry_ix, is_open, cx)
+                            })
                             .child(self.render_tool_call_label(
                                 entry_ix,
                                 tool_call,
@@ -11715,12 +11753,13 @@ impl ThreadView {
                                 is_cancelled_edit,
                                 has_diff_changes,
                                 use_card_layout,
+                                is_collapsible,
                                 window,
                                 cx,
                             ))
                             .child(
                                 h_flex()
-                                    .when(is_collapsible || failed_or_canceled, |this| {
+                                    .when(failed_or_canceled, |this| {
                                         let diff_for_discard = if has_diff_changes
                                             && is_cancelled_edit
                                         {
@@ -11733,37 +11772,6 @@ impl ThreadView {
                                             h_flex()
                                                 .pr_0p5()
                                                 .gap_1()
-                                                .when(is_collapsible, |this| {
-                                                    this.child(
-                                                        Disclosure::new(
-                                                            ("expand-output", entry_ix),
-                                                            is_open,
-                                                        )
-                                                        .opened_icon(IconName::ChevronUp)
-                                                        .closed_icon(IconName::ChevronDown)
-                                                        .visible_on_hover(&card_header_id)
-                                                        .on_click(cx.listener({
-                                                            let id = tool_call.id.clone();
-                                                            move |this: &mut Self,
-                                                                  _,
-                                                                  window,
-                                                                  cx: &mut Context<Self>| {
-                                                                this.entry_view_state.update(
-                                                                    cx,
-                                                                    |state, _cx| {
-                                                                        state
-                                                                            .toggle_tool_call_expansion(
-                                                                                &id,
-                                                                            );
-                                                                    },
-                                                                );
-                                                                this.materialize_tool_call_views(entry_ix, window, cx);
-                                                                this.refresh_thread_search(window, cx);
-                                                                cx.notify();
-                                                            }
-                                                        })),
-                                                    )
-                                                })
                                                 .when(failed_or_canceled, |this| {
                                                     if is_cancelled_edit && !has_diff_changes {
                                                         this.child(
@@ -13131,6 +13139,7 @@ impl ThreadView {
         has_failed: bool,
         has_diff_changes: bool,
         use_card_layout: bool,
+        is_collapsible: bool,
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
@@ -13213,11 +13222,6 @@ impl ThreadView {
             .text_size(self.tool_name_font_size())
             .gap_1p5()
             .when(has_location || use_card_layout, |this| this.px_1())
-            .when(has_location, |this| {
-                this.cursor(CursorStyle::PointingHand)
-                    .rounded(rems_from_px(3_f32)) // Concentric border radius
-                    .hover(|s| s.bg(cx.theme().colors().element_hover.opacity(0.5)))
-            })
             .overflow_hidden()
             .child(
                 div()
@@ -13235,7 +13239,12 @@ impl ThreadView {
             .child(if has_location {
                 h_flex()
                     .id(("open-tool-call-location", entry_ix))
-                    .w_full()
+                    .debug_selector(|| "open-tool-call-location".into())
+                    .min_w_0()
+                    .px_0p5()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(cx.theme().colors().element_active))
                     .map(|this| {
                         if use_card_layout {
                             this.text_color(cx.theme().colors().text)
@@ -13256,17 +13265,25 @@ impl ThreadView {
                     )
                     .tooltip(Tooltip::text("Go to File"))
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        // The rest of the header toggles the card.
+                        cx.stop_propagation();
                         this.open_tool_call_location(entry_ix, 0, window, cx);
                     }))
                     .into_any_element()
             } else {
                 h_flex()
                     .w_full()
-                    .child(self.render_markdown(
-                        tool_call.label.clone(),
-                        MarkdownStyle::themed(MarkdownFont::Agent, window, cx).with_muted_text(cx),
-                        cx,
-                    ))
+                    .child(
+                        self.render_markdown(
+                            tool_call.label.clone(),
+                            MarkdownStyle {
+                                prevent_mouse_interaction: is_collapsible,
+                                ..MarkdownStyle::themed(MarkdownFont::Agent, window, cx)
+                                    .with_muted_text(cx)
+                            },
+                            cx,
+                        ),
+                    )
                     .into_any()
             })
             .when(!is_edit, |this| this.child(gradient_overlay))

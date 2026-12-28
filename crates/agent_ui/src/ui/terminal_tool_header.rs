@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{rc::Rc, time::Duration};
 
 use gpui::{AnyElement, ClickEvent, CursorStyle, Window};
 use ui::{CommonAnimationExt, Disclosure, Divider, DividerColor, Tooltip, prelude::*};
@@ -26,7 +26,7 @@ pub struct TerminalToolHeader {
     failed: bool,
     exit_code: Option<i64>,
     sandbox_warning: Option<TerminalSandboxWarning>,
-    on_toggle_expand: Option<ClickHandler>,
+    on_toggle_expand: Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>>,
     on_stop: Option<ClickHandler>,
     stop_description: SharedString,
     command_slot: Option<AnyElement>,
@@ -97,7 +97,7 @@ impl TerminalToolHeader {
         mut self,
         handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
-        self.on_toggle_expand = Some(Box::new(handler));
+        self.on_toggle_expand = Some(Rc::new(handler));
         self
     }
 
@@ -162,14 +162,20 @@ impl RenderOnce for TerminalToolHeader {
             .gap_1()
             .justify_between()
             .rounded_t_md()
-            // The expand toggle sits on the left, like a tool call group's.
-            .child(
-                Disclosure::new(child_id("disclosure"), is_expanded)
-                    .opened_icon(IconName::ChevronUp)
-                    .closed_icon(IconName::ChevronDown)
-                    .visible_on_hover(&hover_group)
-                    .when_some(on_toggle_expand, |this, handler| this.on_click(handler)),
-            )
+            // The whole row toggles, with the arrow on the left, like a tool call
+            // group's line.
+            .debug_selector(|| "terminal-tool-header".into())
+            .when_some(on_toggle_expand, |row, handler| {
+                row.cursor_pointer()
+                    .hover(|style| style.bg(cx.theme().colors().element_hover))
+                    .child(
+                        Disclosure::new(child_id("disclosure"), is_expanded).on_click({
+                            let handler = handler.clone();
+                            move |event, window, cx| handler(event, window, cx)
+                        }),
+                    )
+                    .on_click(move |event, window, cx| handler(event, window, cx))
+            })
             .child(
                 div().w_full().min_w_0().overflow_hidden().child(
                     Label::new(working_dir)
