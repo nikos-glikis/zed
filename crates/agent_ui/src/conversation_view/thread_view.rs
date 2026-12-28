@@ -8461,6 +8461,49 @@ fn sandbox_network_rows(network: &SandboxNetPolicy) -> Vec<SandboxRow> {
 }
 
 impl ThreadView {
+    /// A button over the thread's lower edge that goes to the latest message, while
+    /// it is scrolled up.
+    fn render_scroll_to_latest(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        let list_state = &self.list_state;
+        let is_scrolled_up = !list_state.is_following_tail()
+            && list_state.max_offset_for_scrollbar().y > px(0.)
+            && list_state.is_scrolled_to_end() != Some(true);
+        let focus_handle = self.focus_handle.clone();
+        is_scrolled_up.then(|| {
+            // In the middle: "Scroll to Top" shows in the corner once at the end,
+            // where a second click would hit it.
+            h_flex()
+                .absolute()
+                .bottom_2()
+                .w_full()
+                .justify_center()
+                .child(
+                    div()
+                        .debug_selector(|| "scroll-to-latest".into())
+                        .occlude()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(cx.theme().colors().border)
+                        .bg(cx.theme().colors().elevated_surface_background)
+                        .shadow_sm()
+                        .child(
+                            IconButton::new("scroll-to-latest", IconName::ArrowDown)
+                                .icon_size(IconSize::Small)
+                                .style(ButtonStyle::Transparent)
+                                .tooltip(move |_, cx| {
+                                    Tooltip::for_action_in(
+                                        "Scroll to Latest Message",
+                                        &ScrollOutputToBottom,
+                                        &focus_handle,
+                                        cx,
+                                    )
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| this.scroll_to_end(cx))),
+                        ),
+                )
+        })
+    }
+
     fn render_entries(&mut self, cx: &mut Context<Self>) -> List {
         let max_content_width = AgentSettings::get_global(cx).max_content_width;
         let centered_container = move |content: AnyElement| {
@@ -9507,7 +9550,7 @@ impl ThreadView {
     }
 
     pub fn scroll_to_end(&mut self, cx: &mut Context<Self>) {
-        self.list_state.scroll_to_end();
+        self.list_state.set_follow_mode(gpui::FollowMode::Tail);
         cx.notify();
     }
 
@@ -15606,6 +15649,7 @@ impl Render for ThreadView {
                         .relative()
                         .child(self.render_entries(cx))
                         .child(agent_wheel_zoom())
+                        .children(self.render_scroll_to_latest(cx))
                         .vertical_scrollbar_for(&list_state, window, cx)
                         .into_any()
                 } else {

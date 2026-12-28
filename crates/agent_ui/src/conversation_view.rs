@@ -18192,6 +18192,59 @@ pub(crate) mod tests {
         }
     }
 
+    #[gpui::test]
+    async fn test_scroll_to_latest_button(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+        let mut say = |lines: usize, cx: &mut VisualTestContext| {
+            thread.update(cx, |thread, cx| {
+                thread
+                    .handle_session_update(
+                        acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new(
+                            "a line\n\n".repeat(lines).into(),
+                        )),
+                        cx,
+                    )
+                    .expect("message");
+            });
+            // The text shows bit by bit.
+            for _ in 0..20 {
+                cx.executor().advance_clock(Duration::from_secs(1));
+                cx.run_until_parked();
+            }
+        };
+        let button = |cx: &mut VisualTestContext| cx.debug_bounds("scroll-to-latest");
+        say(1, cx);
+        assert!(button(cx).is_none(), "nothing to scroll");
+        say(200, cx);
+        assert!(button(cx).is_none(), "at the latest message");
+
+        let thread_bounds = thread_view.read_with(cx, |view, _| view.list_state.viewport_bounds());
+        cx.simulate_event(gpui::ScrollEvent {
+            position: thread_bounds.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(500.))),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        cx.run_until_parked();
+        let shown = button(cx).expect("scrolled up");
+        assert!(shown.bottom() < thread_bounds.bottom() && shown.right() < thread_bounds.right());
+
+        cx.simulate_click(shown.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(button(cx).is_none());
+        say(50, cx);
+        thread_view.read_with(cx, |view, _| {
+            assert!(view.list_state.is_following_tail());
+            assert_eq!(view.list_state.is_scrolled_to_end(), Some(true));
+        });
+    }
+
     /// A long output scrolls in a box: from its end for a command, else from
     /// its start. The thread scrolls once the box can't, and a button or a
     /// search shows all of it.
