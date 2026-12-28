@@ -961,6 +961,9 @@ enum ThreadControlsPosition {
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum ToolCallLayout {
     Standalone,
+    /// As `Standalone`, under the line of its tool call, which names it, has its
+    /// time and stop button, and closes it.
+    UnderLine,
     Embedded,
     Floating,
 }
@@ -971,10 +974,14 @@ impl ToolCallLayout {
     /// list *and* in the floating awaiting-permission row).
     fn id_str(self) -> &'static str {
         match self {
-            ToolCallLayout::Standalone => "standalone",
+            ToolCallLayout::Standalone | ToolCallLayout::UnderLine => "standalone",
             ToolCallLayout::Embedded => "embedded",
             ToolCallLayout::Floating => "floating",
         }
+    }
+
+    fn is_in_list(self) -> bool {
+        matches!(self, ToolCallLayout::Standalone | ToolCallLayout::UnderLine)
     }
 }
 
@@ -8863,36 +8870,46 @@ impl ThreadView {
                 // lists them a line each, and each line opens its card.
                 'tool_call: {
                     let mut group_header = None;
+                    let mut line = None;
+                    let mut layout = ToolCallLayout::Standalone;
                     if let Some((range, group_id)) =
                         tool_call_group(self.thread.read(cx).entries(), entry_ix, cx)
                     {
                         let group_open = self.is_tool_call_group_open(&range, &group_id, cx);
-                        // A single tool call that the settings open shows only its card.
-                        let only_card =
-                            group_open && !self.expanded_tool_call_groups.contains(&group_id);
-                        group_header = (range.start == entry_ix && !only_card).then(|| {
+                        let is_alone = self.tool_calls_in(&range, cx).count() == 1;
+                        let is_expanded = self
+                            .entry_view_state
+                            .read(cx)
+                            .is_tool_call_expanded(&tool_call.id);
+                        let needs_permission = self
+                            .render_generic_tool_permissions(
+                                self.thread.read(cx).session_id(),
+                                tool_call,
+                                cx,
+                            )
+                            .is_some();
+                        group_header = (range.start == entry_ix).then(|| {
                             self.render_tool_call_group_header(range, group_id, group_open, cx)
                         });
-                        let card_open = ((group_open || is_tool_call_running(tool_call))
-                            && self
-                                .entry_view_state
-                                .read(cx)
-                                .is_tool_call_expanded(&tool_call.id))
-                            || self
-                                .render_generic_tool_permissions(
-                                    self.thread.read(cx).session_id(),
+                        // The line stays as it is when its card opens under it.
+                        if group_open && !needs_permission {
+                            layout = ToolCallLayout::UnderLine;
+                            line = (!is_alone).then(|| {
+                                self.render_grouped_tool_call_line(
+                                    entry_ix,
                                     tool_call,
+                                    is_expanded,
                                     cx,
                                 )
-                                .is_some();
-                        if !card_open {
-                            let line = group_open.then(|| {
-                                self.render_grouped_tool_call_line(entry_ix, tool_call, cx)
                             });
+                        }
+                        let card_open = needs_permission
+                            || (is_expanded && (group_open || is_tool_call_running(tool_call)));
+                        if !card_open {
                             break 'tool_call v_flex()
                                 .w_full()
                                 .children(group_header)
-                                .children(line)
+                                .children(line.map(|line| div().w_full().pl_5().child(line)))
                                 .into_any();
                         }
                     }
@@ -8902,7 +8919,7 @@ impl ThreadView {
                         entry_ix,
                         tool_call,
                         &self.focus_handle(cx),
-                        ToolCallLayout::Standalone,
+                        layout,
                         window,
                         cx,
                     );
@@ -8917,10 +8934,17 @@ impl ThreadView {
                     } else {
                         tool_call.into_any()
                     };
-                    match group_header {
-                        Some(header) => v_flex().w_full().child(header).child(tool_call).into_any(),
-                        None => tool_call,
-                    }
+                    v_flex()
+                        .w_full()
+                        .children(group_header)
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .when(line.is_some(), |this| this.pl_5())
+                                .children(line)
+                                .child(tool_call),
+                        )
+                        .into_any()
                 }
             }
             AgentThreadEntry::Elicitation(elicitation_id) => {
@@ -10521,7 +10545,33 @@ impl ThreadView {
         }
         self.materialize_tool_call_views(entry_ix, window, cx);
         self.refresh_thread_search(window, cx);
+        self.hold_line(entry_ix..entry_ix + 1, window, cx);
+    }
+
+    /// Keeps a clicked line where it is while the entries under it, `range`, open
+    /// or close: at its end, the thread would follow its end instead. What opens
+    /// out of view still scrolls in, as far as the line stays in view.
+    fn hold_line(&mut self, range: Range<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        self.list_state.pause_following_tail();
+        self.list_state.remeasure_items(range.clone());
         cx.notify();
+        // The new heights are known after the next frame.
+        cx.on_next_frame(window, move |_, window, cx| {
+            cx.on_next_frame(window, move |this, _, cx| {
+                let list = &this.list_state;
+                let line = list.bounds_for_item(range.start);
+                let last = list.bounds_for_item(range.end.saturating_sub(1));
+                if let Some((line, last)) = line.zip(last) {
+                    let viewport = list.viewport_bounds();
+                    let hidden = last.bottom() - viewport.bottom();
+                    let distance = hidden.min(line.top() - viewport.top());
+                    if distance > px(0.) {
+                        list.scroll_by(distance);
+                        cx.notify();
+                    }
+                }
+            });
+        });
     }
 
     /// Closes a closed tool call's group too when it holds nothing else: open, it
@@ -10673,10 +10723,27 @@ impl ThreadView {
         ));
         let border_color = cx.theme().colors().border.opacity(0.6);
 
-        let working_dir = working_dir
-            .as_ref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "current directory".to_string());
+        let is_under_line = layout == ToolCallLayout::UnderLine;
+        let working_dir = if is_under_line {
+            // Only a folder that isn't the agent's own is worth a row.
+            let work_dirs = self.thread.read(cx).work_dirs();
+            let elsewhere = working_dir.as_ref().filter(|dir| {
+                !work_dirs.is_some_and(|dirs| dirs.paths().iter().any(|own| own == *dir))
+            });
+            let exit_code = output
+                .and_then(|output| output.exit_status.exit_code)
+                .filter(|_| command_failed);
+            elsewhere
+                .map(|dir| dir.display().to_string())
+                .into_iter()
+                .chain(exit_code.map(|code| format!("exited with code {code}")))
+                .join(" · ")
+        } else {
+            working_dir
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "current directory".to_string())
+        };
 
         let is_expanded = self
             .entry_view_state
@@ -10730,7 +10797,7 @@ impl ThreadView {
             .entry(entry_ix)
             .and_then(|entry| entry.terminal(terminal));
 
-        let is_standalone = layout == ToolCallLayout::Standalone;
+        let is_standalone = layout.is_in_list();
         let has_content_below = (is_expanded && terminal_view.is_some()) || needs_confirmation;
 
         let header = TerminalToolHeader::new(
@@ -10740,12 +10807,16 @@ impl ThreadView {
             is_expanded,
         )
         .rounded_corners(is_standalone, is_standalone && !has_content_below)
-        .elapsed(time_elapsed)
-        .running(!command_finished && !needs_confirmation)
-        .on_toggle_expand(cx.listener({
-            let id = tool_call.id.clone();
-            move |this, _event, window, cx| this.toggle_tool_call(&id, entry_ix, window, cx)
-        }))
+        .under_line(is_under_line)
+        .when(!is_under_line, |header| {
+            header
+                .elapsed(time_elapsed)
+                .running(!command_finished && !needs_confirmation)
+                .on_toggle_expand(cx.listener({
+                    let id = tool_call.id.clone();
+                    move |this, _event, window, cx| this.toggle_tool_call(&id, entry_ix, window, cx)
+                }))
+        })
         .when(
             terminal_data.is_process_backed() || terminal_data.can_cancel(),
             |header| {
@@ -10808,7 +10879,7 @@ impl ThreadView {
         });
 
         v_flex()
-            .when(layout == ToolCallLayout::Standalone, |this| {
+            .when(layout.is_in_list(), |this| {
                 this.my_1p5()
                     .mx_5()
                     .border_1()
@@ -11070,21 +11141,15 @@ impl ThreadView {
             .or_else(|| tool_calls.clone().last())
             .map(|tool_call| tool_call_line_text(tool_call, &self.project, cx))
             .unwrap_or_default();
-        let running_terminal = running.and_then(|tool_call| {
-            tool_call
-                .terminals()
-                .find(|terminal| terminal.read(cx).output().is_none())
-        });
-        let elapsed = running_terminal
-            .map(|terminal| terminal.read(cx).started_at().elapsed())
-            .filter(|elapsed| *elapsed > ELAPSED_DISPLAY_THRESHOLD);
-        let stoppable = running_terminal
-            .filter(|terminal| {
-                let terminal = terminal.read(cx);
-                terminal.is_process_backed() || terminal.can_cancel()
-            })
-            .cloned();
         let count = tool_calls.clone().count();
+        let status_of = if count == 1 {
+            tool_calls.clone().next()
+        } else {
+            running
+        };
+        let status = status_of.map(|tool_call| {
+            self.render_tool_call_line_status(range.start, tool_call, expanded && count == 1, cx)
+        });
         let edit = tool_calls.clone().next().filter(|call| is_file_edit(call));
         let changed_files = tool_calls
             .clone()
@@ -11218,37 +11283,13 @@ impl ThreadView {
                 edited_paths.filter(|paths| !paths.is_empty()),
                 |header, paths| header.tooltip(Tooltip::text(paths)),
             )
-            .when_some(elapsed, |header, elapsed| {
-                header.child(
-                    Label::new(format!("({})", duration_alt_display(elapsed)))
-                        .size(LabelSize::Small)
-                        .color(Color::Muted),
-                )
-            })
-            .when(running.is_some(), |header| {
-                header.child(
-                    Icon::new(IconName::LoadCircle)
-                        .size(IconSize::Small)
-                        .color(Color::Muted)
-                        .with_rotate_animation(2),
-                )
-            })
-            .when_some(stoppable, |header, terminal| {
-                header.child(
-                    IconButton::new(("stop-tool-call", range.start), IconName::Stop)
-                        .icon_size(IconSize::Small)
-                        .icon_color(Color::Error)
-                        .tooltip(Tooltip::text("Stop This Command"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.stop_terminal(&terminal, cx);
-                        })),
-                )
-            })
+            .children(status)
             .on_click(cx.listener(move |this, _, window, cx| {
-                let opened = !this.expanded_tool_call_groups.remove(&group_id);
+                let opened = !expanded;
                 if opened {
                     this.expanded_tool_call_groups.insert(group_id.clone());
+                } else {
+                    this.expanded_tool_call_groups.remove(&group_id);
                 }
                 // A single tool call opens and closes with its card.
                 if count == 1 {
@@ -11261,42 +11302,124 @@ impl ThreadView {
                     });
                     this.materialize_tool_call_views(range.start, window, cx);
                 }
-                this.list_state.remeasure_items(range.clone());
-                cx.notify();
+                this.hold_line(range.clone(), window, cx);
             }))
             .into_any()
     }
 
-    /// A tool call in an open group, one line until clicked open into its card.
+    /// What ends a tool call's line: how long its command took or runs, a
+    /// spinner and a stop button while it works, and with the card open a button
+    /// for its file.
+    fn render_tool_call_line_status(
+        &self,
+        entry_ix: usize,
+        tool_call: &ToolCall,
+        is_open: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let is_running = is_tool_call_running(tool_call)
+            && self.thread.read(cx).status() == ThreadStatus::Generating;
+        // A command in the background still runs when its tool call is done.
+        let running_terminal = tool_call.terminals().find(|terminal| {
+            let terminal = terminal.read(cx);
+            terminal.output().is_none() && (is_running || terminal.display_state().is_some())
+        });
+        let elapsed = running_terminal
+            .map(|terminal| terminal.read(cx).started_at().elapsed())
+            .or_else(|| {
+                let terminal = tool_call.terminals().next()?.read(cx);
+                let ended_at = terminal.output()?.ended_at;
+                Some(ended_at.duration_since(terminal.started_at()))
+            })
+            .filter(|elapsed| *elapsed > ELAPSED_DISPLAY_THRESHOLD);
+        let stoppable = running_terminal
+            .filter(|terminal| {
+                let terminal = terminal.read(cx);
+                terminal.is_process_backed() || terminal.can_cancel()
+            })
+            .cloned();
+        h_flex()
+            .flex_none()
+            .gap_1p5()
+            .when_some(elapsed, |status, elapsed| {
+                status.child(
+                    Label::new(format!("({})", duration_alt_display(elapsed)))
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                )
+            })
+            .when(is_running || running_terminal.is_some(), |status| {
+                status.child(
+                    Icon::new(IconName::LoadCircle)
+                        .size(IconSize::Small)
+                        .color(Color::Muted)
+                        .with_rotate_animation(2),
+                )
+            })
+            .when_some(stoppable, |status, terminal| {
+                status.child(
+                    IconButton::new(("stop-tool-call", entry_ix), IconName::Stop)
+                        .icon_size(IconSize::Small)
+                        .icon_color(Color::Error)
+                        .tooltip(Tooltip::text("Stop This Command"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.stop_terminal(&terminal, cx);
+                        })),
+                )
+            })
+            .when(is_open && tool_call.locations.len() == 1, |status| {
+                status.child(
+                    IconButton::new(("open-tool-call-file", entry_ix), IconName::ArrowUpRight)
+                        .icon_size(IconSize::Small)
+                        .icon_color(Color::Muted)
+                        .tooltip(Tooltip::text("Go to File"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.open_tool_call_location(entry_ix, 0, window, cx);
+                        })),
+                )
+            })
+    }
+
+    /// A tool call's line in an open group. Its card opens under it.
     fn render_grouped_tool_call_line(
         &self,
         entry_ix: usize,
         tool_call: &ToolCall,
+        is_open: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
         let id = tool_call.id.clone();
+        let failed = tool_call_failed(tool_call, cx);
         h_flex()
             .id(("grouped-tool-call", entry_ix))
+            .debug_selector(|| format!("grouped-tool-call-{}", id.0))
+            .h_6()
             .min_w_0()
-            .ml_10()
-            .mr_5()
+            .mx_5()
             .px_1()
             .gap_1p5()
             .rounded_sm()
             .cursor_pointer()
             .hover(|style| style.bg(cx.theme().colors().element_hover))
             .child(
-                Icon::new(if tool_call_failed(tool_call, cx) {
+                Icon::new(if is_open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .size(IconSize::Small)
+                .color(Color::Muted),
+            )
+            .child(
+                Icon::new(if failed {
                     IconName::Close
                 } else {
                     tool_kind_icon(tool_call.kind())
                 })
                 .size(IconSize::Small)
-                .color(if tool_call_failed(tool_call, cx) {
-                    Color::Error
-                } else {
-                    Color::Muted
-                }),
+                .color(if failed { Color::Error } else { Color::Muted }),
             )
             .child(
                 Label::new(tool_call_line_text(tool_call, &self.project, cx))
@@ -11308,13 +11431,9 @@ impl ThreadView {
                 ("grouped-edit-stat", entry_ix),
                 edited_row_counts(tool_call, cx),
             ))
+            .child(self.render_tool_call_line_status(entry_ix, tool_call, is_open, cx))
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.entry_view_state.update(cx, |state, _cx| {
-                    state.expand_tool_call(id.clone());
-                });
-                this.materialize_tool_call_views(entry_ix, window, cx);
-                this.list_state.remeasure_items(entry_ix..entry_ix + 1);
-                cx.notify();
+                this.toggle_tool_call(&id, entry_ix, window, cx);
             }))
             .into_any()
     }
@@ -11742,13 +11861,16 @@ impl ThreadView {
                     this.child(
                         self.render_collapsible_command(
                             card_header_id.clone(),
-                            Some(header.into_any_element()),
+                            (layout != ToolCallLayout::UnderLine)
+                                .then(|| header.into_any_element()),
                             tool_call.label.clone(),
                             window,
                             cx,
                         )
                         .bg(self.tool_card_header_bg(cx)),
                     )
+                } else if layout == ToolCallLayout::UnderLine {
+                    this
                 } else {
                     this.child(
                         h_flex()
@@ -11922,6 +12044,12 @@ impl ThreadView {
                     this.my_1p5()
                         .rounded_md()
                         .border_1()
+                        // A diff has its own top border.
+                        .when(
+                            layout == ToolCallLayout::UnderLine
+                                && tool_call.diffs().next().is_some(),
+                            |this| this.border_t_0(),
+                        )
                         .when(failed_or_canceled, |this| this.border_dashed())
                         .border_color(self.tool_card_border_color(cx))
                         .bg(cx.theme().colors().editor_background)
@@ -11930,7 +12058,7 @@ impl ThreadView {
                     this.my_1()
                 }
             })
-            .when(layout == ToolCallLayout::Standalone, |this| {
+            .when(layout.is_in_list(), |this| {
                 this.map(|this| {
                     if has_location && !use_card_layout {
                         this.ml_4()

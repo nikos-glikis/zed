@@ -18192,66 +18192,108 @@ pub(crate) mod tests {
         }
     }
 
-    /// The whole header of a tool call's card closes it, but the file name in it
-    /// opens the file.
+    /// A tool call opens under its line, which stays as it is and closes it: the
+    /// group's line for a single one, else its own.
     #[gpui::test]
-    async fn test_tool_call_header_closes_the_card(cx: &mut TestAppContext) {
+    async fn test_tool_call_opens_under_its_line(cx: &mut TestAppContext) {
         init_test(cx);
         for kind in [acp_v2::ToolKind::Read, acp_v2::ToolKind::Execute] {
+            for (count, line) in [(1, "tool-call-group-0"), (2, "grouped-tool-call-0")] {
+                let (conversation_view, cx) =
+                    setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx)
+                        .await;
+                add_to_workspace_with_size(conversation_view.clone(), true, cx);
+                let thread_view = active_thread(&conversation_view, cx);
+                let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+                thread.update(cx, |thread, cx| {
+                    for id in 0..count {
+                        let call = acp_v2::ToolCallUpdate::new(id.to_string())
+                            .title("call")
+                            .kind(kind.clone())
+                            .content(vec!["output".into()])
+                            .locations(vec![acp_v2::ToolCallLocation::new("a.rs")])
+                            .status(acp_v2::ToolCallStatus::Completed);
+                        thread.upsert_wire_tool_call(call, cx).expect("tool call");
+                    }
+                });
+                cx.run_until_parked();
+                let mut click = |selector: &'static str| {
+                    let bounds = cx.debug_bounds(selector).expect(selector);
+                    cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+                    cx.run_until_parked();
+                    let card = cx.debug_bounds("tool-call-0-standalone");
+                    (bounds, card, cx.debug_bounds("tool-call-header").is_some())
+                };
+                if count > 1 {
+                    click("tool-call-group-0");
+                }
+                let (closed, card, has_header) = click(line);
+                let card = card.expect("open");
+                assert!(card.top() >= closed.bottom(), "under the line");
+                assert!(!has_header, "the line is the only one");
+                let (open, card, _) = click(line);
+                assert_eq!(open, closed);
+                assert!(card.is_none(), "closed");
+                assert_eq!(click(line).0, closed);
+            }
+        }
+    }
+
+    /// At the end of a long thread the clicked line stays where it is, unless
+    /// what opens under it would be out of view.
+    #[gpui::test]
+    async fn test_opened_tool_call_holds_its_line(cx: &mut TestAppContext) {
+        init_test(cx);
+        for lines_after in [30, 0] {
             let (conversation_view, cx) =
                 setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
             add_to_workspace_with_size(conversation_view.clone(), true, cx);
             let thread_view = active_thread(&conversation_view, cx);
             let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
-            let is_read = kind == acp_v2::ToolKind::Read;
-            thread.update(cx, |thread, cx| {
-                let mut call = acp_v2::ToolCallUpdate::new("call")
-                    .title("call")
-                    .kind(kind)
-                    .content(vec!["output".into()])
-                    .status(acp_v2::ToolCallStatus::Completed);
-                if is_read {
-                    call = call.locations(vec![acp_v2::ToolCallLocation::new("a.rs")]);
+            let say = |lines: usize, cx: &mut VisualTestContext| {
+                thread.update(cx, |thread, cx| {
+                    let text = "a line\n\n".repeat(lines);
+                    let chunk = acp_v1::ContentChunk::new(text.into());
+                    thread
+                        .handle_session_update(acp_v1::SessionUpdate::AgentMessageChunk(chunk), cx)
+                        .expect("message");
+                });
+                // The text shows bit by bit.
+                for _ in 0..20 {
+                    cx.executor().advance_clock(Duration::from_secs(1));
+                    cx.run_until_parked();
                 }
+            };
+            say(100, cx);
+            thread.update(cx, |thread, cx| {
+                let call = acp_v2::ToolCallUpdate::new("call")
+                    .title("call")
+                    .kind(acp_v2::ToolKind::Execute)
+                    .content(vec!["output\n\n".repeat(10).into()])
+                    .status(acp_v2::ToolCallStatus::Completed);
                 thread.upsert_wire_tool_call(call, cx).expect("tool call");
             });
-            let open = |cx: &mut VisualTestContext| {
-                let line = cx.debug_bounds("tool-call-group-call").expect("line");
-                cx.simulate_click(line.center(), gpui::Modifiers::default());
+            if lines_after > 0 {
+                say(lines_after, cx);
+            }
+            cx.run_until_parked();
+
+            let line = |cx: &mut VisualTestContext| {
+                cx.debug_bounds("tool-call-group-call").expect("the line")
+            };
+            let before = line(cx);
+            cx.simulate_click(before.center(), gpui::Modifiers::default());
+            for _ in 0..3 {
+                cx.update(|window, cx| window.simulate_next_frame(cx));
                 cx.run_until_parked();
-                cx.debug_bounds("tool-call-header").expect("a header")
-            };
-            let is_open = |cx: &mut VisualTestContext| {
-                thread_view.read_with(cx, |view, cx| {
-                    view.entry_view_state
-                        .read(cx)
-                        .is_tool_call_expanded(&"call".into())
-                })
-            };
-
-            let header = open(cx);
-            let right = point(header.right() - px(20.), header.center().y);
-            cx.simulate_click(right, gpui::Modifiers::default());
-            assert!(!is_open(cx), "the header's empty part");
-            thread_view.read_with(cx, |view, cx| {
-                let entries = view.thread.read(cx).entries();
-                let (range, id) = tool_call_group(entries, 0, cx).expect("a group");
-                assert!(
-                    !view.is_tool_call_group_open(&range, &id, cx),
-                    "one line is left"
-                );
-            });
-
-            let header = open(cx);
-            let arrow = point(header.left() + px(10.), header.center().y);
-            cx.simulate_click(arrow, gpui::Modifiers::default());
-            assert!(!is_open(cx), "the arrow");
-
-            if is_read {
-                open(cx);
-                let name = cx.debug_bounds("open-tool-call-location").expect("name");
-                cx.simulate_click(name.center(), gpui::Modifiers::default());
-                assert!(is_open(cx), "the file name");
+            }
+            let list = thread_view.read_with(cx, |view, _| view.list_state.clone());
+            let card = cx.debug_bounds("tool-call-call-standalone").expect("open");
+            if lines_after > 0 {
+                assert_eq!(line(cx), before);
+            } else {
+                assert!(card.bottom() <= list.viewport_bounds().bottom(), "in view");
+                assert!(line(cx).top() >= list.viewport_bounds().top());
             }
         }
     }

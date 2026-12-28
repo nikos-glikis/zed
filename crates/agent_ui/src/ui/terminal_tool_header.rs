@@ -32,6 +32,7 @@ pub struct TerminalToolHeader {
     command_slot: Option<AnyElement>,
     rounded_top: bool,
     rounded_bottom: bool,
+    under_line: bool,
 }
 
 impl TerminalToolHeader {
@@ -58,12 +59,20 @@ impl TerminalToolHeader {
             command_slot: None,
             rounded_top: false,
             rounded_bottom: false,
+            under_line: false,
         }
     }
 
     pub fn rounded_corners(mut self, top: bool, bottom: bool) -> Self {
         self.rounded_top = top;
         self.rounded_bottom = bottom;
+        self
+    }
+
+    /// The card belongs to a line above it, which names it and closes it. Its own
+    /// top row shows only when it has something to say.
+    pub fn under_line(mut self, under_line: bool) -> Self {
+        self.under_line = under_line;
         self
     }
 
@@ -143,7 +152,13 @@ impl RenderOnce for TerminalToolHeader {
             command_slot,
             rounded_top,
             rounded_bottom,
+            under_line,
         } = self;
+        let show_row = !under_line
+            || !working_dir.is_empty()
+            || truncated_tooltip.is_some()
+            || failed
+            || sandbox_warning.is_some();
 
         let child_id = |name: &str| format!("terminal-tool-{name}-{id}");
 
@@ -156,7 +171,7 @@ impl RenderOnce for TerminalToolHeader {
         let header_row = h_flex()
             .id(child_id("header"))
             .pt_1()
-            .pl_1()
+            .map(|row| if under_line { row.pl_1p5() } else { row.pl_1() })
             .pr_1()
             .flex_none()
             .gap_1()
@@ -275,7 +290,7 @@ impl RenderOnce for TerminalToolHeader {
             .bg(header_bg)
             .when(rounded_top, |header| header.rounded_t_md())
             .when(rounded_bottom, |header| header.rounded_b_md())
-            .child(header_row)
+            .when(show_row, |header| header.child(header_row))
             .children(command_slot)
     }
 }

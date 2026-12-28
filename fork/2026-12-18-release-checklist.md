@@ -87,7 +87,7 @@ Use a copy of your data for the first run of a new build: `zed --user-data-dir <
 - [ ] Space tooltip: folders with git branches, what runs in it.
 - [ ] Hide an agent session and a space (right-click): "N hidden" and "N hidden spaces" lines, unfolding, Unhide; search finds them; still hidden after a restart; a hidden agent session that finishes while another is on screen comes back (2026-12-27).
 - [ ] The agents list: the one you open goes first, one that finishes on its own doesn't; its "N hidden" line; same order after a restart (2026-12-28).
-- [ ] Close an open command, a read and an edit by clicking the empty part of their top line; the file name on it opens the file (2026-12-28).
+- [ ] Open and close a single command, one of several commands, a read and an edit: the clicked line stays the same and in place, also at the end of a long chat; ↗ goes to the file; a command that failed shows its exit code in the box (2026-12-28).
 - [ ] Scroll a chat up: the ↓ button shows; click it while the agent writes: at the end, following, and the button is gone (2026-12-28).
 - [ ] Open a command with a long output: a box of about 20 lines at its end; the wheel scrolls it, then the chat; the corner button shows all and back. Also one over 1,000 lines, and a long file read (from its start) (2026-12-28).
 - [ ] Hover an agent session: "Working now" while it works, then "Last active …"; opening another one doesn't give it a time; still there after a restart (2026-12-28).
