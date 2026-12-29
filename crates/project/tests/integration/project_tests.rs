@@ -19023,6 +19023,72 @@ async fn test_git_repository_status(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_submodule_changes_reach_the_containing_repository(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+    cx.executor().allow_parking();
+
+    let root = TempTree::new(json!({
+        "project": {
+            "submodule": {
+                "a.txt": "a",
+            },
+        },
+    }));
+    let work_dir = root.path().join("project");
+    let submodule_dir = work_dir.join("submodule");
+    git_init(&submodule_dir);
+    git_add("a.txt", &submodule_dir);
+    git_commit("Submodule commit", &submodule_dir);
+    git_init(&work_dir);
+    git_add("submodule", &work_dir);
+    git_commit("Add submodule", &work_dir);
+
+    let project = Project::test(RealFs::new(None, cx.executor()), [work_dir.as_path()], cx).await;
+    let tree = project.read_with(cx, |project, cx| project.worktrees(cx).next().unwrap());
+
+    let assert_changed = async |changed: bool, cx: &mut gpui::TestAppContext| {
+        tree.flush_fs_events(cx).await;
+        // The second round is for the containing repository.
+        for _ in 0..2 {
+            project
+                .update(cx, |project, cx| project.git_scans_complete(cx))
+                .await;
+            cx.executor().run_until_parked();
+        }
+        project.read_with(cx, |project, cx| {
+            let repository = project
+                .repositories(cx)
+                .values()
+                .find(|repository| {
+                    repository.read(cx).work_directory_abs_path.file_name()
+                        == Some(std::ffi::OsStr::new("project"))
+                })
+                .unwrap();
+            let paths = repository
+                .read(cx)
+                .cached_status()
+                .map(|entry| entry.repo_path)
+                .collect::<Vec<_>>();
+            let expected = changed.then(|| repo_path("submodule"));
+            assert_eq!(paths, expected.into_iter().collect::<Vec<_>>());
+        });
+    };
+    assert_changed(false, cx).await;
+
+    std::fs::write(submodule_dir.join("a.txt"), "changed").unwrap();
+    assert_changed(true, cx).await;
+
+    std::fs::write(submodule_dir.join("a.txt"), "a").unwrap();
+    assert_changed(false, cx).await;
+
+    git_cmd(&submodule_dir)
+        .args(["commit", "--allow-empty", "-m", "Only a commit"])
+        .output()
+        .unwrap();
+    assert_changed(true, cx).await;
+}
+
+#[gpui::test]
 async fn test_git_repository_status_removes_directory_descendants(cx: &mut gpui::TestAppContext) {
     init_test(cx);
     cx.executor().allow_parking();

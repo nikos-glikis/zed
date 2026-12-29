@@ -148,6 +148,7 @@ Use a copy of your data for the first run of a new build: `zed --user-data-dir <
 - [ ] Back/forward (mouse buttons): file → agent session → back to the file → forward to the agent. Agent A → B → back to A. The mouse buttons work with focus in the panel. A closed session is skipped.
 - [ ] In a repository with a changed submodule: it has a branch icon in the Git panel; a click and Enter both show the submodule's own changes, without an error; `← <repository>` goes back, from Changes and from History.
 - [ ] The submodule's row shows its branch and the number of commits and changed files, "back" for an older commit, and follows a commit or a branch change made in a terminal. Hovering lists the commits (2026-12-24).
+- [ ] Editing a file in a submodule without changes makes the submodule appear in the outer repository within a few seconds, and undoing the edit removes it (2026-12-29).
 - [ ] Open more tabs than fit: their number shows left of the `+`, also in a pane without focus; click it: the list opens below it, with file names in full, also for files in deep folders; type a name, Enter goes there.
 - [ ] Follow an agent (crosshair) through several files: one italic tab changes. Type in it: it stays, and the next file gets a new one.
 - [ ] Open three files of one language from another repository: one server process for them, and go to definition works between them.

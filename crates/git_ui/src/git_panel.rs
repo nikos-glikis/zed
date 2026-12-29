@@ -3170,30 +3170,11 @@ impl GitPanel {
 
     /// The closest repository whose folder contains the active one's.
     fn containing_repository(&self, cx: &App) -> Option<Entity<Repository>> {
-        let active_path = &self
-            .active_repository
-            .as_ref()?
-            .read(cx)
-            .work_directory_abs_path;
-        let depth = |repository: &Entity<Repository>| {
-            repository
-                .read(cx)
-                .work_directory_abs_path
-                .components()
-                .count()
-        };
         self.project
             .read(cx)
             .git_store()
             .read(cx)
-            .repositories()
-            .values()
-            .filter(|repository| {
-                let path = &repository.read(cx).work_directory_abs_path;
-                path != active_path && active_path.starts_with(path)
-            })
-            .max_by_key(|repository| depth(repository))
-            .cloned()
+            .containing_repository(self.active_repository.as_ref()?, cx)
     }
 
     fn switch_to_repository(

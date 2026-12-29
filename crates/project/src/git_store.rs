@@ -2684,11 +2684,67 @@ impl GitStore {
             self.refresh_diff_base_for_repo(id, cx);
         }
 
+        if matches!(
+            event,
+            RepositoryEvent::StatusesChanged | RepositoryEvent::HeadChanged
+        ) {
+            self.refresh_in_containing_repository(&repo, cx);
+        }
+
         cx.emit(GitStoreEvent::RepositoryUpdated(
             id,
             event.clone(),
             self.active_repo_id == Some(id),
         ))
+    }
+
+    /// The closest repository whose folder contains the given one's.
+    pub fn containing_repository(
+        &self,
+        repository: &Entity<Repository>,
+        cx: &App,
+    ) -> Option<Entity<Repository>> {
+        let inner_path = &repository.read(cx).work_directory_abs_path;
+        self.repositories
+            .values()
+            .filter(|repository| {
+                let path = &repository.read(cx).work_directory_abs_path;
+                path != inner_path && inner_path.starts_with(path)
+            })
+            .max_by_key(|repository| {
+                repository
+                    .read(cx)
+                    .work_directory_abs_path
+                    .components()
+                    .count()
+            })
+            .cloned()
+    }
+
+    /// A submodule is an entry in the repository around it, which isn't told
+    /// about changes to the submodule's own files and commits.
+    fn refresh_in_containing_repository(
+        &mut self,
+        repository: &Entity<Repository>,
+        cx: &mut Context<Self>,
+    ) {
+        let GitStoreState::Local { downstream, .. } = &self.state else {
+            return;
+        };
+        let updates_tx = downstream
+            .as_ref()
+            .map(|downstream| downstream.updates_tx.clone());
+        let Some(containing_repository) = self.containing_repository(repository, cx) else {
+            return;
+        };
+        let work_directory_abs_path = repository.read(cx).work_directory_abs_path.clone();
+        containing_repository.update(cx, |containing_repository, cx| {
+            if let Some(path) =
+                containing_repository.abs_path_to_repo_path(&work_directory_abs_path)
+            {
+                containing_repository.paths_changed(vec![path], updates_tx, cx);
+            }
+        });
     }
 
     fn on_jobs_updated(&mut self, _: Entity<Repository>, _: &JobsUpdated, cx: &mut Context<Self>) {
