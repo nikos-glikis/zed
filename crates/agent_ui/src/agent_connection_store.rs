@@ -9,7 +9,7 @@ use agent_servers::{AcpConnection, AcpDebugMessage, AcpV2Connection};
 use agent_servers::{AgentServer, AgentServerDelegate};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use collections::{HashMap, HashSet};
+use collections::HashMap;
 use futures::{FutureExt, future::Shared};
 use gpui::{App, AppContext, Context, Entity, EventEmitter, SharedString, Subscription, Task};
 
@@ -138,11 +138,23 @@ impl AgentConnectionStore {
     }
 
     /// Stops the agent servers no open thread uses. They start again when a
-    /// thread needs them.
-    pub fn stop_unused_connections(&mut self, in_use: &HashSet<Agent>, cx: &mut Context<Self>) {
+    /// thread needs them. `in_use` has each open thread's agent and, once it is
+    /// connected, its connection: an agent can have one for each folder.
+    pub fn stop_unused_connections(
+        &mut self,
+        in_use: &[(Agent, Option<Rc<dyn AgentConnection>>)],
+        cx: &mut Context<Self>,
+    ) {
         self.entries
             .retain(|(agent, _), entry| match entry.read(cx) {
-                AgentConnectionEntry::Connected(state) if !in_use.contains(agent) => {
+                AgentConnectionEntry::Connected(state)
+                    if !in_use.iter().any(|(used, connection)| {
+                        used == agent
+                            && connection
+                                .as_ref()
+                                .is_none_or(|used| Rc::ptr_eq(used, &state.connection))
+                    }) =>
+                {
                     state.connection.shutdown();
                     false
                 }
@@ -681,6 +693,28 @@ pub fn agent_folder(
     Some(match folder.strip_prefix("~/") {
         Some(rest) => util::paths::home_dir().join(rest),
         None => PathBuf::from(folder),
+    })
+}
+
+/// The lock Codex holds on a conversation while a client works on it, and some
+/// time after; `None` for other agents. A Codex that was killed leaves the file
+/// behind, unlocked: see `is_locked`.
+pub fn codex_lock(agent: &AgentId, conversation: &str, cx: &App) -> Option<PathBuf> {
+    (agent_servers::agent_logo(agent, cx) == Some(IconName::AiOpenAi)).then(|| {
+        agent_folder(&agent.0, &[], "CODEX_HOME", cx)
+            .unwrap_or_else(|| util::paths::home_dir().join(".codex"))
+            .join("thread-writer-locks")
+            .join(format!("{conversation}.lock"))
+    })
+}
+
+/// Whether a process holds the lock on `file`.
+pub fn is_locked(file: &Path) -> bool {
+    std::fs::File::open(file).is_ok_and(|file| {
+        matches!(
+            file.try_lock_shared(),
+            Err(std::fs::TryLockError::WouldBlock)
+        )
     })
 }
 

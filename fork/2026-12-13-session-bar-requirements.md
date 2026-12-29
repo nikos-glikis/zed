@@ -91,7 +91,7 @@ Herdr inside Zed.
     - An agent server (`codex-acp`, `claude-agent-acp`, …) no open thread uses is stopped. It starts again when a thread needs it.
     - Threads still loading, or that failed to, are listed in the bar (failed ones as errors) and have the toolbar ×.
 23. **One copy of a conversation (added 2026-12-13).** Two agent processes on one conversation behave differently per agent, as tested:
-    - Codex refuses a second writer (`<CODEX_HOME>/thread-writer-locks/<id>.lock`, released about a minute after the client closes).
+    - Codex refuses a second writer (`<CODEX_HOME>/thread-writer-locks/<id>.lock`, released about a minute after the client closes; at once for one Zed started, since 2026-12-29).
     - Claude Code accepts both: the copies drift apart, and on resume only the newest branch of the transcript survives, so turns are lost.
     - OpenCode keeps one conversation in its database; other copies' views go stale.
     - So: picking a thread in History that is already open in a loaded session (as a panel thread, or an agent CLI in a terminal, matched by conversation ID) shows it there instead of opening a second copy.

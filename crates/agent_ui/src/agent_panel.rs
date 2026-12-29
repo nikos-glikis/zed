@@ -4054,8 +4054,12 @@ impl AgentPanel {
             .conversation_views()
             .iter()
             .chain(self.draft_thread.as_ref())
-            .map(|view| view.read(cx).agent_key().clone())
-            .collect::<HashSet<_>>();
+            .map(|view| {
+                let view = view.read(cx);
+                let connection = view.as_connected().map(|state| state.connection().clone());
+                (view.agent_key().clone(), connection)
+            })
+            .collect::<Vec<_>>();
         self.connection_store.update(cx, |store, cx| {
             store.stop_unused_connections(&in_use, cx);
         });
@@ -6638,7 +6642,12 @@ impl AgentPanel {
             .anchor(Anchor::TopRight)
             .with_handle(self.agent_panel_menu_handle.clone())
             .menu({
+                // The handle keeps this until the panel is drawn again, which a
+                // hidden space's isn't: it must not keep a closed session open.
+                let conversation_view = conversation_view.as_ref().map(|view| view.downgrade());
                 move |window, cx| {
+                    let conversation_view =
+                        conversation_view.as_ref().and_then(|view| view.upgrade());
                     Some(ContextMenu::build(window, cx, |mut menu, window, cx| {
                         menu = menu.context(menu_action_context.clone());
 
@@ -14303,6 +14312,32 @@ mod tests {
         again.read_with(cx, |panel, cx| {
             assert_eq!(panel.unopened_thread_ids(cx).count(), 0);
         });
+    }
+
+    /// Its agent closes a conversation once nothing in Zed holds it: exited, it
+    /// can be opened elsewhere, also while its agent works on others.
+    #[gpui::test]
+    async fn test_exited_thread_is_let_go(cx: &mut TestAppContext) {
+        for (exits_shown, with_message) in [(true, true), (false, true)] {
+            let (panel, mut cx) = setup_panel(cx).await;
+            let cx = &mut cx;
+            let open = |cx: &mut VisualTestContext| {
+                open_thread_with_connection(&panel, StubAgentConnection::new(), cx);
+                if with_message {
+                    send_message(&panel, cx);
+                }
+                let thread = panel.read_with(cx, |panel, cx| {
+                    panel.active_agent_thread(cx).expect("a thread").downgrade()
+                });
+                (active_thread_id(&panel, cx), thread)
+            };
+            let first = open(cx);
+            let second = open(cx);
+            let (id, thread) = if exits_shown { second } else { first };
+            panel.update_in(cx, |panel, window, cx| panel.exit_thread(id, window, cx));
+            cx.run_until_parked();
+            assert!(thread.upgrade().is_none(), "shown: {exits_shown}");
+        }
     }
 
     #[gpui::test]

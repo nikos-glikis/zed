@@ -14,6 +14,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use agent_settings::{AgentSettings, THREADS_LIST_MAX_WIDTH, THREADS_LIST_MIN_WIDTH};
+use agent_ui::agent_connection_store::{codex_lock, is_locked};
 use agent_ui::thread_metadata_store::{ThreadMetadata, ThreadMetadataStore};
 use agent_ui::threads_archive_view::{ThreadsArchiveView, ThreadsArchiveViewEvent};
 use agent_ui::{
@@ -511,6 +512,8 @@ pub struct SessionBar {
     agents_running: HashSet<AgentKey>,
     /// Agents that finished or need input while not being looked at.
     agents_attention: HashSet<AgentKey>,
+    /// Agents whose current error was looked at.
+    errors_seen: HashSet<AgentKey>,
     /// What was on screen, with the window focused, at the last tick.
     looked_at: HashSet<Looked>,
     /// Terminal agents that finished since the last OS notification check.
@@ -640,6 +643,7 @@ impl SessionBar {
             records_read: HashSet::default(),
             agents_running: HashSet::default(),
             agents_attention: HashSet::default(),
+            errors_seen: HashSet::default(),
             looked_at: HashSet::default(),
             agents_finished: Vec::new(),
             selected_agent: None,
@@ -967,6 +971,11 @@ impl SessionBar {
             .retain(|key| agents.iter().any(|agent| agent.key == *key));
         self.agents_attention
             .retain(|key| agents.iter().any(|agent| agent.key == *key));
+        self.errors_seen.retain(|key| {
+            agents
+                .iter()
+                .any(|agent| agent.key == *key && agent.status == AgentThreadStatus::Error)
+        });
         self.agents_order
             .retain(|key| agents.iter().any(|agent| agent.key == *key));
         for agent in agents {
@@ -3708,7 +3717,15 @@ impl SessionBar {
         }
         for looked in looking.intersection(&self.looked_at) {
             match looked {
-                Looked::Agent(key) => self.agents_attention.remove(key),
+                Looked::Agent(key) => {
+                    if self
+                        .agent(*key)
+                        .is_some_and(|agent| agent.status == AgentThreadStatus::Error)
+                    {
+                        self.errors_seen.insert(*key);
+                    }
+                    self.agents_attention.remove(key)
+                }
                 Looked::Space(workspace_id) => self.attention.remove(workspace_id),
             };
         }
@@ -3808,13 +3825,12 @@ impl SessionBar {
     }
 
     /// Agents that need the user, in the order `ctrl-alt-u` goes through
-    /// them: waiting or errored ones first, then those that finished unseen.
+    /// them: waiting ones and unseen errors first, then those that finished unseen.
     fn agents_wanting_attention(&self) -> Vec<(usize, &AgentEntry)> {
-        let urgent = |agent: &AgentEntry| {
-            matches!(
-                agent.status,
-                AgentThreadStatus::WaitingForConfirmation | AgentThreadStatus::Error
-            )
+        let urgent = |agent: &AgentEntry| match agent.status {
+            AgentThreadStatus::WaitingForConfirmation => true,
+            AgentThreadStatus::Error => !self.errors_seen.contains(&agent.key),
+            _ => false,
         };
         let mut wanting = self
             .sorted_agents()
@@ -4117,15 +4133,37 @@ impl SessionBar {
             .map(|agent| agent.title.clone())
             .unwrap_or_default();
         let running = self.agents_running.contains(&key);
-        let move_it = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+        let move_it = move |window: &mut Window, cx: &mut Context<Self>| {
             if let Some(panel) = source.read(cx).panel::<AgentPanel>(cx) {
                 panel.update(cx, |panel, cx| panel.exit_thread(thread_id, window, cx));
             }
-            this.thread_to_place = Some(metadata.clone());
-            this.place_thread(Some(workspace_id), window, cx);
+            let lock = metadata.session_id.as_ref().and_then(|conversation| {
+                codex_lock(&metadata.agent_id, conversation.0.as_ref(), cx)
+            });
+            let metadata = metadata.clone();
+            cx.spawn_in(window, async move |this, cx| {
+                // Codex opens it only after the closed one has let it go. One that
+                // doesn't says so in the new space.
+                if let Some(lock) = lock {
+                    for _ in 0..100 {
+                        if !is_locked(&lock) {
+                            break;
+                        }
+                        cx.background_executor()
+                            .timer(Duration::from_millis(50))
+                            .await;
+                    }
+                }
+                this.update_in(cx, |this, window, cx| {
+                    this.thread_to_place = Some(metadata);
+                    this.place_thread(Some(workspace_id), window, cx);
+                })
+                .ok();
+            })
+            .detach();
         };
         if !running {
-            move_it(self, window, cx);
+            move_it(window, cx);
             return;
         }
         let answer = window.prompt(
@@ -4137,8 +4175,7 @@ impl SessionBar {
         );
         cx.spawn_in(window, async move |this, cx| {
             if answer.await.ok() == Some(0) {
-                this.update_in(cx, |this, window, cx| move_it(this, window, cx))
-                    .ok();
+                this.update_in(cx, |_, window, cx| move_it(window, cx)).ok();
             }
         })
         .detach();
@@ -6589,7 +6626,7 @@ fn terminal_agent(terminal_view: &Entity<TerminalView>, cx: &App) -> Option<(Str
 /// - Claude Code records each running CLI in `<config dir>/sessions/<pid>.json`
 ///   with its start time, which tells a live record from a reused process id.
 /// - Codex holds `<CODEX_HOME>/thread-writer-locks/<id>.lock` open while a
-///   client works on the conversation, and deletes it about a minute after.
+///   client works on the conversation, and for a minute after.
 #[cfg(target_os = "linux")]
 fn open_outside_zed(
     conversation: &str,

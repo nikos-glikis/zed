@@ -1037,6 +1037,16 @@ async fn test_agents_wanting_attention(cx: &mut TestAppContext) {
         );
         assert!(bar.space_attention(id(1)), "its space shows it");
 
+        // A seen error counts no more, until there is a new one.
+        bar.errors_seen.insert(AgentKey::Thread(failed));
+        bar.track_agents(&agents);
+        assert_eq!(wanting(bar), vec!["waiting", "worker"]);
+        for status in [AgentThreadStatus::Running, AgentThreadStatus::Error] {
+            agents[2].status = status;
+            bar.track_agents(&agents);
+        }
+        assert_eq!(wanting(bar), vec!["failed", "waiting", "worker"]);
+
         // An agent that is gone no longer counts.
         agents.remove(0);
         bar.track_agents(&agents);
@@ -1635,6 +1645,71 @@ async fn test_start_agent_fresh(cx: &mut TestAppContext) {
     open_thread_with_connection(&panel, StubAgentConnection::new(), cx);
     send_message(&panel, cx);
     assert_eq!(row(cx), Some(("scratch".into(), false)), "still listed");
+}
+
+/// Moved to another space, an agent session is let go in its own: its agent
+/// closes the conversation only then, and Codex opens it nowhere else before.
+#[gpui::test]
+async fn test_moved_agent_session_is_let_go(cx: &mut TestAppContext) {
+    use acp_thread::StubAgentConnection;
+    use agent_ui::test_support::{active_thread_id, open_thread_with_connection, send_message};
+
+    let (multi_workspace, bar, fs, cx) = setup(cx).await;
+    cx.update(|_, cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+    let first = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+    let project = Project::test(fs, [path!("/work").as_ref()], cx).await;
+    let second = multi_workspace.update_in(cx, |mw, window, cx| {
+        mw.test_add_workspace(project, window, cx)
+    });
+    second.update(cx, |workspace, _| workspace.set_random_database_id());
+    cx.run_until_parked();
+    for workspace in [&second, &first] {
+        multi_workspace.update_in(cx, |mw, window, cx| {
+            mw.activate(workspace.clone(), None, window, cx)
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::test_new(workspace, window, cx));
+            workspace.add_panel(panel, window, cx);
+            workspace.focus_panel::<AgentPanel>(window, cx);
+        });
+        cx.run_until_parked();
+    }
+    let panel = first.read_with(cx, |workspace, cx| {
+        workspace.panel::<AgentPanel>(cx).expect("a panel")
+    });
+    let connection = StubAgentConnection::new();
+    let open = |cx: &mut VisualTestContext| {
+        connection.set_next_prompt_updates(vec![
+            agent_client_protocol::v1::schema::SessionUpdate::AgentMessageChunk(
+                agent_client_protocol::v1::schema::ContentChunk::new("ok".into()),
+            ),
+        ]);
+        open_thread_with_connection(&panel, connection.clone(), cx);
+        send_message(&panel, cx);
+        let thread = panel.read_with(cx, |panel, cx| {
+            panel.active_agent_thread(cx).expect("a thread").downgrade()
+        });
+        (active_thread_id(&panel, cx), thread)
+    };
+    let threads = [open(cx), open(cx)];
+    // The answer shows bit by bit.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(10));
+    cx.run_until_parked();
+
+    let second_id = second
+        .read_with(cx, |workspace, _| workspace.database_id())
+        .expect("saved");
+    // The second one moves while its own space isn't drawn.
+    for (thread_id, thread) in threads {
+        bar.update_in(cx, |bar, window, cx| {
+            bar.refresh(cx);
+            bar.move_agent_to_space(AgentKey::Thread(thread_id), second_id, window, cx);
+        });
+        cx.run_until_parked();
+        multi_workspace.read_with(cx, |mw, _| assert!(mw.workspace() == &second));
+        thread.assert_released();
+    }
 }
 
 /// "Delete" asks first, then the row and the conversation are gone, with its pin.

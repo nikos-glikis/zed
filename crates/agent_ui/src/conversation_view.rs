@@ -1047,6 +1047,10 @@ impl std::fmt::Display for SessionCloseErrors {
 impl std::error::Error for SessionCloseErrors {}
 
 impl ConnectedServerState {
+    pub fn connection(&self) -> &Rc<dyn AgentConnection> {
+        &self.connection
+    }
+
     pub fn active_view(&self) -> Option<&Entity<ThreadView>> {
         self.active_id.as_ref().and_then(|id| self.threads.get(id))
     }
@@ -3553,11 +3557,10 @@ impl ConversationView {
             .into_any_element()
     }
 
-    /// Codex lets go of a conversation about a minute after the client working on
-    /// it closes, deleting its lock, `<CODEX_HOME>/thread-writer-locks/<id>.lock`:
-    /// open it then. Only a lock seen here is waited for: without one (another
-    /// Codex version, a remote project), the Retry button is left to the user, so
-    /// the agent is not restarted again and again.
+    /// Codex lets go of a conversation some time after the client working on it
+    /// closes: open it then. Only a lock seen here is waited for: without one
+    /// (another Codex version, a remote project), the Retry button is left to
+    /// the user, so the agent is not restarted again and again.
     fn watch_codex_release(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Task<()>> {
         if !self.project.read(cx).is_local() {
             return None;
@@ -3567,22 +3570,14 @@ impl ConversationView {
             .entry(self.thread_id)?
             .session_id
             .clone()?;
-        let codex_home = crate::agent_connection_store::agent_folder(
-            &self.agent.agent_id().0,
-            &[],
-            "CODEX_HOME",
-            cx,
-        )
-        .unwrap_or_else(|| util::paths::home_dir().join(".codex"));
-        let lock = codex_home
-            .join("thread-writer-locks")
-            .join(format!("{}.lock", session.0));
-        if !lock.exists() {
+        let lock =
+            crate::agent_connection_store::codex_lock(&self.agent.agent_id(), &session.0, cx)?;
+        if !crate::agent_connection_store::is_locked(&lock) {
             return None;
         }
         Some(cx.spawn_in(window, async move |this, cx| {
-            while lock.exists() {
-                cx.background_executor().timer(Duration::from_secs(5)).await;
+            while crate::agent_connection_store::is_locked(&lock) {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
             }
             this.update_in(cx, |this, window, cx| {
                 if matches!(this.server_state, ServerState::LoadError { .. }) {

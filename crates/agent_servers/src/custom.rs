@@ -2,7 +2,7 @@ use crate::{AgentServer, AgentServerDelegate, load_proxy_env};
 use acp_thread::AgentConnection;
 use agent_client_protocol::v2::schema as acp_v2;
 use anyhow::{Context as _, Result};
-use collections::HashSet;
+use collections::{HashMap, HashSet};
 use fs::Fs;
 use gpui::{App, AppContext as _, Entity, Task};
 use language_model::{ApiKey, EnvVar, GOOGLE_AI_API_URL};
@@ -251,6 +251,7 @@ impl AgentServer for CustomAgentServer {
                 _ => {}
             }
         }
+        let is_codex = crate::agent_logo(&agent_id, cx) == Some(IconName::AiOpenAi);
         let store = delegate.store.downgrade();
         cx.spawn(async move |cx| {
             if is_registry_agent && registry_id.as_ref() == GEMINI_ID {
@@ -258,7 +259,7 @@ impl AgentServer for CustomAgentServer {
                     extra_env.insert("GEMINI_API_KEY".into(), api_key);
                 }
             }
-            let command = store
+            let mut command = store
                 .update(cx, |store, cx| {
                     let agent = store.get_external_agent(&agent_id).with_context(|| {
                         format!("Custom agent server `{}` is not registered", agent_id)
@@ -277,6 +278,9 @@ impl AgentServer for CustomAgentServer {
                     ))
                 })??
                 .await?;
+            if is_codex {
+                let_codex_go_at_once(command.command.env.get_or_insert_default());
+            }
             let connection = crate::acp::connect(
                 agent_id,
                 project,
@@ -294,6 +298,25 @@ impl AgentServer for CustomAgentServer {
     fn into_any(self: Rc<Self>) -> Rc<dyn std::any::Any> {
         self
     }
+}
+
+/// Codex keeps a closed conversation for a minute, and opens it nowhere else
+/// meanwhile: neither in another space nor in a terminal. Has it let go at once,
+/// unless the user's own `CODEX_CONFIG` says when.
+fn let_codex_go_at_once(env: &mut HashMap<String, String>) {
+    let config = env.entry("CODEX_CONFIG".into()).or_default();
+    let mut settings = match config.trim() {
+        "" => serde_json::Map::new(),
+        // One that isn't an object is left for Codex to report.
+        config => match serde_json::from_str(config) {
+            Ok(settings) => settings,
+            Err(_) => return,
+        },
+    };
+    settings
+        .entry("thread_unload_delay_secs")
+        .or_insert_with(|| 0.into());
+    *config = serde_json::Value::Object(settings).to_string();
 }
 
 fn api_key_for_gemini_cli(cx: &mut App) -> Task<Result<String>> {
@@ -451,5 +474,28 @@ mod tests {
         cx.update(|cx| {
             assert!(is_registry_agent("agent-from-settings", cx));
         });
+    }
+
+    #[test]
+    fn test_let_codex_go_at_once() {
+        for (users, expected) in [
+            (None, r#"{"thread_unload_delay_secs":0}"#),
+            (
+                Some(r#"{"model":"m"}"#),
+                r#"{"model":"m","thread_unload_delay_secs":0}"#,
+            ),
+            (
+                Some(r#"{"thread_unload_delay_secs":9}"#),
+                r#"{"thread_unload_delay_secs":9}"#,
+            ),
+            (Some("not json"), "not json"),
+        ] {
+            let mut env = users
+                .map(|config| ("CODEX_CONFIG".to_string(), config.to_string()))
+                .into_iter()
+                .collect();
+            let_codex_go_at_once(&mut env);
+            assert_eq!(env["CODEX_CONFIG"], expected);
+        }
     }
 }
