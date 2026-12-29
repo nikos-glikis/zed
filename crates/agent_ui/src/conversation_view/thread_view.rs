@@ -8942,7 +8942,15 @@ impl ThreadView {
                                 .w_full()
                                 .when(line.is_some(), |this| this.pl_5())
                                 .children(line)
-                                .child(tool_call),
+                                .child(
+                                    // Lines up with the icon after the line's arrow.
+                                    div()
+                                        .w_full()
+                                        .when(layout == ToolCallLayout::UnderLine, |this| {
+                                            this.pl_6()
+                                        })
+                                        .child(tool_call),
+                                ),
                         )
                         .into_any()
                 }
