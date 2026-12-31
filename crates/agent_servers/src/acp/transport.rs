@@ -49,12 +49,13 @@ pub(super) struct StdioProcess {
     pub debug_log: AcpDebugLog,
 }
 
-/// Runs a command of an agent to its end, where the project's agents run.
+/// Runs a command of an agent to its end, where the project's agents run, and
+/// gives what it printed.
 pub(super) async fn run_to_end(
     project: &Entity<Project>,
     command: AgentServerCommand,
     cx: &AsyncApp,
-) -> Result<()> {
+) -> Result<Vec<u8>> {
     let (mut child, input) = spawn(project, command, cx)?;
     let mut stdin = child.stdin.take().context("Failed to take stdin")?;
     if let Some(input) = input {
@@ -67,7 +68,7 @@ pub(super) async fn run_to_end(
         "{}",
         String::from_utf8_lossy(&output.stderr).trim()
     );
-    Ok(())
+    Ok(output.stdout)
 }
 
 /// Starts an agent's command, and gives what to write to it before anything else.

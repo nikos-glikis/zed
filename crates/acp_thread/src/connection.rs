@@ -7,7 +7,13 @@ use gpui::{Context, Entity, SharedString, Task};
 use language_model::DisabledReason;
 use project::{AgentId, Project};
 use serde::{Deserialize, Serialize};
-use std::{any::Any, error::Error, fmt, path::PathBuf, rc::Rc};
+use std::{
+    any::Any,
+    error::Error,
+    fmt,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 use task::{HideStrategy, SpawnInTerminal, TaskId};
 use ui::{App, IconName};
 use util::path_list::PathList;
@@ -99,6 +105,14 @@ pub enum AgentDescriptionFormat {
     Markdown,
 }
 
+/// A skill an agent has, a `SKILL.md` file it can be told to follow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentSkill {
+    pub name: String,
+    pub description: String,
+    pub path: PathBuf,
+}
+
 pub trait AgentConnection {
     fn agent_id(&self) -> AgentId;
 
@@ -124,6 +138,12 @@ pub trait AgentConnection {
         _work_dirs: PathList,
         cx: &mut App,
     ) -> Task<Result<Entity<AcpThread>>>;
+
+    /// The skills the agent has in `folder`, for an agent that doesn't send them
+    /// as commands but can be asked.
+    fn list_skills(&self, _folder: &Path, _cx: &mut App) -> Option<Task<Result<Vec<AgentSkill>>>> {
+        None
+    }
 
     /// Whether this agent supports loading existing sessions.
     fn supports_load_session(&self) -> bool {

@@ -875,6 +875,8 @@ pub struct ThreadView {
     elicitation_form_states: HashMap<ElicitationEntryId, ElicitationFormState>,
     pub _cancel_task: Option<Task<()>>,
     _save_task: Option<Task<()>>,
+    /// Asks the agent for its skills, while it does.
+    list_skills_task: Option<Task<()>>,
     _draft_resolve_task: Option<Task<()>>,
     _sandbox_status_refresh_task: Option<Task<()>>,
     pub hovered_edited_file_buttons: Option<usize>,
@@ -912,6 +914,20 @@ impl Focusable for ThreadView {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
     }
+}
+
+/// What Zed calls where a skill comes from: the folder's name, or "global".
+fn skill_source(skill: &Path, folder: &Path) -> SharedString {
+    folder
+        .file_name()
+        .filter(|_| folder != util::paths::home_dir() && skill.starts_with(folder))
+        .map(|name| name.to_string_lossy().into_owned().into())
+        .unwrap_or_else(|| {
+            agent_skills::SkillSource::Global
+                .display_label()
+                .to_string()
+                .into()
+        })
 }
 
 impl ThreadView {
@@ -1746,6 +1762,7 @@ impl ThreadView {
             elicitation_form_states: HashMap::default(),
             _cancel_task: None,
             _save_task: None,
+            list_skills_task: None,
             _draft_resolve_task: None,
             _sandbox_status_refresh_task: None,
             hovered_edited_file_buttons: None,
@@ -1798,10 +1815,56 @@ impl ThreadView {
                 });
             });
 
+        this.refresh_agent_skills(cx);
         if should_auto_submit {
             this.send(window, cx);
         }
         this
+    }
+
+    /// Asks an agent that doesn't send its skills for them, for `/` and `@`.
+    fn refresh_agent_skills(&mut self, cx: &mut Context<Self>) {
+        if self.list_skills_task.is_some() || self.is_subagent() {
+            return;
+        }
+        let thread = self.thread.read(cx);
+        let Some(folder) = thread
+            .work_dirs()
+            .and_then(|work_dirs| work_dirs.ordered_paths().next())
+            .cloned()
+        else {
+            return;
+        };
+        let Some(skills) = thread.connection().clone().list_skills(&folder, cx) else {
+            return;
+        };
+        self.list_skills_task = Some(cx.spawn(async move |this, cx| {
+            let skills = skills.await.log_err();
+            this.update(cx, |this, _| {
+                this.list_skills_task = None;
+                let Some(skills) = skills else { return };
+                let mut capabilities = this.session_capabilities.write();
+                let skills = skills
+                    .into_iter()
+                    // Once the agent sends them itself, they are commands.
+                    .filter(|skill| {
+                        !capabilities
+                            .available_commands()
+                            .iter()
+                            .any(|command| command.name() == skill.name)
+                    })
+                    .map(|skill| AvailableSkill {
+                        source: skill_source(&skill.path, &folder),
+                        name: skill.name.into(),
+                        description: skill.description.into(),
+                        skill_file_path: skill.path,
+                        warning: None,
+                    })
+                    .collect();
+                capabilities.set_agent_skills(skills);
+            })
+            .ok();
+        }));
     }
 
     /// Schedule a throttled save of the thread state (draft prompt, scroll position, etc.).
@@ -1846,6 +1909,18 @@ impl ThreadView {
                     connection.refresh_skills_for_project(project, cx);
                 }
             }
+        }
+
+        let lacks_skills = || {
+            self.session_capabilities
+                .read()
+                .available_skills()
+                .is_empty()
+        };
+        if matches!(event, MessageEditorEvent::Focus)
+            || matches!(event, MessageEditorEvent::SlashAutocompleteOpened) && lacks_skills()
+        {
+            self.refresh_agent_skills(cx);
         }
 
         match event {

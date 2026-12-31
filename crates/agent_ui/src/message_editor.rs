@@ -53,6 +53,8 @@ pub struct SessionCapabilities {
     prompt_capabilities: acp_v2::PromptCapabilities,
     available_commands: Vec<acp_v2::AvailableCommand>,
     available_skills: Vec<AvailableSkill>,
+    /// Whether the skills are the agent's own, so that a link to one is enough.
+    agent_has_skills: bool,
 }
 
 impl SessionCapabilities {
@@ -67,6 +69,7 @@ impl SessionCapabilities {
             prompt_capabilities,
             available_commands: slash_commands(available_commands),
             available_skills,
+            agent_has_skills: false,
         }
     }
 
@@ -161,6 +164,14 @@ impl SessionCapabilities {
 
     pub fn set_available_skills(&mut self, available_skills: Vec<AvailableSkill>) {
         self.available_skills = available_skills;
+    }
+
+    /// Sets the skills to those an external agent listed. It is sent a link to a
+    /// chosen one and attaches the text itself. Sent the text, it would show all
+    /// of it in the message when the conversation is opened again.
+    pub fn set_agent_skills(&mut self, skills: Vec<AvailableSkill>) {
+        self.available_skills = skills;
+        self.agent_has_skills = true;
     }
 }
 
@@ -946,8 +957,13 @@ impl MessageEditor {
             .mention_set
             .update(cx, |store, cx| store.contents(full_mention_content, cx));
         let editor = self.editor.clone();
-        let supports_embedded_context =
-            self.session_capabilities.read().supports_embedded_context();
+        let (supports_embedded_context, link_skills) = {
+            let capabilities = self.session_capabilities.read();
+            (
+                capabilities.supports_embedded_context(),
+                capabilities.agent_has_skills,
+            )
+        };
 
         cx.spawn(async move |_, cx| {
             let mut contents = contents.await?;
@@ -960,6 +976,7 @@ impl MessageEditor {
                     &crease_snapshot,
                     &buffer_snapshot,
                     supports_embedded_context,
+                    link_skills,
                     |crease_id| {
                         contents
                             .remove(crease_id)
@@ -978,13 +995,19 @@ impl MessageEditor {
         let buffer_snapshot = editor.buffer().read(cx).snapshot(cx);
         let text = editor.text(cx);
         let mention_set = self.mention_set.read(cx);
-        let supports_embedded_context =
-            self.session_capabilities.read().supports_embedded_context();
+        let (supports_embedded_context, link_skills) = {
+            let capabilities = self.session_capabilities.read();
+            (
+                capabilities.supports_embedded_context(),
+                capabilities.agent_has_skills,
+            )
+        };
         let (chunks, _tracked_buffers) = build_chunks_from_creases(
             &text,
             &crease_snapshot,
             &buffer_snapshot,
             supports_embedded_context,
+            link_skills,
             |crease_id| mention_set.resolved_mention_for_crease(crease_id),
         );
         chunks
@@ -1918,9 +1941,23 @@ impl MessageEditor {
                     ));
                 }
                 acp_v2::ContentBlock::ResourceLink(resource) => {
-                    if let Some(mention_uri) =
+                    if let Some(mut mention_uri) =
                         MentionUri::parse(&resource.uri, path_style).log_err()
                     {
+                        // A chosen skill comes back from the agent as its file,
+                        // with the skill's name.
+                        if let MentionUri::File { abs_path } = &mention_uri
+                            && abs_path.ends_with(agent_skills::SKILL_FILE_NAME)
+                            && resource.name != agent_skills::SKILL_FILE_NAME
+                        {
+                            mention_uri = MentionUri::Skill {
+                                name: resource.name.clone(),
+                                source: agent_skills::SkillSource::Global
+                                    .display_label()
+                                    .to_string(),
+                                skill_file_path: abs_path.clone(),
+                            };
+                        }
                         let start = text.len();
                         append_normalized(&mut text, mention_uri.as_link().to_string());
                         let end = text.len();
@@ -2233,6 +2270,7 @@ fn build_chunks_from_creases(
     crease_snapshot: &CreaseSnapshot,
     buffer_snapshot: &MultiBufferSnapshot,
     supports_embedded_context: bool,
+    link_skills: bool,
     mut resolve: impl FnMut(&CreaseId) -> Option<(MentionUri, Option<Mention>)>,
 ) -> (Vec<acp_v2::ContentBlock>, Vec<Entity<Buffer>>) {
     let mut ix = text
@@ -2253,7 +2291,7 @@ fn build_chunks_from_creases(
         chunks.push(mention_to_content_block(
             &uri,
             mention.as_ref(),
-            supports_embedded_context,
+            supports_embedded_context && !(link_skills && matches!(uri, MentionUri::Skill { .. })),
             &mut tracked_buffers,
         ));
         ix = crease_range.end.0;
@@ -6128,6 +6166,65 @@ mod tests {
         let mention_uris =
             message_editor.update(cx, |editor, cx| editor.mention_set.read(cx).mentions());
         assert_eq!(mention_uris.len(), 1);
+    }
+
+    /// An agent's own skill comes back from it as a link to the file, and is sent
+    /// as a link again, not as its text.
+    #[gpui::test]
+    async fn test_agent_skill_is_sent_as_a_link(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (message_editor, cx) = setup_message_editor(cx).await;
+        message_editor.update_in(cx, |editor, window, cx| {
+            editor.session_capabilities.write().set_agent_skills(vec![]);
+            editor.set_message(
+                vec![
+                    acp_v2::ContentBlock::ResourceLink(acp_v2::ResourceLink::new(
+                        "closing",
+                        "file:///skills/closing/SKILL.md",
+                    )),
+                    acp_v2::ContentBlock::ResourceLink(acp_v2::ResourceLink::new(
+                        "SKILL.md",
+                        "file:///skills/closing/SKILL.md",
+                    )),
+                ],
+                window,
+                cx,
+            );
+        });
+        let skill = MentionUri::Skill {
+            name: "closing".into(),
+            source: "global".into(),
+            skill_file_path: "/skills/closing/SKILL.md".into(),
+        };
+        let mentions =
+            message_editor.update(cx, |editor, cx| editor.mention_set.read(cx).mentions());
+        assert_eq!(mentions.len(), 2, "a file someone mentioned stays a file");
+        assert!(mentions.contains(&skill));
+
+        let mut resolved = Vec::new();
+        for link_skills in [false, true] {
+            let text = Mention::Text {
+                content: "# Closing".into(),
+                tracked_buffers: Vec::new(),
+            };
+            let (chunks, _) = message_editor.update(cx, |editor, cx| {
+                editor.editor.update(cx, |editor, cx| {
+                    super::build_chunks_from_creases(
+                        "",
+                        &editor.display_map.read(cx).crease_snapshot(),
+                        &editor.buffer().read(cx).snapshot(cx),
+                        true,
+                        link_skills,
+                        |_| Some((skill.clone(), Some(text.clone()))),
+                    )
+                })
+            });
+            resolved.push(matches!(
+                chunks.first(),
+                Some(acp_v2::ContentBlock::ResourceLink(link)) if link.name == "closing"
+            ));
+        }
+        assert_eq!(resolved, [false, true]);
     }
 
     #[gpui::test]

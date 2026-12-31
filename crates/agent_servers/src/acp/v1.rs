@@ -36,9 +36,10 @@ use project::agent_server_store::{
 use project::{AgentId, Project};
 use serde::Deserialize;
 use settings::{AgentConfigOptionValue, SettingsStore};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 use std::{any::Any, cell::RefCell};
 use task::SpawnInTerminal;
 use util::ResultExt as _;
@@ -93,6 +94,8 @@ pub struct AcpConnection {
     defaults: AcpConnectionDefaults,
     _child: Option<transport::OwnedChild>,
     session_list: Option<Rc<AcpSessionList>>,
+    /// Where OpenCode runs, and its command.
+    opencode: Option<(WeakEntity<Project>, AgentServerCommand)>,
     debug_log: AcpDebugLog,
     _settings_subscription: Subscription,
     _runtime: runtime::ClientRuntime,
@@ -401,7 +404,8 @@ impl AgentSessionList for AcpSessionList {
             transport::run_to_end(&project, command, cx).await.context(
                 "Codex didn't delete it. If it has a fork, delete the fork first: \
                  it uses the original",
-            )
+            )?;
+            Ok(())
         })
     }
 
@@ -775,6 +779,13 @@ impl AcpConnection {
             None
         };
 
+        // OpenCode 1 has no command to ask for its skills.
+        let opencode = (telemetry_id == "OpenCode"
+            && agent_version
+                .as_ref()
+                .is_some_and(|version| !version.starts_with("0.") && !version.starts_with("1.")))
+        .then(|| (project.downgrade(), original_command.clone()));
+
         // TODO: Remove this override once Google team releases their official auth methods
         let auth_methods = if registry_id.as_ref() == GEMINI_ID {
             let mut gemini_args = original_command.args.clone();
@@ -818,6 +829,7 @@ impl AcpConnection {
             request_elicitations,
             defaults,
             session_list,
+            opencode,
             debug_log,
             _settings_subscription: settings_subscription,
             _runtime: runtime,
@@ -870,6 +882,7 @@ impl AcpConnection {
             defaults,
             _child: None,
             session_list: None,
+            opencode: None,
             debug_log: AcpDebugLog::default(),
             _settings_subscription: settings_subscription,
             _runtime: runtime::ClientRuntime::from_test_tasks(
@@ -1451,6 +1464,52 @@ fn meta_terminal_auth_task(
     ))
 }
 
+/// The command that prints OpenCode's skills in `folder`, from the one that runs
+/// it as an agent (`opencode acp`).
+fn opencode_skills_command(
+    mut command: AgentServerCommand,
+    folder: &Path,
+) -> Option<AgentServerCommand> {
+    let acp = command.args.iter().position(|arg| arg == "acp")?;
+    command.args.truncate(acp);
+    command
+        .args
+        .extend(["api", "skill.list", "--param"].map(ToString::to_string));
+    command
+        .args
+        .push(format!("location[directory]={}", folder.display()));
+    Some(command)
+}
+
+/// None for an empty list. Leaves out the built-in skills, which have no file.
+fn parse_opencode_skills(output: &[u8]) -> Result<Option<Vec<acp_thread::AgentSkill>>> {
+    #[derive(Deserialize)]
+    struct Response {
+        data: Vec<Skill>,
+    }
+    #[derive(Deserialize)]
+    struct Skill {
+        name: String,
+        #[serde(default)]
+        description: String,
+        path: String,
+    }
+    let skills = serde_json::from_slice::<Response>(output)
+        .context("OpenCode gave its skills in an unknown form")?
+        .data;
+    Ok((!skills.is_empty()).then(|| {
+        skills
+            .into_iter()
+            .filter(|skill| !skill.path.starts_with("skill://"))
+            .map(|skill| acp_thread::AgentSkill {
+                name: skill.name,
+                description: skill.description,
+                path: skill.path.into(),
+            })
+            .collect()
+    }))
+}
+
 impl AgentConnection for AcpConnection {
     fn agent_id(&self) -> AgentId {
         self.id.clone()
@@ -1462,6 +1521,32 @@ impl AgentConnection for AcpConnection {
 
     fn agent_version(&self) -> Option<SharedString> {
         self.agent_version.clone()
+    }
+
+    fn list_skills(
+        &self,
+        folder: &Path,
+        cx: &mut App,
+    ) -> Option<Task<Result<Vec<acp_thread::AgentSkill>>>> {
+        let (project, command) = self.opencode.clone()?;
+        let command = opencode_skills_command(command, folder)?;
+        Some(cx.spawn(async move |cx| {
+            // OpenCode gives an empty list while it still loads the folder. Once
+            // it has, there are at least its built-in skills.
+            for _ in 0..5 {
+                let project = project.upgrade().context("the project was closed")?;
+                let output = transport::run_to_end(&project, command.clone(), cx)
+                    .await
+                    .context("OpenCode didn't list its skills")?;
+                if let Some(skills) = parse_opencode_skills(&output)? {
+                    return Ok(skills);
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+            }
+            Ok(Vec::new())
+        }))
     }
 
     fn new_session(
@@ -7535,6 +7620,64 @@ mod tests {
             "cli delete --force session-1"
         );
         assert_eq!(deleted_sessions.lock().unwrap().len(), 2, "archived first");
+    }
+
+    /// OpenCode's skills come from its own command, asked again while it loads.
+    #[cfg(not(windows))]
+    #[gpui::test]
+    async fn opencode_lists_its_skills(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let asked = temp_dir.path().join("asked");
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+        });
+        let project = project::Project::example([temp_dir.path()], &mut cx.to_async()).await;
+        let mut harness = test_support::connect_fake_acp_connection(project.clone(), cx).await;
+        let connection = Rc::get_mut(&mut harness.connection).unwrap();
+        assert!(
+            cx.update(|cx| connection.list_skills(Path::new("/a b"), cx))
+                .is_none(),
+            "only OpenCode is asked"
+        );
+
+        let script = r#"
+            if [ ! -e "$ASKED" ]; then echo '{"data":[]}'; else echo '{"data":[
+                {"name":"Report","description":"Built in","path":"skill://report/SKILL.md"},
+                {"name":"closing","description":"Close","path":"/skills/closing/SKILL.md"}
+            ]}'; fi
+            echo "$@" >> "$ASKED""#;
+        connection.opencode = Some((
+            project.downgrade(),
+            AgentServerCommand {
+                path: "/bin/sh".into(),
+                args: ["-c", script, "opencode", "acp"]
+                    .map(ToString::to_string)
+                    .into(),
+                env: Some(HashMap::from_iter([(
+                    "ASKED".to_string(),
+                    asked.to_string_lossy().into_owned(),
+                )])),
+            },
+        ));
+        let skills = cx
+            .update(|cx| connection.list_skills(Path::new("/a b"), cx))
+            .unwrap()
+            .await
+            .unwrap();
+        assert_eq!(
+            skills,
+            [acp_thread::AgentSkill {
+                name: "closing".into(),
+                description: "Close".into(),
+                path: "/skills/closing/SKILL.md".into(),
+            }]
+        );
+        assert_eq!(
+            std::fs::read_to_string(&asked).unwrap(),
+            "api skill.list --param location[directory]=/a b\n".repeat(2)
+        );
     }
 
     #[cfg(not(windows))]

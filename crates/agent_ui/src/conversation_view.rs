@@ -2481,8 +2481,7 @@ impl ConversationView {
                         .downcast::<agent::NativeAgentConnection>()
                         .map(|native_connection| {
                             native_available_skills(&native_connection, &session_id, cx)
-                        })
-                        .unwrap_or_default();
+                        });
 
                     let agent_display_name = self
                         .agent_server_store
@@ -2494,7 +2493,9 @@ impl ConversationView {
                         let has_slash_completions = {
                             let mut session_capabilities = thread_view.session_capabilities.write();
                             session_capabilities.set_available_commands(available_commands.clone());
-                            session_capabilities.set_available_skills(available_skills);
+                            if let Some(available_skills) = available_skills {
+                                session_capabilities.set_available_skills(available_skills);
+                            }
                             session_capabilities.has_slash_completions()
                         };
                         let new_placeholder =

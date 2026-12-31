@@ -1205,6 +1205,16 @@ impl<T: PromptCompletionProviderDelegate> PromptCompletionProvider<T> {
                 let search_files_task =
                     search_files(query.clone(), cancellation_flag, &workspace, cx);
 
+                // By part of their name only, so that they don't crowd out files.
+                let skills = if self.source.supports_context(PromptContextType::Skill, cx) {
+                    let query = query.to_lowercase();
+                    let mut skills = self.source.available_skills(cx);
+                    skills.retain(|skill| skill.name.to_lowercase().contains(&query));
+                    skills
+                } else {
+                    Vec::new()
+                };
+
                 let entries = self.available_context_picker_entries(&workspace, cx);
                 let entry_candidates = entries
                     .iter()
@@ -1222,11 +1232,8 @@ impl<T: PromptCompletionProviderDelegate> PromptCompletionProvider<T> {
                 };
 
                 cx.spawn(async move |cx| {
-                    let mut matches = search_files_task
-                        .await
-                        .into_iter()
-                        .map(Match::File)
-                        .collect::<Vec<_>>();
+                    let mut matches = skills.into_iter().map(Match::Skill).collect::<Vec<_>>();
+                    matches.extend(search_files_task.await.into_iter().map(Match::File));
 
                     let entry_matches = fuzzy::match_strings(
                         &entry_candidates,
