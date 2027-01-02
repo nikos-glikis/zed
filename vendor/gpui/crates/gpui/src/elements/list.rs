@@ -71,6 +71,9 @@ struct StateInner {
     measuring_behavior: ListMeasuringBehavior,
     item_measurement_ready: Option<Box<dyn Fn(usize, &App) -> bool>>,
     follow_state: FollowState,
+    /// The scroll top of the last layout that followed the tail, with the size
+    /// of the list in it. See [`StateInner::hold_followed_top`].
+    followed_top: Option<(ListOffset, Size<Pixels>)>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -204,6 +207,7 @@ struct LayoutItemsResponse {
     items: SumTree<ListItem>,
     scroll_anchor: Option<ScrollAnchor>,
     follow_state: FollowState,
+    followed_top: Option<(ListOffset, Size<Pixels>)>,
     layout: ListLayout,
 }
 
@@ -320,6 +324,7 @@ impl ListState {
             measuring_behavior: ListMeasuringBehavior::default(),
             item_measurement_ready: None,
             follow_state: FollowState::default(),
+            followed_top: None,
         })))
     }
 
@@ -898,6 +903,7 @@ impl StateInner {
             return;
         }
 
+        self.followed_top = None;
         let padding = self.last_padding.unwrap_or_default();
         let scroll_max =
             (self.items.summary().height + padding.top + padding.bottom - height).max(px(0.));
@@ -1233,6 +1239,25 @@ impl StateInner {
             }
         }
 
+        let mut followed_top = None;
+        if follow_state.is_following() {
+            let list_size = size(available_width.unwrap_or_default(), available_height);
+            let held = self.hold_followed_top(&scroll_top, &item_layouts, list_size);
+            if let Some((held_top, _)) = held {
+                scroll_top = held_top;
+                scroll_anchor = Some(ScrollAnchor {
+                    position: scroll_top,
+                    ..Default::default()
+                });
+            }
+            followed_top = if provisional {
+                // Heights that can still change are no measure for the next layouts.
+                self.followed_top
+            } else {
+                Some((held.map_or(scroll_top, |(_, top)| top), list_size))
+            };
+        }
+
         if let Some(anchor) = scroll_anchor.as_mut() {
             anchor.provisional = preserve_anchor && provisional;
             anchor.pending_end = !preserve_anchor && provisional;
@@ -1296,11 +1321,56 @@ impl StateInner {
             items,
             scroll_anchor,
             follow_state,
+            followed_top,
             layout: ListLayout {
                 scroll_top,
                 item_layouts,
             },
         }
+    }
+
+    /// Keeps what is on screen in place when the tail gets shorter while the
+    /// list follows it: the space stays empty until new content fills it,
+    /// instead of everything above dropping down and moving up again. Returns
+    /// the scroll top that does so, if the one laid out doesn't, and the item
+    /// at the top with the offset in it.
+    fn hold_followed_top(
+        &self,
+        scroll_top: &ListOffset,
+        item_layouts: &VecDeque<ItemLayout>,
+        list_size: Size<Pixels>,
+    ) -> Option<(ListOffset, ListOffset)> {
+        let (held, held_size) = self.followed_top?;
+        let held_layout = item_layouts
+            .iter()
+            .find(|item| item.index == held.item_ix)
+            .filter(|_| held_size == list_size)?;
+        let above: Pixels = item_layouts
+            .iter()
+            .take_while(|item| item.index < held.item_ix)
+            .map(|item| item.size.height)
+            .sum();
+        let held_offset = above + held.offset_in_item.min(held_layout.size.height);
+        // A large part closing, such as a long card, shouldn't leave the list empty.
+        let offset = held_offset.min(scroll_top.offset_in_item + list_size.height / 3.);
+        if offset <= scroll_top.offset_in_item {
+            return None;
+        }
+        let held_scroll_top = ListOffset {
+            offset_in_item: offset,
+            ..*scroll_top
+        };
+
+        // The first item laid out can now be above the top.
+        let mut top = held_scroll_top;
+        for item in item_layouts {
+            top.item_ix = item.index;
+            if top.offset_in_item < item.size.height || item.index == held.item_ix {
+                break;
+            }
+            top.offset_in_item -= item.size.height;
+        }
+        Some((held_scroll_top, top))
     }
 
     fn prepaint_items(
@@ -1326,6 +1396,7 @@ impl StateInner {
                 items,
                 scroll_anchor,
                 follow_state,
+                followed_top,
                 mut layout,
             } = self.layout_items(
                 Some(item_width),
@@ -1337,6 +1408,7 @@ impl StateInner {
             );
 
             self.scroll_anchor = scroll_anchor;
+            self.followed_top = followed_top;
 
             // Avoid honoring autoscroll requests from elements other than our children.
             window.take_autoscroll();
@@ -1666,7 +1738,10 @@ impl Element for List {
         let hitbox_id = prepaint.hitbox.id;
         let mut accumulated_scroll_delta = ScrollDelta::default();
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
-            if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
+            if phase == DispatchPhase::Bubble
+                && hitbox_id.should_handle_scroll(window)
+                && !(window.secondary_scroll_zooms() && event.modifiers.secondary(cx))
+            {
                 accumulated_scroll_delta = accumulated_scroll_delta.coalesce(event.delta);
                 let pixel_delta = accumulated_scroll_delta.pixel_delta(px(20.));
                 list_state.0.borrow_mut().scroll(
@@ -3195,6 +3270,70 @@ mod test {
                 );
             }
         }
+    }
+
+    #[gpui::test]
+    fn test_follow_tail_holds_the_space_of_a_shrunk_tail(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(10, crate::ListAlignment::Top, px(0.));
+        state.set_follow_mode(FollowMode::Tail);
+        let painted = Rc::new(RefCell::new(Vec::new()));
+        // Where item 8, the text being read, is drawn above a tail of this height.
+        let text_top = |tail: f32, viewport: f32, cx: &mut VisualTestContext| {
+            painted.borrow_mut().clear();
+            state.remeasure_items(9..10);
+            let items = painted.clone();
+            draw_list(
+                &state,
+                viewport,
+                move |index| painted_item(index, if index == 9 { tail } else { 50. }, &items),
+                cx,
+            );
+            let top = painted
+                .borrow()
+                .iter()
+                .find(|(index, ..)| *index == 8)
+                .map(|item| item.1);
+            top
+        };
+
+        assert_eq!(text_top(60., 200., cx), Some(px(90.)));
+        // The tail shrinks and grows again: the text stays, over several frames.
+        for tail in [20., 20., 40., 60.] {
+            assert_eq!(text_top(tail, 200., cx), Some(px(90.)));
+        }
+        // More than was there moves it up as before.
+        assert_eq!(text_top(80., 200., cx), Some(px(70.)));
+        assert!(state.is_following_tail());
+
+        // Going to the end, where it is already, keeps the space. So does a tail
+        // whose height isn't known yet. Another list height closes it.
+        assert_eq!(text_top(30., 200., cx), Some(px(70.)));
+        state.scroll_to_end();
+        assert_eq!(text_top(30., 200., cx), Some(px(70.)));
+        let ready = item_readiness(&state, false);
+        assert_eq!(text_top(20., 200., cx), Some(px(70.)));
+        ready.set(true);
+        assert_eq!(text_top(20., 200., cx), Some(px(70.)));
+        assert_eq!(text_top(10., 210., cx), Some(px(150.)));
+
+        // Scrolling up works from a held space.
+        assert_eq!(text_top(80., 210., cx), Some(px(80.)));
+        assert_eq!(text_top(40., 210., cx), Some(px(80.)));
+        for _ in 0..2 {
+            cx.simulate_event(ScrollEvent {
+                position: point(px(50.), px(100.)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(60.))),
+                ..ScrollEvent::default()
+            });
+            text_top(40., 210., cx);
+        }
+        assert!(!state.is_following_tail());
+
+        // A long tail that closes leaves at most a third of the list empty.
+        state.set_follow_mode(FollowMode::Tail);
+        text_top(190., 210., cx);
+        assert_eq!(text_top(10., 210., cx), Some(px(80.)));
     }
 
     #[gpui::test]

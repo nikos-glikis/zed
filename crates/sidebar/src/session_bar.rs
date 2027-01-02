@@ -7053,6 +7053,10 @@ impl WorkspaceSidebar for SessionBar {
         self.open_new_form(None, None, window, cx);
     }
 
+    fn import_threads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_import_modal(window, cx);
+    }
+
     fn serialized_state(&self, _cx: &App) -> Option<String> {
         serde_json::to_string(&SerializedSessionBar {
             width: self.width.map(f32::from),

@@ -1,7 +1,7 @@
 # Sessions in Zed (herdr inside Zed): requirements
 
 Date: 2026-12-13 (revised the same day, after discussion and first use of the dev build)
-Branch: `session-bar`, based on the latest stable release `v1.32.0` (`5304912865`, 2026-12-09). It must stay on stable releases, not upstream `main`.
+Branch: `session-bar`, based on the stable release `v1.34.0` (`26894dd000`, 2026-12-23; merged 2027-01-02, before that v1.32.0). Since v1.33, Zed takes gpui from its own repository; the fork keeps a copy with its changes in `vendor/gpui` (see `[patch]` in `Cargo.toml`). When moving to a newer Zed, replace it with the gpui revision that Zed uses and apply the changes again: `git log -- vendor/gpui` shows the unchanged copy and what followed. It must stay on stable releases, not upstream `main`.
 
 ## Goal
 

@@ -35,7 +35,6 @@ fn init_test(cx: &mut TestAppContext) {
         ThreadMetadataStore::init_global(cx);
         TerminalThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 }
 

@@ -3,8 +3,8 @@
 This is an unofficial fork of [Zed](https://github.com/zed-industries/zed), not affiliated with Zed Industries. It is for working with several AI coding agents at once: Claude Code, Codex, OpenCode or Zed's own agent, in the agent panel or as CLIs in terminals.
 
 - **Branch:** [`session-bar`](https://github.com/nikos-glikis/zed/tree/session-bar)
-- **Based on:** Zed [`v1.32.0`](https://github.com/nikos-glikis/zed/tree/v1.32.0) (stable)
-- **What differs from stock Zed:** [the list of changes](fork/2026-12-15-changes-from-stock-zed.md), or [the full diff against v1.32.0](https://github.com/nikos-glikis/zed/compare/v1.32.0...session-bar)
+- **Based on:** Zed [`v1.34.0`](https://github.com/nikos-glikis/zed/tree/v1.34.0) (stable)
+- **What differs from stock Zed:** [the list of changes](fork/2026-12-15-changes-from-stock-zed.md), or [the full diff against v1.34.0](https://github.com/nikos-glikis/zed/compare/v1.34.0...session-bar)
 
 ## What it changes
 
@@ -43,6 +43,8 @@ The rest of this file is Zed's own README.
 [![CI](https://github.com/zed-industries/zed/actions/workflows/run_tests.yml/badge.svg)](https://github.com/zed-industries/zed/actions/workflows/run_tests.yml)
 
 Welcome to Zed, a high-performance, multiplayer code editor from the creators of [Atom](https://github.com/atom/atom) and [Tree-sitter](https://github.com/tree-sitter/tree-sitter).
+
+![Zed screenshot](./assets/readme/screenshot.png)
 
 ---
 

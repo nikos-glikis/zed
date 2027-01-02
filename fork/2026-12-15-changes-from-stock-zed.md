@@ -1,6 +1,6 @@
 # What this Zed does differently from stock Zed
 
-2026-12-15, updated 2026-12-28. Fork of Zed v1.32.0, branch `session-bar`. Full details: `2026-12-13-session-bar-requirements.md`.
+2026-12-15, updated 2027-01-02. Fork of Zed v1.34.0, branch `session-bar`. Full details: `2026-12-13-session-bar-requirements.md`.
 
 ## Sessions instead of projects
 

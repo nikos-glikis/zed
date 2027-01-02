@@ -17,7 +17,7 @@ use std::rc::Rc;
 use ui::prelude::*;
 use util::ResultExt;
 use util::path_list::PathList;
-use zed_actions::agents_sidebar::ToggleThreadSwitcher;
+use zed_actions::agents_sidebar::{ImportThreads, ToggleThreadSwitcher};
 
 use crate::ItemHandle;
 use agent_settings::AgentSettings;
@@ -219,6 +219,9 @@ pub trait Sidebar: Focusable + Render + EventEmitter<SidebarEvent> + Sized {
     /// Opens the panel to make a new agent, terminal, session or group.
     fn open_new_panel(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
 
+    /// Opens the modal that imports threads from external agents.
+    fn import_threads(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+
     /// Return an opaque JSON blob of sidebar-specific state to persist.
     fn serialized_state(&self, _cx: &App) -> Option<String> {
         None
@@ -251,6 +254,7 @@ pub trait SidebarHandle: 'static + Send + Sync {
     fn extend_item_menu(&self, item: &dyn ItemHandle, menu: ContextMenu, cx: &App) -> ContextMenu;
     fn rename_session(&self, window: &mut Window, cx: &mut App);
     fn open_new_panel(&self, window: &mut Window, cx: &mut App);
+    fn import_threads(&self, window: &mut Window, cx: &mut App);
 
     fn is_threads_list_view_active(&self, cx: &App) -> bool;
     fn retains_project_group(
@@ -372,6 +376,15 @@ impl<T: Sidebar> SidebarHandle for Entity<T> {
         window.defer(cx, move |window, cx| {
             entity.update(cx, |this, cx| {
                 this.open_new_panel(window, cx);
+            });
+        });
+    }
+
+    fn import_threads(&self, window: &mut Window, cx: &mut App) {
+        let entity = self.clone();
+        window.defer(cx, move |window, cx| {
+            entity.update(cx, |this, cx| {
+                this.import_threads(window, cx);
             });
         });
     }
@@ -1358,7 +1371,7 @@ impl MultiWorkspace {
                 Project::remote(
                     session,
                     app_state.client.clone(),
-                    app_state.node_runtime.clone(),
+                    app_state.managed_resources.clone(),
                     app_state.user_store.clone(),
                     app_state.languages.clone(),
                     app_state.fs.clone(),
@@ -2017,7 +2030,7 @@ impl MultiWorkspace {
         let app_state = self.workspace().read(cx).app_state().clone();
         let project = Project::local(
             app_state.client.clone(),
-            app_state.node_runtime.clone(),
+            app_state.managed_resources.clone(),
             app_state.user_store.clone(),
             app_state.languages.clone(),
             app_state.fs.clone(),
@@ -2248,7 +2261,7 @@ impl MultiWorkspace {
                             let app_state = displayed_workspace.read(cx).app_state().clone();
                             let project = Project::local(
                                 app_state.client.clone(),
-                                app_state.node_runtime.clone(),
+                                app_state.managed_resources.clone(),
                                 app_state.user_store.clone(),
                                 app_state.languages.clone(),
                                 app_state.fs.clone(),
@@ -2579,6 +2592,13 @@ impl Render for MultiWorkspace {
                             }
                         },
                     ))
+                    .on_action(
+                        cx.listener(|this: &mut Self, _: &ImportThreads, window, cx| {
+                            if let Some(sidebar) = &this.sidebar {
+                                sidebar.import_threads(window, cx);
+                            }
+                        }),
+                    )
                     .on_action(cx.listener(|this: &mut Self, _: &NextProject, window, cx| {
                         if let Some(sidebar) = &this.sidebar {
                             sidebar.cycle_project(true, window, cx);
@@ -2672,7 +2692,7 @@ impl Render for MultiWorkspace {
                                   cx| {
                                 if let Some(sidebar) = &this.sidebar {
                                     let new_width = if sidebar_on_right {
-                                        window.bounds().size.width - e.event.position.x
+                                        window.viewport_size().width - e.event.position.x
                                     } else {
                                         e.event.position.x
                                     };
