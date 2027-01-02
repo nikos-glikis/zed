@@ -1585,10 +1585,12 @@ impl AgentPanel {
                                 primary
                                     .or(fallback)
                                     .filter(|entry| !entry.archived)
-                                    .map(|entry| (entry.thread_id, Agent::from(entry.agent_id.clone())))
+                                    .map(|entry| {
+(entry.thread_id, Agent::from(entry.agent_id.clone()), entry.is_draft())
+})
                             });
                             match thread_id {
-                                Some((thread_id, agent)) => Some((info, thread_id, agent)),
+                                Some((thread_id, agent, is_draft)) => Some((info, thread_id, agent, is_draft)),
                                 None => {
                                     log::info!(
                                         "last active thread is archived or missing, skipping restoration"
@@ -1691,10 +1693,17 @@ impl AgentPanel {
                     // selection, then the global last-used agent.
                     // The thread's record names its agent; the saved info can lack the
                     // session while loading, and the panel's selection may be another agent.
-                    let restored_thread_agent = thread_to_restore
-                        .as_ref()
-                        .map(|(_, _, agent)| clamp(agent.clone()));
-                    panel.agent_chosen = restored_thread_agent.is_some()
+                    // A draft's text is stored locally, so it can move to another agent when
+                    // its own was uninstalled; a session keeps its agent, to resume it later.
+                    let restored_thread_agent =
+                        thread_to_restore
+                            .as_ref()
+                            .and_then(|(_, _, agent, is_draft)| {
+                                let agent = clamp(agent.clone());
+                                (!is_draft || panel.should_restore_agent(&agent, cx))
+                                    .then_some(agent)
+                            });
+                    panel.agent_chosen = thread_to_restore.is_some()
                         || terminal_to_restore.is_some()
                         || !background_threads.is_empty()
                         || serialized_panel.as_ref().is_some_and(|p| p.agent_chosen);
@@ -1721,8 +1730,12 @@ impl AgentPanel {
                             panel.unopened_threads.push(thread_id);
                             continue;
                         }
+                        let mut agent = clamp(agent);
+                        if !panel.should_restore_agent(&agent, cx) {
+                            agent = panel.restorable_agent_selection(cx);
+                        }
                         panel.load_agent_thread(
-                            clamp(agent),
+                            agent,
                             thread_id,
                             work_dirs,
                             title.map(Into::into),
@@ -1742,9 +1755,12 @@ impl AgentPanel {
                             window,
                             cx,
                         );
-                    } else if let Some((info, thread_id, agent)) = thread_to_restore {
+                    } else if let Some((info, thread_id, agent, is_draft)) = thread_to_restore {
                         // Not the selected agent: restoring the other threads changed it.
-                        let agent = clamp(agent);
+                        let mut agent = clamp(agent);
+                        if is_draft && !panel.should_restore_agent(&agent, cx) {
+                            agent = panel.restorable_agent_selection(cx);
+                        }
                         panel.load_agent_thread(
                             agent,
                             thread_id,
@@ -8765,7 +8781,9 @@ mod tests {
 
         panel_a.update_in(cx, |panel, window, cx| {
             panel.open_external_thread_with_server(
-                Rc::new(StubAgentServer::default_response()),
+                Rc::new(StubAgentServer::new(
+                    StubAgentConnection::new().with_agent_id("Test".into()),
+                )),
                 window,
                 cx,
             );
@@ -13752,8 +13770,10 @@ mod tests {
         assert_eq!(resolved, Some("refs/remotes/origin/main".to_string()));
     }
 
+    /// Agent sessions with messages keep the folder they work in, whether they
+    /// run, are idle or are shown; an empty one moves to the new folders.
     #[gpui::test]
-    async fn test_work_dirs_update_when_worktrees_change(cx: &mut TestAppContext) {
+    async fn test_only_drafts_follow_the_folders_of_the_project(cx: &mut TestAppContext) {
         use crate::thread_metadata_store::ThreadMetadataStore;
 
         init_test(cx);
@@ -13802,7 +13822,7 @@ mod tests {
         open_thread_with_custom_connection(&panel, connection_b.clone(), &mut cx);
         send_message(&panel, &mut cx);
         let session_id_b = active_session_id(&panel, &cx);
-        let _thread_id_b = active_thread_id(&panel, &cx);
+        let thread_id_b = active_thread_id(&panel, &cx);
 
         let metadata_store = cx.update(|_, cx| ThreadMetadataStore::global(cx));
 
@@ -13817,18 +13837,45 @@ mod tests {
             );
         });
 
-        // Verify initial work_dirs for thread B contain only /project_a.
-        let initial_b_paths = panel.read_with(&cx, |panel, cx| {
-            let thread = panel.active_agent_thread(cx).unwrap();
-            thread.read(cx).work_dirs().cloned().unwrap()
-        });
-        assert_eq!(
-            initial_b_paths.ordered_paths().collect::<Vec<_>>(),
-            vec![&PathBuf::from("/project_a")],
-            "Thread B should initially have only /project_a"
-        );
+        let connection_d = StubAgentConnection::new().with_agent_id("agent-d".into());
+        crate::test_support::open_draft_with_connection(&panel, connection_d, &mut cx);
+        let draft_id = active_thread_id(&panel, &cx);
 
-        // Now add a second worktree to the project.
+        let assert_folders = |draft_folders: &[&str], cx: &VisualTestContext| {
+            for (label, thread_id, folders) in [
+                ("running thread A", thread_id_a, &["/project_a"][..]),
+                ("running thread B", thread_id_b, &["/project_a"][..]),
+                ("idle thread C", thread_id_c, &["/project_a"][..]),
+                ("the draft", draft_id, draft_folders),
+            ] {
+                let work_dirs = panel.read_with(cx, |panel, cx| {
+                    let view = panel
+                        .conversation_views()
+                        .into_iter()
+                        .chain(panel.draft_thread.clone())
+                        .find(|view| view.read(cx).thread_id == thread_id)
+                        .unwrap_or_else(|| panic!("{label} should be open"));
+                    let thread = view.read(cx).root_thread(cx).unwrap();
+                    thread.read(cx).work_dirs().cloned().unwrap()
+                });
+                assert_eq!(work_dirs, PathList::new(folders), "{label}");
+            }
+            for (label, session_id) in [("thread A", &session_id_a), ("thread B", &session_id_b)] {
+                let recorded = metadata_store.read_with(cx, |store, _cx| {
+                    let metadata = store
+                        .entry_by_session(session_id)
+                        .unwrap_or_else(|| panic!("{label} should have a record"));
+                    metadata.folder_paths().clone()
+                });
+                assert_eq!(
+                    recorded,
+                    PathList::new(&["/project_a"]),
+                    "record of {label}"
+                );
+            }
+        };
+        assert_folders(&["/project_a"], &cx);
+
         fs.insert_tree("/project_b", json!({ "other.txt": "" }))
             .await;
         let (new_tree, _) = project
@@ -13840,111 +13887,14 @@ mod tests {
         cx.read(|cx| new_tree.read(cx).as_local().unwrap().scan_complete())
             .await;
         cx.run_until_parked();
+        assert_folders(&["/project_a", "/project_b"], &cx);
 
-        // Verify thread B's (active) work_dirs now include both worktrees.
-        let updated_b_paths = panel.read_with(&cx, |panel, cx| {
-            let thread = panel.active_agent_thread(cx).unwrap();
-            thread.read(cx).work_dirs().cloned().unwrap()
-        });
-        let mut b_paths_sorted = updated_b_paths.ordered_paths().cloned().collect::<Vec<_>>();
-        b_paths_sorted.sort();
-        assert_eq!(
-            b_paths_sorted,
-            vec![PathBuf::from("/project_a"), PathBuf::from("/project_b")],
-            "Thread B work_dirs should include both worktrees after adding /project_b"
-        );
-
-        // Verify thread A's (background) work_dirs are also updated.
-        let updated_a_paths = panel.read_with(&cx, |panel, cx| {
-            let bg_view = panel.retained_threads.get(&thread_id_a).unwrap();
-            let root_thread = bg_view.read(cx).root_thread_view().unwrap();
-            root_thread
-                .read(cx)
-                .thread
-                .read(cx)
-                .work_dirs()
-                .cloned()
-                .unwrap()
-        });
-        let mut a_paths_sorted = updated_a_paths.ordered_paths().cloned().collect::<Vec<_>>();
-        a_paths_sorted.sort();
-        assert_eq!(
-            a_paths_sorted,
-            vec![PathBuf::from("/project_a"), PathBuf::from("/project_b")],
-            "Thread A work_dirs should include both worktrees after adding /project_b"
-        );
-
-        // Verify thread idle C was also updated.
-        let updated_c_paths = panel.read_with(&cx, |panel, cx| {
-            let bg_view = panel.retained_threads.get(&thread_id_c).unwrap();
-            let root_thread = bg_view.read(cx).root_thread_view().unwrap();
-            root_thread
-                .read(cx)
-                .thread
-                .read(cx)
-                .work_dirs()
-                .cloned()
-                .unwrap()
-        });
-        let mut c_paths_sorted = updated_c_paths.ordered_paths().cloned().collect::<Vec<_>>();
-        c_paths_sorted.sort();
-        assert_eq!(
-            c_paths_sorted,
-            vec![PathBuf::from("/project_a"), PathBuf::from("/project_b")],
-            "Thread C (idle background) work_dirs should include both worktrees after adding /project_b"
-        );
-
-        // Verify the metadata store reflects the new paths for running threads only.
-        cx.run_until_parked();
-        for (label, session_id) in [("thread B", &session_id_b), ("thread A", &session_id_a)] {
-            let metadata_paths = metadata_store.read_with(&cx, |store, _cx| {
-                let metadata = store
-                    .entry_by_session(session_id)
-                    .unwrap_or_else(|| panic!("{label} thread metadata should exist"));
-                metadata.folder_paths().clone()
-            });
-            let mut sorted = metadata_paths.ordered_paths().cloned().collect::<Vec<_>>();
-            sorted.sort();
-            assert_eq!(
-                sorted,
-                vec![PathBuf::from("/project_a"), PathBuf::from("/project_b")],
-                "{label} thread metadata folder_paths should include both worktrees"
-            );
-        }
-
-        // Now remove a worktree and verify work_dirs shrink.
         let worktree_b_id = new_tree.read_with(&cx, |tree, _| tree.id());
         project.update(&mut cx, |project, cx| {
             project.remove_worktree(worktree_b_id, cx);
         });
         cx.run_until_parked();
-
-        let after_remove_b = panel.read_with(&cx, |panel, cx| {
-            let thread = panel.active_agent_thread(cx).unwrap();
-            thread.read(cx).work_dirs().cloned().unwrap()
-        });
-        assert_eq!(
-            after_remove_b.ordered_paths().collect::<Vec<_>>(),
-            vec![&PathBuf::from("/project_a")],
-            "Thread B work_dirs should revert to only /project_a after removing /project_b"
-        );
-
-        let after_remove_a = panel.read_with(&cx, |panel, cx| {
-            let bg_view = panel.retained_threads.get(&thread_id_a).unwrap();
-            let root_thread = bg_view.read(cx).root_thread_view().unwrap();
-            root_thread
-                .read(cx)
-                .thread
-                .read(cx)
-                .work_dirs()
-                .cloned()
-                .unwrap()
-        });
-        assert_eq!(
-            after_remove_a.ordered_paths().collect::<Vec<_>>(),
-            vec![&PathBuf::from("/project_a")],
-            "Thread A work_dirs should revert to only /project_a after removing /project_b"
-        );
+        assert_folders(&["/project_a"], &cx);
     }
 
     #[gpui::test]
@@ -14211,7 +14161,8 @@ mod tests {
             panel
         });
 
-        open_thread_with_connection(&panel, StubAgentConnection::new(), cx);
+        let connection = StubAgentConnection::new().with_agent_id(external_agent_id.clone());
+        open_thread_with_connection(&panel, connection, cx);
         send_message(&panel, cx);
         let thread_id = active_thread_id(&panel, cx);
         panel.update(cx, |panel, cx| panel.serialize(cx));
@@ -14520,7 +14471,8 @@ mod tests {
             panel
         });
 
-        crate::test_support::open_draft_with_connection(&panel, StubAgentConnection::new(), cx);
+        let connection = StubAgentConnection::new().with_agent_id(external_agent_id.clone());
+        crate::test_support::open_draft_with_connection(&panel, connection, cx);
         crate::test_support::type_draft_prompt(&panel, "Unsent draft", cx);
         let draft_thread_id = active_thread_id(&panel, cx);
         panel.update(cx, |panel, cx| panel.serialize(cx));

@@ -11607,8 +11607,8 @@ pub(crate) mod tests {
         thread.read_with(cx, |thread, _cx| {
             assert_eq!(
                 thread.title(),
-                Some("Agent Title".into()),
-                "The agent can't be told about the rename, so its thread keeps the agent's title"
+                Some("Renamed Title".into()),
+                "The thread should show the new name even though the agent can't be told"
             );
         });
 
@@ -24441,7 +24441,8 @@ pub(crate) mod tests {
                             acp_v1::ToolCallId::new(format!("tool-{index}")),
                             format!("Tool {index}"),
                         )
-                        .kind(acp_v1::ToolKind::Other)
+                        // Edits keep a line each; other tool calls fold into one.
+                        .kind(acp_v1::ToolKind::Edit)
                         .status(acp_v1::ToolCallStatus::Completed),
                     ),
                     cx,
