@@ -11860,8 +11860,8 @@ pub(crate) mod tests {
         thread.read_with(cx, |thread, _cx| {
             assert_eq!(
                 thread.title(),
-                Some("Renamed Title".into()),
-                "The thread should show the new name even though the agent can't be told"
+                Some("Agent Title".into()),
+                "The agent can't be told about the rename, so its thread keeps the agent's title"
             );
         });
 

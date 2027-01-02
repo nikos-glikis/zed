@@ -10095,7 +10095,7 @@ mod tests {
 
     #[gpui::test]
     async fn test_fork_thread_without_history_opens_the_active_fork(cx: &mut TestAppContext) {
-        let (panel, mut cx) = setup_panel(cx).await;
+        let (panel, mut cx) = setup_visible_panel(cx).await;
         let connection = StubAgentConnection::new();
         let (source_id, _) =
             open_idle_thread_with_non_loadable_connection(&panel, &connection, &mut cx);
@@ -10127,7 +10127,7 @@ mod tests {
 
     #[gpui::test]
     async fn test_fork_thread_opens_a_fork_at_the_end_cursor(cx: &mut TestAppContext) {
-        let (panel, mut cx) = setup_panel(cx).await;
+        let (panel, mut cx) = setup_visible_panel(cx).await;
         let connection = StubAgentConnection::new().with_supports_load_session(true);
         open_thread_with_custom_connection(&panel, connection.clone(), &mut cx);
         let source_session_id = active_session_id(&panel, &cx);

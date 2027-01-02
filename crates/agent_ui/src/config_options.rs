@@ -43,7 +43,7 @@ fn toolbar_category(
 
     let category = option.category.as_ref()?;
     match (&option.kind, category) {
-        (acp::SessionConfigKind::Select(_), Model | ThoughtLevel | Mode | Speed)
+        (acp::SessionConfigKind::Select(_), Model | ThoughtLevel | Mode)
             if count_config_options(option) > 0 =>
         {
             Some(category)
@@ -478,13 +478,13 @@ impl ConfigOptionSelector {
     ) -> Self {
         let read_only = config_options.is_read_only();
         let is_response_control = !read_only
-            && match toolbar_category(&option) {
-                Some(acp::SessionConfigOptionCategory::Speed) => {
-                    matches!(option.kind, acp::SessionConfigKind::Boolean(_))
-                }
-                Some(acp::SessionConfigOptionCategory::ThoughtLevel) => true,
-                _ => false,
-            };
+            && matches!(
+                toolbar_category(&option),
+                Some(
+                    acp::SessionConfigOptionCategory::Speed
+                        | acp::SessionConfigOptionCategory::ThoughtLevel
+                )
+            );
         let (picker_handle, picker) =
             if !read_only && matches!(&option.kind, acp::SessionConfigKind::Select(_)) {
                 let picker = build_config_option_picker(
@@ -1498,10 +1498,10 @@ mod tests {
                 .map(|option| option.config_id.to_string())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(ids(toolbar), ["mode", "speed-select", "model", "effort"]);
+        assert_eq!(ids(toolbar), ["mode", "fast-mode", "model", "effort"]);
         assert_eq!(
             ids(overflow),
-            ["extra-mode", "another-model", "fast-mode", "tools"]
+            ["extra-mode", "another-model", "speed-select", "tools"]
         );
     }
 
@@ -1583,7 +1583,9 @@ mod tests {
         ]);
         cx.run_until_parked();
         assert!(cx.debug_bounds("ICON-Filter").is_none());
-        let speed = cx.debug_bounds("model-controls").expect("speed selector");
+        let speed = cx
+            .debug_bounds("response-controls")
+            .expect("speed selector");
         cx.simulate_click(speed.center(), Modifiers::default());
         draw_menu_frames(cx);
         cx.dispatch_action(menu::SelectLast);
@@ -2331,12 +2333,12 @@ mod tests {
             h_flex()
                 .w_full()
                 .justify_between()
-                .child(h_flex().children(self.options.read(cx).response_controls(cx)))
                 .child(
                     h_flex()
-                        .debug_selector(|| "model-controls".into())
-                        .child(self.options.clone()),
+                        .debug_selector(|| "response-controls".into())
+                        .children(self.options.read(cx).response_controls(cx)),
                 )
+                .child(self.options.clone())
         }
     }
 
