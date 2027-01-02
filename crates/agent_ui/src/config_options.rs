@@ -25,6 +25,7 @@ use workspace::Workspace;
 use zed_actions::agent::ToggleModelSelector;
 
 use crate::model_search;
+use crate::recent_models::{MAX_RECENT_MODELS, RecentModels, recent_models, record_model};
 use crate::ui::{
     description_tooltip, documentation_aside_side, fast_mode_button, response_control_trigger,
     thinking_effort_trigger,
@@ -840,6 +841,7 @@ struct ConfigOptionPickerDelegate {
     selected_description: Option<(usize, SharedString)>,
     favorites: HashSet<acp::SessionConfigValueId>,
     _settings_subscription: Subscription,
+    _recent_subscription: Subscription,
 }
 
 impl ConfigOptionPickerDelegate {
@@ -854,7 +856,8 @@ impl ConfigOptionPickerDelegate {
         let favorites = agent_server.favorite_config_option_value_ids(&config_id, cx);
 
         let all_options = extract_options(&config_options, &config_id);
-        let filtered_entries = options_to_picker_entries(&all_options, &favorites);
+        let recent = recent_options(&config_options, &config_id, &agent_server, cx);
+        let filtered_entries = options_to_picker_entries(&all_options, &recent, &favorites);
 
         let current_value = get_current_select_value(&config_options, &config_id);
         let selected_index = current_value
@@ -877,6 +880,11 @@ impl ConfigOptionPickerDelegate {
                 }
             });
 
+        let recent_subscription =
+            cx.observe_global_in::<RecentModels>(window, |picker, window, cx| {
+                picker.refresh(window, cx);
+            });
+
         cx.notify();
 
         Self {
@@ -891,6 +899,7 @@ impl ConfigOptionPickerDelegate {
             selected_description: None,
             favorites,
             _settings_subscription: settings_subscription,
+            _recent_subscription: recent_subscription,
         }
     }
 
@@ -966,6 +975,7 @@ impl PickerDelegate for ConfigOptionPickerDelegate {
         cx: &mut Context<Picker<Self>>,
     ) -> Task<()> {
         let all_options = self.all_options.clone();
+        let searching = !query.is_empty();
 
         cx.spawn_in(window, async move |this, cx| {
             let filtered_options = match this
@@ -984,8 +994,19 @@ impl PickerDelegate for ConfigOptionPickerDelegate {
             };
 
             this.update_in(cx, |this, window, cx| {
-                this.delegate.filtered_entries =
-                    options_to_picker_entries(&filtered_options, &this.delegate.favorites);
+                let delegate = &mut this.delegate;
+                let recent = if searching {
+                    Vec::new()
+                } else {
+                    recent_options(
+                        &delegate.config_options,
+                        &delegate.config_id,
+                        &delegate.agent_server,
+                        cx,
+                    )
+                };
+                delegate.filtered_entries =
+                    options_to_picker_entries(&filtered_options, &recent, &delegate.favorites);
 
                 let current_value = this.delegate.current_value();
                 let new_index = current_value
@@ -1257,6 +1278,7 @@ fn set_config_option_and_default(
         return Task::ready(Err(anyhow::anyhow!("Session configuration is read-only")));
     }
     let workspace = Workspace::for_window(window, cx).map(|workspace| workspace.downgrade());
+    let previous = get_current_select_value(&config_options, &config_id);
     let response = config_options.set_config_option(config_id.clone(), value, cx);
     cx.spawn(async move |cx| {
         let options = match response.await {
@@ -1274,11 +1296,21 @@ fn set_config_option_and_default(
             }
         };
         // Saving the request would make rejected or normalized choices future defaults.
-        if let Some(value) = options
-            .iter()
-            .find(|option| option.config_id == config_id)
-            .and_then(setting_value_for_config_option)
+        let option = options.iter().find(|option| option.config_id == config_id);
+        if let Some(option) = option
+            && option.category == Some(acp::SessionConfigOptionCategory::Model)
+            && let acp::SessionConfigKind::Select(select) = &option.kind
         {
+            cx.update(|cx| {
+                record_model(
+                    &agent_server.agent_id(),
+                    &select.current_value,
+                    previous.as_ref(),
+                    cx,
+                );
+            });
+        }
+        if let Some(value) = option.and_then(setting_value_for_config_option) {
             cx.update(|cx| {
                 agent_server.set_default_config_option(config_id.0.as_ref(), Some(value), fs, cx);
             });
@@ -1336,11 +1368,46 @@ fn setting_value_for_config_option(
     }
 }
 
+/// The last used models, the current one included, if the list is too long to show whole.
+fn recent_options(
+    config_options: &Rc<dyn AgentSessionConfigOptions>,
+    config_id: &acp::SessionConfigId,
+    agent_server: &Rc<dyn AgentServer>,
+    cx: &App,
+) -> Vec<ConfigOptionValue> {
+    let is_model = config_options.config_options().iter().any(|option| {
+        option.config_id == *config_id
+            && option.category == Some(acp::SessionConfigOptionCategory::Model)
+    });
+    let options = extract_options(config_options, config_id);
+    if !is_model || options.len() <= MAX_RECENT_MODELS {
+        return Vec::new();
+    }
+    let mut recent = recent_models(&agent_server.agent_id(), cx);
+    if let Some(current) = get_current_select_value(config_options, config_id)
+        && !recent.contains(&current)
+    {
+        recent.insert(0, current);
+    }
+    recent
+        .iter()
+        .filter_map(|model| options.iter().find(|option| option.value == *model))
+        .take(MAX_RECENT_MODELS)
+        .cloned()
+        .collect()
+}
+
 fn options_to_picker_entries(
     options: &[ConfigOptionValue],
+    recent: &[ConfigOptionValue],
     favorites: &HashSet<acp::SessionConfigValueId>,
 ) -> Vec<ConfigOptionPickerEntry> {
     let mut entries = Vec::new();
+
+    if !recent.is_empty() {
+        entries.push(ConfigOptionPickerEntry::Separator("Recent".into()));
+        entries.extend(recent.iter().cloned().map(ConfigOptionPickerEntry::Option));
+    }
 
     let mut favorite_options = Vec::new();
 
@@ -1355,14 +1422,15 @@ fn options_to_picker_entries(
         for option in favorite_options {
             entries.push(ConfigOptionPickerEntry::Option(option));
         }
+    }
 
-        // If the remaining list would start ungrouped (group == None), insert a separator so
-        // Favorites doesn't visually run into the main list.
-        if let Some(option) = options.first()
-            && option.group.is_none()
-        {
-            entries.push(ConfigOptionPickerEntry::Separator("All Options".into()));
-        }
+    // If the remaining list would start ungrouped (group == None), insert a separator so
+    // the groups above don't visually run into the main list.
+    if !entries.is_empty()
+        && let Some(option) = options.first()
+        && option.group.is_none()
+    {
+        entries.push(ConfigOptionPickerEntry::Separator("All Options".into()));
     }
 
     let mut current_group: Option<String> = None;
@@ -2058,6 +2126,100 @@ mod tests {
                 acp::SessionConfigOptionValue::boolean(true)
             )]
         );
+    }
+
+    #[gpui::test]
+    fn last_used_models_are_listed_first(cx: &mut TestAppContext) {
+        cx.update(init_test_ui);
+        let model = |count: usize| {
+            let models = (0..count)
+                .map(|ix| {
+                    acp::SessionConfigSelectOption::new(format!("m{ix}"), format!("Model {ix}"))
+                })
+                .collect::<Vec<_>>();
+            acp::SessionConfigOption::select("model", "Model", "m20", models)
+                .category(acp::SessionConfigOptionCategory::Model)
+        };
+        let agent_server: Rc<dyn AgentServer> = Rc::new(TestAgentServer::default());
+        let config_options = Rc::new(TestSessionConfigOptions::new(vec![model(30)]));
+        let _watcher = cx.update(|cx| config_options.watch(cx));
+        let fs: Arc<dyn Fs> = FakeFs::new(cx.executor());
+        let cx = cx.add_empty_window();
+        let picker = cx.update(|window, cx| {
+            build_config_option_picker(
+                config_options.clone(),
+                &model(30),
+                agent_server.clone(),
+                fs.clone(),
+                false,
+                window,
+                cx,
+            )
+        });
+        let listed = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            picker.read_with(cx, |picker, _| {
+                let names = picker
+                    .delegate
+                    .filtered_entries
+                    .iter()
+                    .map(|entry| match entry {
+                        ConfigOptionPickerEntry::Separator(name) => name.to_string(),
+                        ConfigOptionPickerEntry::Option(option) => option.value.0.to_string(),
+                    });
+                names.collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(listed(cx)[..4], ["Recent", "m20", "All Options", "m0"]);
+
+        for ix in [3, 4, 3] {
+            cx.update(|window, cx| {
+                set_config_option_and_default(
+                    config_options.clone(),
+                    agent_server.clone(),
+                    "model".into(),
+                    acp::SessionConfigOptionValue::id(format!("m{ix}")),
+                    fs.clone(),
+                    window,
+                    cx,
+                )
+                .detach()
+            });
+            cx.run_until_parked();
+        }
+        // Listed without reopening the picker, as other sessions have pickers too.
+        assert_eq!(
+            listed(cx)[..5],
+            ["Recent", "m3", "m4", "m20", "All Options"]
+        );
+
+        picker.update_in(cx, |picker, window, cx| {
+            picker.set_query("Model 20", window, cx)
+        });
+        assert_eq!(listed(cx), ["m20"]);
+        picker.update_in(cx, |picker, window, cx| picker.set_query("", window, cx));
+
+        for ix in 5..20 {
+            cx.update(|_, cx| {
+                record_model(
+                    &agent_server.agent_id(),
+                    &acp::SessionConfigValueId::new(format!("m{ix}")),
+                    None,
+                    cx,
+                )
+            });
+        }
+        assert_eq!(
+            listed(cx).iter().position(|name| name == "All Options"),
+            Some(1 + MAX_RECENT_MODELS)
+        );
+
+        // A short list is easy to read whole.
+        *config_options.options.borrow_mut() = vec![model(MAX_RECENT_MODELS)];
+        cx.update(|_, cx| {
+            let options: Rc<dyn AgentSessionConfigOptions> = config_options.clone();
+            assert!(recent_options(&options, &"model".into(), &agent_server, cx).is_empty());
+        });
     }
 
     #[gpui::test]
