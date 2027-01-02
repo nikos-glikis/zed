@@ -851,7 +851,10 @@ pub struct ThreadView {
     /// Outputs shown at their full length.
     full_tool_outputs: HashSet<ElementId>,
     /// Paths of the project's files that changed while each command ran.
-    pub(super) files_changed_by_commands: HashMap<acp_v2::ToolCallId, Vec<String>>,
+    files_changed_by_commands: HashMap<acp_v2::ToolCallId, Vec<String>>,
+    /// Paths of the files seen to change right after each command: by it, or by an
+    /// edit that the agent hadn't reported yet.
+    files_changed_after_commands: HashMap<acp_v2::ToolCallId, Vec<String>>,
     /// The user message a text selection began in, copied on release with `copy_on_select`.
     selecting_in: Option<gpui::EntityId>,
     collapsed_sandbox_authorization_details: HashSet<acp_v2::ToolCallId>,
@@ -1806,6 +1809,7 @@ impl ThreadView {
             tool_output_scroll_handles: RefCell::new(HashMap::default()),
             full_tool_outputs: HashSet::default(),
             files_changed_by_commands: HashMap::default(),
+            files_changed_after_commands: HashMap::default(),
             selecting_in: None,
             collapsed_sandbox_authorization_details: HashSet::default(),
             collapsed_sandbox_network_details: HashSet::default(),
@@ -11398,7 +11402,8 @@ impl ThreadView {
             .filter(|tool_call| is_tool_call_running(tool_call))
             .collect::<Vec<_>>();
         // A short command is over by the time its changes are noticed.
-        if commands.is_empty() {
+        let command_is_over = commands.is_empty();
+        if command_is_over {
             let last = thread.entries().last().and_then(as_tool_call);
             commands.extend(last.filter(is_command));
         }
@@ -11419,17 +11424,51 @@ impl ThreadView {
         if changed.is_empty() {
             return;
         }
+        let changed_files = if command_is_over {
+            &mut self.files_changed_after_commands
+        } else {
+            &mut self.files_changed_by_commands
+        };
         for command in commands {
-            let files = self
-                .files_changed_by_commands
-                .entry(command.id.clone())
-                .or_default();
+            let files = changed_files.entry(command.id.clone()).or_default();
             for file in &changed {
                 if !files.contains(file) {
                     files.push(file.clone());
                 }
             }
         }
+    }
+
+    /// The files that the commands in a range of entries changed. One that changed
+    /// after them belongs to the edit that follows, if that edits it.
+    pub(super) fn files_changed_by_commands_in(
+        &self,
+        range: &Range<usize>,
+        cx: &App,
+    ) -> Vec<String> {
+        let next_edited = self
+            .thread
+            .read(cx)
+            .entries()
+            .get(range.end)
+            .and_then(as_tool_call)
+            .filter(|tool_call| is_file_edit(tool_call))
+            .map(|tool_call| edited_files(tool_call, cx))
+            .unwrap_or_default();
+        self.tool_calls_in(range, cx)
+            .flat_map(|tool_call| {
+                let during = self.files_changed_by_commands.get(&tool_call.id);
+                let after = self.files_changed_after_commands.get(&tool_call.id);
+                let after = after.into_iter().flatten().filter(|file| {
+                    !next_edited
+                        .iter()
+                        .any(|edited| Path::new(file).ends_with(edited))
+                });
+                during.into_iter().flatten().chain(after)
+            })
+            .unique()
+            .cloned()
+            .collect()
     }
 
     fn render_tool_call_group_header(
@@ -11467,13 +11506,7 @@ impl ThreadView {
             self.render_tool_call_line_status(range.start, tool_call, expanded && count == 1, cx)
         });
         let edit = tool_calls.clone().next().filter(|call| is_file_edit(call));
-        let changed_files = tool_calls
-            .clone()
-            .filter_map(|tool_call| self.files_changed_by_commands.get(&tool_call.id))
-            .flatten()
-            .unique()
-            .cloned()
-            .collect::<Vec<_>>();
+        let changed_files = self.files_changed_by_commands_in(&range, cx);
         let changed_menu = changed_files_label(&changed_files).map(|label| {
             let project = self.project.clone();
             let workspace = self.workspace.clone();

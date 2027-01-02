@@ -18865,11 +18865,13 @@ pub(crate) mod tests {
         };
         let changed = |id: &'static str, cx: &mut VisualTestContext| {
             cx.run_until_parked();
-            thread_view.read_with(cx, |view, _| {
-                view.files_changed_by_commands
-                    .get(&acp_v2::ToolCallId::new(id))
-                    .cloned()
-                    .unwrap_or_default()
+            thread_view.read_with(cx, |view, cx| {
+                let id = acp_v2::ToolCallId::new(id);
+                let ix = view.thread.read(cx).entries().iter().position(
+                    |entry| matches!(entry, AgentThreadEntry::ToolCall(call) if call.id == id),
+                );
+                let ix = ix.expect("the command");
+                view.files_changed_by_commands_in(&(ix..ix + 1), cx)
             })
         };
 
@@ -18901,6 +18903,27 @@ pub(crate) mod tests {
         fs.insert_file("/project/b.rs", b"1".to_vec()).await;
         assert_eq!(changed("next", cx), [util::path!("/project/b.rs")]);
         assert_eq!(changed("script", cx).len(), 2);
+
+        // An agent can write a file before it reports the edit.
+        run("next", acp_v2::ToolCallStatus::Completed, cx);
+        for file in ["/project/b.rs", "/project/c.rs", "/project/edited.rs"] {
+            fs.insert_file(file, b"2".to_vec()).await;
+        }
+        assert_eq!(changed("next", cx).len(), 3);
+        thread.update(cx, |thread, cx| {
+            let locations = ["/project/b.rs", "/project/edited.rs"];
+            let edit = acp_v2::ToolCallUpdate::new("edit")
+                .title("edit")
+                .kind(acp_v2::ToolKind::Edit)
+                .status(acp_v2::ToolCallStatus::Completed)
+                .locations(locations.map(acp_v2::ToolCallLocation::new).to_vec());
+            thread.upsert_wire_tool_call(edit, cx).expect("edit");
+        });
+        assert_eq!(
+            changed("next", cx),
+            [util::path!("/project/b.rs"), util::path!("/project/c.rs")],
+            "b.rs changed while the command ran"
+        );
 
         let shown = |path: &str, cx: &mut VisualTestContext| {
             project.read_with(cx, |project, cx| {
