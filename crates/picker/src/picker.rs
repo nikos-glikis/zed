@@ -890,7 +890,7 @@ impl<D: PickerDelegate> Picker<D> {
             }
             self.update_preview(window, cx);
             if scroll_to_index {
-                self.scroll_to_item_index(ix);
+                self.scroll_to_item_index(ix, window, cx);
             }
         }
     }
@@ -1279,7 +1279,7 @@ impl<D: PickerDelegate> Picker<D> {
                 ScrollBehavior::RevealSelected => {
                     state.reset(match_count);
                     let index = self.delegate.selected_index();
-                    self.scroll_to_item_index(index);
+                    self.scroll_to_item_index(index, window, cx);
                 }
                 ScrollBehavior::PreserveOffset => {
                     let offset = state.logical_scroll_top();
@@ -1290,7 +1290,7 @@ impl<D: PickerDelegate> Picker<D> {
             ElementContainer::UniformList(_) => match scroll_behavior {
                 ScrollBehavior::RevealSelected => {
                     let index = self.delegate.selected_index();
-                    self.scroll_to_item_index(index);
+                    self.scroll_to_item_index(index, window, cx);
                 }
                 ScrollBehavior::PreserveOffset => {}
             },
@@ -1331,7 +1331,10 @@ impl<D: PickerDelegate> Picker<D> {
         }
     }
 
-    fn scroll_to_item_index(&mut self, ix: usize) {
+    fn scroll_to_item_index(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        // A heading above the first item should show too.
+        let is_below_heading = ix == 1 && !self.delegate.can_select(0, window, cx);
+        let ix = if is_below_heading { 0 } else { ix };
         match &mut self.element_container {
             ElementContainer::List(state) => state.scroll_to_reveal_item(ix),
             ElementContainer::UniformList(scroll_handle) => {

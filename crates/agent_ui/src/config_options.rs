@@ -1368,7 +1368,8 @@ fn setting_value_for_config_option(
     }
 }
 
-/// The last used models, the current one included, if the list is too long to show whole.
+/// The last used models, the current one included, if the list is long. Agents with
+/// few models list their newest ones first, which should stay on top.
 fn recent_options(
     config_options: &Rc<dyn AgentSessionConfigOptions>,
     config_id: &acp::SessionConfigId,
@@ -1380,7 +1381,8 @@ fn recent_options(
             && option.category == Some(acp::SessionConfigOptionCategory::Model)
     });
     let options = extract_options(config_options, config_id);
-    if !is_model || options.len() <= MAX_RECENT_MODELS {
+    let is_long = options.len() > 30;
+    if !is_model || !is_long {
         return Vec::new();
     }
     let mut recent = recent_models(&agent_server.agent_id(), cx);
@@ -2141,14 +2143,14 @@ mod tests {
                 .category(acp::SessionConfigOptionCategory::Model)
         };
         let agent_server: Rc<dyn AgentServer> = Rc::new(TestAgentServer::default());
-        let config_options = Rc::new(TestSessionConfigOptions::new(vec![model(30)]));
+        let config_options = Rc::new(TestSessionConfigOptions::new(vec![model(31)]));
         let _watcher = cx.update(|cx| config_options.watch(cx));
         let fs: Arc<dyn Fs> = FakeFs::new(cx.executor());
         let cx = cx.add_empty_window();
         let picker = cx.update(|window, cx| {
             build_config_option_picker(
                 config_options.clone(),
-                &model(30),
+                &model(31),
                 agent_server.clone(),
                 fs.clone(),
                 false,
@@ -2171,6 +2173,15 @@ mod tests {
             })
         };
         assert_eq!(listed(cx)[..4], ["Recent", "m20", "All Options", "m0"]);
+        cx.draw(
+            gpui::point(px(0.), px(0.)),
+            gpui::size(px(400.), px(400.)),
+            |_, _| picker.clone().into_any_element(),
+        );
+        picker.read_with(cx, |picker, _| {
+            assert_eq!(picker.delegate.selected_index, 1);
+            assert_eq!(picker.logical_scroll_top_index(), 0, "the heading shows");
+        });
 
         for ix in [3, 4, 3] {
             cx.update(|window, cx| {
@@ -2214,8 +2225,8 @@ mod tests {
             Some(1 + MAX_RECENT_MODELS)
         );
 
-        // A short list is easy to read whole.
-        *config_options.options.borrow_mut() = vec![model(MAX_RECENT_MODELS)];
+        // A short list keeps its own order.
+        *config_options.options.borrow_mut() = vec![model(30)];
         cx.update(|_, cx| {
             let options: Rc<dyn AgentSessionConfigOptions> = config_options.clone();
             assert!(recent_options(&options, &"model".into(), &agent_server, cx).is_empty());

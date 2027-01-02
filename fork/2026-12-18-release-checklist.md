@@ -48,7 +48,7 @@ Every test should pass. Zed's own suites are larger and slower. Run the affected
 | The number of tabs shows when they don't fit; clicking it lists them below it | `test_tab_count_lists_the_tabs` (1) | `crates/tab_switcher/src/tab_switcher_tests.rs` |
 | After a restart, the header shows the agent of the session in view, also with an unsent new thread of another agent (2027-01-02) | `test_restored_draft_keeps_the_agent_of_the_thread_in_view` |
 | Files that changed while a command ran show on its line; one written by the edit right after it does not (2027-01-02) | `test_files_changed_while_a_command_runs` |
-| A long model list starts with the last 10 models you picked (2027-01-02) | `last_used_models_are_listed_first` |
+| A model list with more than 30 models starts with the last 10 you picked, with the "Recent" heading in view (2027-01-02) | `last_used_models_are_listed_first` |
 | Earlier tests: images after reopening a Codex thread, agent logos, idle threads setting, links to symbols, files and paths in agent messages, shell quoting of resume commands | 9 tests | `acp_thread`, `agent_servers`, `agent_settings`, `agent_ui/conversation_view.rs`, `terminal` |
 
 Test the tests: each of the following was checked to fail when the fix or behavior it covers was turned off.
