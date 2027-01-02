@@ -2561,6 +2561,13 @@ impl AgentPanel {
                 auto_submit: false,
             }
         });
+        // Creating the draft selects its agent, but the user may be viewing another thread.
+        let viewed_agent = match &self.base_view {
+            BaseView::AgentThread { conversation_view } => {
+                Some(conversation_view.read(cx).agent_key().clone())
+            }
+            _ => None,
+        };
         let thread = self.create_agent_thread_with_server(
             agent,
             None,
@@ -2573,6 +2580,9 @@ impl AgentPanel {
             window,
             cx,
         );
+        if let Some(agent) = viewed_agent {
+            self.set_selected_agent_and_persist(agent, cx);
+        }
         self.observe_draft_editor(&thread.conversation_view, cx);
         self.draft_thread = Some(thread.conversation_view);
     }
@@ -14247,6 +14257,83 @@ mod tests {
                 },
                 "a restored thread should keep its original agent"
             );
+        });
+    }
+
+    /// An unsent new thread of another agent is loaded after the thread in view.
+    #[gpui::test]
+    async fn test_restored_draft_keeps_the_agent_of_the_thread_in_view(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            agent::ThreadStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/project", json!({ "file.txt": "" })).await;
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+        let multi_workspace =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace
+            .read_with(cx, |multi_workspace, _cx| {
+                multi_workspace.workspace().clone()
+            })
+            .unwrap();
+        workspace.update(cx, |workspace, _cx| workspace.set_random_database_id());
+        let cx = &mut VisualTestContext::from_window(multi_workspace.into(), cx);
+        let viewed_agent_id = StubAgentServer::default_response().agent_id();
+        let viewed_agent = Agent::Custom {
+            id: viewed_agent_id.clone(),
+        };
+        cx.update(|_window, cx| install_custom_agent(viewed_agent_id.0.as_ref(), cx));
+        let panel = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
+        });
+
+        let connection = StubAgentConnection::new().with_agent_id(viewed_agent_id);
+        open_thread_with_connection(&panel, connection, cx);
+        send_message(&panel, cx);
+        let viewed_thread_id = active_thread_id(&panel, cx);
+
+        let _stub_connection =
+            crate::test_support::set_stub_agent_connection(StubAgentConnection::new());
+        panel.update_in(cx, |panel, window, cx| {
+            panel.new_agent_thread(Agent::Stub, window, cx)
+        });
+        cx.run_until_parked();
+        let draft_thread_id = active_thread_id(&panel, cx);
+        panel.update_in(cx, |panel, window, cx| {
+            panel.load_agent_thread(
+                viewed_agent.clone(),
+                viewed_thread_id,
+                None,
+                None,
+                true,
+                AgentThreadSource::AgentPanel,
+                window,
+                cx,
+            )
+        });
+        panel.update(cx, |panel, cx| panel.serialize(cx));
+        cx.run_until_parked();
+
+        let async_cx = cx.update(|window, cx| window.to_async(cx));
+        let reloaded_panel = AgentPanel::load(workspace.downgrade(), async_cx)
+            .await
+            .expect("panel load should succeed");
+        cx.run_until_parked();
+
+        reloaded_panel.read_with(cx, |panel, cx| {
+            assert_eq!(panel.active_thread_id(cx), Some(viewed_thread_id));
+            assert_eq!(panel.selected_agent, viewed_agent);
+            let draft = panel
+                .draft_thread
+                .as_ref()
+                .expect("restored draft")
+                .read(cx);
+            assert_eq!(draft.thread_id, draft_thread_id);
+            assert_eq!(draft.agent_key(), &Agent::Stub);
         });
     }
 
