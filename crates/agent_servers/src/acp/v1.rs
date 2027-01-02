@@ -1828,7 +1828,7 @@ impl AgentConnection for AcpConnection {
         .mcp_servers(self.mcp_servers_for_project(&project, cx));
         cx.spawn(async move |cx| {
             // Without replay the first update after the response is our only copy.
-            let (_response_applied, applied) = futures::channel::oneshot::channel();
+            let (response_applied, applied) = futures::channel::oneshot::channel();
             let response = ordered_response(&self.connection, request, applied).await?;
             let fork_id = acp_v2::SessionId::new(response.session_id.0);
             anyhow::ensure!(
@@ -1836,6 +1836,8 @@ impl AgentConnection for AcpConnection {
                 "Agent returned a session ID that is already registered"
             );
             if self.supports_load_session() {
+                // The agent's messages wait for this, and so would the answer below.
+                drop(response_applied);
                 // The agent opens the copy; close it so Zed opens it like any saved session.
                 if self.agent_supports_session_close() {
                     self.connection
@@ -9301,6 +9303,40 @@ exit 7
             .await
             .expect("connection completion cleanup");
         assert!(receiver.next().now_or_never().is_none());
+    }
+
+    #[gpui::test]
+    async fn v1_fork_is_closed_at_the_agent_and_opened_by_id(cx: &mut gpui::TestAppContext) {
+        let (mut connection, project, _, close_count, _, _, _keep_agent_alive) =
+            connect_fake_agent(None, cx).await;
+        let capabilities = &mut Rc::get_mut(&mut connection)
+            .expect("only owner")
+            .agent_capabilities;
+        capabilities.load_session = true;
+        capabilities.session_capabilities.close = Some(acp::SessionCloseCapabilities::new());
+        capabilities.session_capabilities.fork = Some(acp::SessionForkCapabilities::new());
+
+        let work_dirs = PathList::new(&[std::path::Path::new("/a")]);
+        let source = cx
+            .update(|cx| {
+                connection
+                    .clone()
+                    .new_session(project, work_dirs.clone(), cx)
+            })
+            .await
+            .expect("source session");
+        let fork = cx.update(|cx| {
+            connection
+                .clone()
+                .fork_session(&source, None, work_dirs, cx)
+        });
+        cx.run_until_parked();
+        let fork = fork
+            .now_or_never()
+            .expect("the fork finishes")
+            .expect("fork");
+        assert!(matches!(fork, ExistingSession::ById(id) if id == "unused-fork".into()));
+        assert_eq!(close_count.load(Ordering::SeqCst), 1);
     }
 
     #[gpui::test]
